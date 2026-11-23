@@ -11,16 +11,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
 use doormat_jmap::{Credentials, JmapBackend};
-use doormat_model::{AccountKind, Backend, BackendError};
+use doormat_model::{AccountKind, Backend, BackendError, PushStream};
 use doormat_store::{Account, AccountId, Store};
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 
-use crate::api::{AccountInfo, AccountSetup, ErrorKind, OutcomeError, SyncOutcome, VerifyOutcome};
+use crate::api::{
+    AccountInfo, AccountSetup, Arrival, ErrorKind, MessageSummary, OutcomeError, SyncOutcome, VerifyOutcome,
+};
 use crate::engine::{AccountSync, PassReport, SyncError, SyncOptions};
 use crate::facade::{CoreError, CoreResult, SecretSource};
 use crate::local::{Local, WindowMark, account_infos};
 use crate::secrets::{Secret, SecretStore};
+
+/// How old new mail may be and still be announced: 12 hours. Mail that
+/// arrived while the app was not running (or the Mac slept) is announced
+/// on the first pass after, as one batch, if it is still unseen in the
+/// inbox and no older than this; older mail waits in the list. It also
+/// keeps an import of old mail (another client appending a mailbox) from
+/// firing.
+pub const ANNOUNCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
 
 /// JMAP listing page size the app uses. A page commits in one transaction
 /// with its cursor, so this bounds how long a sync holds the write lock and
@@ -460,10 +470,24 @@ impl<C: Connector> Syncer<C> {
     /// One sync pass for every account, one after another. An account that
     /// fails does not stop the others; each outcome says how it went.
     pub fn sync(&mut self) -> CoreResult<Vec<SyncOutcome>> {
+        self.sync_some(None)
+    }
+
+    /// One sync pass for each of these accounts (ids that name no account
+    /// are skipped): what a push event asks for, so one account's new mail
+    /// does not sync the others.
+    pub fn sync_accounts(&mut self, ids: &[i64]) -> CoreResult<Vec<SyncOutcome>> {
+        self.sync_some(Some(ids))
+    }
+
+    fn sync_some(&mut self, only: Option<&[i64]>) -> CoreResult<Vec<SyncOutcome>> {
         let held = self.lock()?;
         let accounts = self.store()?.accounts()?;
         let mut out = Vec::with_capacity(accounts.len());
         for account in accounts {
+            if only.is_some_and(|ids| !ids.contains(&account.id.0)) {
+                continue;
+            }
             let result = match self.run(&held, account.id, |sync| Box::pin(async move { sync.pass().await })) {
                 Err(CoreError::Stopped) => return Err(CoreError::Stopped),
                 r => r.map_err(|e| outcome_error(&e)),
@@ -513,6 +537,43 @@ impl<C: Connector> Syncer<C> {
             });
         }
         Ok(out)
+    }
+
+    /// A push stream for the account, from the backend its last pass used,
+    /// or `None`: the account is gone, its last pass failed (so its
+    /// credentials are in doubt), or its backend cannot push. No network.
+    pub fn push_stream(&mut self, id: i64) -> Option<Box<dyn PushStream>> {
+        self.backends.get(&AccountId(id)).and_then(|c| c.backend.push())
+    }
+
+    /// New mail to announce now, newest first, each with its account's
+    /// address; every recorded arrival is decided by this call, once (see
+    /// `Store::take_arrivals`): announced if its message is still unseen
+    /// in the inbox, untouched here, and received within
+    /// [`ANNOUNCE_WINDOW`]. Needs no sync lock: one short transaction.
+    pub fn take_arrivals(&mut self) -> CoreResult<Vec<Arrival>> {
+        let now = (self.options.clock)();
+        let window = ANNOUNCE_WINDOW.as_secs() as i64;
+        let store = self.store()?;
+        let rows = store.take_arrivals(now - window, now - 2 * window)?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let accounts = store.accounts()?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let account_address = accounts
+                    .iter()
+                    .find(|a| a.id == r.account)
+                    .map(|a| a.address.clone())
+                    .unwrap_or_default();
+                Arrival {
+                    summary: MessageSummary::from_row(r),
+                    account_address,
+                }
+            })
+            .collect())
     }
 
     /// The verify pass for every account (see `AccountSync::verify`).

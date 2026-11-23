@@ -20,9 +20,12 @@ public final class UnavailableCore: MailCore {
     public func counts() throws -> Counts { throw Unavailable(reason: reason) }
     public func catchUpSnapshot(limit: Int) throws -> CatchUp { throw Unavailable(reason: reason) }
     public func letter(id: Int64) throws -> Letter { throw Unavailable(reason: reason) }
+    public func row(id: Int64) throws -> MailRow? { throw Unavailable(reason: reason) }
     public func apply(_ action: MailAction, to ids: [Int64]) throws { throw Unavailable(reason: reason) }
 
-    public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void) {
+    /// Nothing ever arrives without a store; only the state is reported.
+    public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void,
+                      onArrival: @escaping @Sendable ([MailRow]) -> Void) {
         let state = SyncState(busy: false, lastSuccess: nil, error: "No mail store")
         DispatchQueue.global().async { onState(state) }
     }

@@ -23,6 +23,11 @@ pub(crate) struct SessionWire {
     #[serde(default)]
     pub username: String,
     pub api_url: String,
+    /// The EventSource push endpoint, a URI template with `types`,
+    /// `closeafter` and `ping` (RFC 8620 section 7.3). Absent on a server
+    /// that cannot push this way.
+    #[serde(default)]
+    pub event_source_url: Option<String>,
     pub state: String,
 }
 

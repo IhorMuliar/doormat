@@ -4,7 +4,7 @@ title: One syncer per database, one page per transaction, and no listed mail or 
 description: Every operation that writes server state (sync, flush, verify, reconvert, account changes) holds an exclusive lock file beside the database, so the app and the CLI never sync at once; a pass sends queued actions, refreshes mailboxes, pulls the change feed one page per SQLite transaction (committed only if the stored cursor and the account's write generation are unchanged), then retries unfetched mail; local mail is removed only after the server, asked by id, does not return it.
 tags: [sync, store, crash-safety, sqlite, tokio, locking, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T16:40:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T19:20:00+02:00" }
 sources:
   - id: spec
     resource: docs/spec.md
@@ -40,6 +40,8 @@ sources:
 | `NotFound` for an action | The message is fetched by id; if nothing comes back it is removed locally with its queued actions |
 | Expired cursor | Relist from scratch, recording listed ids with each page; then remove only what the server, asked by id, no longer returns, and never a message with a queued action. A failed confirmation is kept and retried, not counted as checked |
 | Safety net | A separate verify pass refreshes mailboxes, diffs a full id listing with the store and repairs both ways without touching the stored cursor |
+| New mail | A message the pull (or the retry of an unfetched one) stores for the first time, once the account has followed its feed to the end (`accounts.caught_up`, cleared by a relisting), is recorded in `arrivals` in the same transaction as its page; the page that reaches the end sets `caught_up`. The first sync, a relisting and a verify record none. Announcing reads that table (see [push and arrivals](/decisions/push-and-arrivals.md)) |
+| The code on the row | `doormat_text::find_code(subject, text)` runs when a message is converted, at sync and at reconvert, into `messages.code`; a reconvert also finds it again in the stored text of messages without originals. Schema version 5 adds the column and forgets the converter version, so the next reconvert fills it in |
 
 ## Why
 
@@ -64,9 +66,13 @@ sources:
   retried after new mail is in, does neither, and the CLI shows the count.
 - **Removing local mail needs proof.** A listing can be incomplete (index
   lag, a server quirk); a fetch by id that returns nothing cannot.
-- **One thread is enough.** A pass is a sequence of requests with SQLite
+- **One thread is enough** for a pass: a sequence of requests with SQLite
   writes in between; the app's menu-bar process should not carry a thread
-  pool for it.
+  pool for it. (Push streams have a thread of their own, which never
+  writes the store.)
+- **An arrival commits with its message**, so a crash between storing new
+  mail and announcing it loses no announcement, and a page dropped as
+  stale records none.
 
 ## What this gives up
 

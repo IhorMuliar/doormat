@@ -635,3 +635,73 @@ async fn relisting_a_synced_account_is_complete_and_repeatable() {
     }
     server.remove(a).await;
 }
+
+/// The next push event, failing the test after 10 s.
+async fn next_push(
+    p: &mut Box<dyn doormat_model::PushStream>,
+) -> doormat_model::BackendResult<doormat_model::PushEvent> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), p.next())
+        .await
+        .expect("an event within 10 s")
+}
+
+/// The EventSource stream: connected first, then one `Changed` for new
+/// mail and one for a change made by another client, within a second each
+/// on the local server; method calls up to `maxConcurrentRequests` still go
+/// while it is open; `reset` reconnects.
+#[tokio::test]
+async fn push_reports_new_mail_and_changes_while_the_api_keeps_working() {
+    use doormat_model::PushEvent;
+    use std::time::{Duration, Instant};
+    let server = server_or_skip!();
+    let a = server.account("push").await;
+    let b = a.backend(50);
+    let mut push = b.push().expect("a JMAP backend can push");
+    assert_eq!(next_push(&mut push).await.unwrap(), PushEvent::Connected);
+
+    let t = Instant::now();
+    let ids = a.import_many(1, NOW).await;
+    assert_eq!(next_push(&mut push).await.unwrap(), PushEvent::Changed);
+    eprintln!("new mail announced by push after {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+
+    // Server-side throttling: let the one-second window pass first.
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let t = Instant::now();
+    a.set(json!({ "update": { ids[0].clone(): { "keywords/$seen": true } } })).await;
+    assert_eq!(next_push(&mut push).await.unwrap(), PushEvent::Changed);
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+
+    // The open stream does not hold one of the four request slots.
+    let call = || a.jmap(json!([["Mailbox/get", { "accountId": a.account_id, "ids": [] }, "m"]]));
+    let (r1, r2, r3, r4) = tokio::join!(call(), call(), call(), call());
+    for r in [r1, r2, r3, r4] {
+        assert_eq!(r["methodResponses"][0][0], "Mailbox/get");
+    }
+    assert!(b.mailboxes().await.is_ok());
+
+    push.reset();
+    assert_eq!(next_push(&mut push).await.unwrap(), PushEvent::Connected);
+    server.remove(a).await;
+}
+
+/// A refused password ends the stream with an auth error (retrying would
+/// count towards the server's ban), and a server with nothing listening is
+/// a network error.
+#[tokio::test]
+async fn push_failures_are_typed() {
+    let server = server_or_skip!();
+    let a = server.account("pushauth").await;
+    let url =
+        std::env::var("DOORMAT_STALWART_URL").unwrap_or_else(|_| "http://127.0.0.1:18080".into());
+    let wrong = JmapBackend::builder(&url, Credentials::basic(&a.address, "wrong-password"))
+        .build()
+        .unwrap();
+    let mut push = wrong.push().unwrap();
+    assert!(matches!(push.next().await, Err(BackendError::Auth(_))));
+    let gone = JmapBackend::builder("http://127.0.0.1:9", Credentials::basic("u", "p"))
+        .build()
+        .unwrap();
+    assert!(matches!(gone.push().unwrap().next().await, Err(BackendError::Network(_))));
+    server.remove(a).await;
+}

@@ -63,6 +63,13 @@ pub fn current(text_plain: Option<&str>, html: Option<&str>) -> Converted {
     }
 }
 
+/// The one-time code of a message with this subject and readable text
+/// (`doormat_text::find_code`). Sync and reconvert both use it, so a code
+/// is always found the same way.
+pub fn code(subject: &str, text: &str) -> Option<String> {
+    doormat_text::find_code(subject, text)
+}
+
 /// What [`reconvert`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconvertReport {
@@ -83,10 +90,11 @@ pub struct ReconvertReport {
 }
 
 /// Converts every message with stored originals again with `convert` and
-/// rewrites what changed (text, preview, links, the `needs_original`
-/// verdict, both index rows), `BATCH`
-/// messages per transaction, then records `version` as the store's
-/// converter version. With `all`, every such message and its index rows are
+/// rewrites what changed (text, preview, links, code, the
+/// `needs_original` verdict, both index rows), `BATCH` messages per
+/// transaction; finds the code again in the stored text of messages
+/// without originals; then records `version` as the store's converter
+/// version. With `all`, every such message and its index rows are
 /// rewritten whether or not the text changed, which also repairs a damaged
 /// search index. Ids, mailboxes, markers, attachments and queued
 /// actions are untouched. Interrupted, it leaves the old version recorded,
@@ -123,13 +131,17 @@ pub fn reconvert_until(
             break;
         };
         after = Some(last.id);
-        let converted: Vec<(MessageId, Converted)> = page
+        let converted: Vec<(MessageId, Converted, Option<String>)> = page
             .iter()
-            .map(|o| (o.id, convert(o.text_plain.as_deref(), o.html.as_deref())))
+            .map(|o| {
+                let c = convert(o.text_plain.as_deref(), o.html.as_deref());
+                let found = code(&o.subject, &c.text);
+                (o.id, c, found)
+            })
             .collect();
         let rewrites: Vec<(MessageId, Body<'_>)> = converted
             .iter()
-            .map(|(id, c)| {
+            .map(|(id, c, found)| {
                 (
                     *id,
                     Body {
@@ -139,6 +151,7 @@ pub fn reconvert_until(
                         html: None,
                         text_plain: None,
                         needs_original: c.needs_original,
+                        code: found.as_deref(),
                     },
                 )
             })
@@ -160,6 +173,32 @@ pub fn reconvert_until(
             if start < rewrites.len() {
                 std::thread::sleep(GAP);
             }
+        }
+    }
+    // Without originals the text stays as it is, but its code is found
+    // again, so a better code finder reaches old mail too.
+    let mut after: Option<MessageId> = None;
+    loop {
+        if stop() {
+            report.interrupted = true;
+            report.duration = started.elapsed();
+            return Ok(report);
+        }
+        let page = store.texts_without_originals_after(after, BATCH)?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        after = Some(last.id);
+        let found: Vec<(MessageId, Option<String>)> = page
+            .iter()
+            .filter_map(|t| {
+                let c = code(&t.subject, &t.text);
+                (c != t.code).then_some((t.id, c))
+            })
+            .collect();
+        if !found.is_empty() {
+            let codes: Vec<(MessageId, Option<&str>)> = found.iter().map(|(id, c)| (*id, c.as_deref())).collect();
+            report.changed += store.set_codes(&codes)? as u64;
         }
     }
     report.need_refetch = store.count_without_originals()?;

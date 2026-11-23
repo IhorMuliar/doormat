@@ -22,13 +22,15 @@ public enum Sample: Sendable {
         var links: [(label: String, url: String)] = []
         var files: [MailFile] = []
         var needsOriginal = false
+        /// The one-time code the core would find in `text`, ready to paste.
+        var code: String?
 
         func message(id: Int64, receivedAt: Date) -> FakeMailCore.Message {
             let preview = text.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? ""
             let row = MailRow(
                 id: id, ids: [id], account: account, senderName: name, senderEmail: email,
                 subject: subject, preview: preview, receivedAt: receivedAt, seen: seen,
-                flagged: false, hasAttachment: !files.isEmpty, place: place)
+                flagged: false, hasAttachment: !files.isEmpty, place: place, code: code)
             let mailLinks = links.compactMap { link -> MailLink? in
                 guard let range = text.range(of: link.label) else { return nil }
                 let start = text.utf8.distance(from: text.startIndex, to: range.lowerBound)
@@ -54,7 +56,8 @@ public enum Sample: Sendable {
             let mat: [(Int, Template)] = [
                 (19, Template(account: Self.work, to: Self.work, name: "GitHub", email: "noreply@github.example",
                               subject: "Your verification code",
-                              text: "Your GitHub verification code is 482913.\n\nIt expires in 10 minutes. If you did not request it, ignore this email.")),
+                              text: "Your GitHub verification code is 482913.\n\nIt expires in 10 minutes. If you did not request it, ignore this email.",
+                              code: "482913")),
                 (30, Template(account: Self.work, to: Self.work, name: "Oksana Hrytsenko", email: "oksana@example.org",
                               subject: "Re: Load test window on Thursday",
                               text: "Thursday 14:00 works. I will keep the generator box up until you confirm the run finished.")),
@@ -76,7 +79,7 @@ public enum Sample: Sendable {
                                files: [MailFile(name: "R0048213.pdf", mimeType: "application/pdf", size: 41_984)])),
                 (135, Template(account: Self.personal, to: Self.personal, name: "Monobank", email: "no-reply@bank.example",
                                subject: "Login code",
-                               text: "Code to confirm sign-in: 7710\n\nNever share this code with anyone.")),
+                               text: "Code to confirm sign-in: 7710\n\nNever share this code with anyone.", code: "7710")),
                 (164, Template(account: Self.work, to: Self.work, name: "App Store Connect", email: "no_reply@apple.example",
                                subject: "Build 1.8.2 (214) has completed processing",
                                text: "The build 1.8.2 (214) for iOS has completed processing and is ready for testing.", seen: true)),
@@ -127,7 +130,7 @@ public enum Sample: Sendable {
     static let incoming: [Template] = [
         Template(account: work, to: work, name: "DigitalOcean", email: "support@do.example",
                  subject: "Your sign-in code",
-                 text: "Use 905 114 to finish signing in. The code is valid for 5 minutes."),
+                 text: "Use 905 114 to finish signing in. The code is valid for 5 minutes.", code: "905114"),
         Template(account: own, to: "instagram@\(domain)", name: "Instagram", email: "security@mail.instagram.example",
                  subject: "Is this your new phone number?",
                  text: "Someone added a phone number to your account.\nIf this was not you, reply to this email and we will lock the account."),

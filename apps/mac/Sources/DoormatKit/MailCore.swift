@@ -14,6 +14,7 @@ public struct MailRow: Identifiable, Equatable, Sendable {
   public var flagged: Bool
   public var hasAttachment: Bool
   public var place: Place
+  public var code: String? = nil  // a one-time code found in the message, ready to paste
 }
 public struct MailLink: Equatable, Sendable { public var start: Int; public var end: Int; public var url: String }  // UTF-8 byte range in Letter.text
 public struct MailFile: Equatable, Sendable { public var name: String; public var mimeType: String; public var size: Int64 }
@@ -35,8 +36,20 @@ public protocol MailCore: AnyObject, Sendable {
   func counts() throws -> Counts
   func catchUpSnapshot(limit: Int) throws -> CatchUp   // catchUp and counts from one read, so they always agree
   func letter(id: Int64) throws -> Letter
+  func row(id: Int64) throws -> MailRow?   // the current state of one message; nil when it is gone
   func apply(_ action: MailAction, to ids: [Int64]) throws   // commits locally and returns at once; all or nothing
-  func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void)   // callbacks arrive on a background thread
+  // Callbacks arrive on a background thread. onArrival: mail that just reached
+  // the inbox and deserves announcing, after a pass, each message at most once
+  // ever, newest first; a pass after a night away reports the whole batch in one call.
+  func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void,
+             onArrival: @escaping @Sendable ([MailRow]) -> Void)
   func syncNow()
   func stop()
+}
+
+extension MailCore {
+  /// Starts the sync without listening for arrivals (tests, tools).
+  public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void) {
+    start(onChange: onChange, onState: onState, onArrival: { _ in })
+  }
 }

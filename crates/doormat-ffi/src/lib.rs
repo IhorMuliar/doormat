@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use doormat_core::{
-    CoreError, KeychainSecrets, Local, Location, LoopOptions, MessageSummary, SecretStore, SyncLoop,
+    Arrival, CoreError, KeychainSecrets, Local, Location, LoopOptions, MessageSummary, SecretStore, SyncLoop,
     SyncObserver, SyncOptions, Syncer, UserAction,
 };
 
@@ -127,6 +127,10 @@ pub struct MailRow {
     /// Has a file that is not an inline image.
     pub has_attachment: bool,
     pub place: Place,
+    /// The one-time code in the message (sign-in, confirmation), as it
+    /// should be pasted, when the converter found exactly one worth
+    /// offering. Found at sync, so reading it costs nothing.
+    pub code: Option<String>,
 }
 
 /// A link in [`Letter::text`]: the UTF-8 bytes `start..end` of the text are
@@ -247,7 +251,7 @@ impl From<&doormat_core::SyncState> for SyncState {
     }
 }
 
-/// What the window implements to hear from the sync thread. Both are
+/// What the window implements to hear from the sync thread. All are
 /// called on that thread: hop to the main thread and return at once.
 #[uniffi::export(foreign)]
 pub trait MailObserver: Send + Sync {
@@ -256,6 +260,15 @@ pub trait MailObserver: Send + Sync {
     fn changed(&self);
     /// The sync went busy, idle, or its error changed.
     fn state(&self, state: SyncState);
+    /// New mail to notify about, newest first: everything one pass
+    /// brought, in one call (after that pass's `changed`), so many at once
+    /// (the morning after a night asleep) can be one summary instead of a
+    /// banner each. Each message comes at most once, ever, across
+    /// restarts, relistings and verifies. Only mail in the inbox, unseen,
+    /// not acted on in this app and received in the last 12 hours; never
+    /// during an account's first full sync or a relisting. Read a row
+    /// again with `MailCore.row(id:)` before acting on its banner.
+    fn arrived(&self, rows: Vec<MailRow>);
 }
 
 /// Hands the core loop's news to the foreign observer.
@@ -268,6 +281,14 @@ impl SyncObserver for Relay {
 
     fn state(&self, state: &doormat_core::SyncState) {
         self.0.state(state.into());
+    }
+
+    fn arrived(&self, mail: &[Arrival]) {
+        let rows = mail
+            .iter()
+            .map(|a| row(a.summary.clone(), a.account_address.clone()))
+            .collect();
+        self.0.arrived(rows);
     }
 }
 
@@ -312,6 +333,7 @@ fn row(m: MessageSummary, account: String) -> MailRow {
         flagged: m.kept,
         has_attachment: m.has_files,
         place: m.location.into(),
+        code: m.code,
     }
 }
 
@@ -421,6 +443,15 @@ impl MailCore {
         })
     }
 
+    /// One message's row as it is now, or `nil` when the message is gone
+    /// (removed by a sync since). For a notification: read it before acting
+    /// on a banner, and withdraw the banner when the row is no longer
+    /// unseen in the inbox (handled on another device). One indexed read,
+    /// no network.
+    pub fn row(&self, id: i64) -> Result<Option<MailRow>, MailError> {
+        Ok(self.local.row(id)?.map(|(summary, address)| row(summary, address)))
+    }
+
     /// Applies `action` to every message in `ids` locally and queues it for
     /// the server, in one transaction: all of them or, if any id is
     /// unknown, none. Then wakes the sync thread to send it, so the server
@@ -439,9 +470,13 @@ impl MailCore {
     /// text if this build's converter is newer), then one every `interval`
     /// seconds (clamped to 1 s .. 1 day; 60 if not a number), at once after
     /// [`sync_now`](MailCore::sync_now), and a send of queued actions after
-    /// every [`apply`](MailCore::apply). It reports to `observer` on its own
-    /// thread. While a loop is running (not stopping), starting again does
-    /// nothing: the first observer and interval stay.
+    /// every [`apply`](MailCore::apply). Each account whose server can push
+    /// (JMAP EventSource) gets a stream on a thread of its own: new mail is
+    /// synced and announced (`MailObserver.arrived`) within moments, and
+    /// while every account's stream is open the timer waits 5 minutes
+    /// instead of `interval`. It reports to `observer` on its own thread.
+    /// While a loop is running (not stopping), starting again does nothing:
+    /// the first observer and interval stay.
     #[uniffi::method(default(interval = 60.0))]
     pub fn start(&self, observer: Arc<dyn MailObserver>, interval: f64) {
         let interval = if interval.is_nan() {
@@ -474,7 +509,11 @@ impl MailCore {
         }
     }
 
-    /// Asks the sync thread for a full pass now. Returns at once.
+    /// Asks the sync thread for a full pass now, and every push stream to
+    /// check its connection. Returns at once. Call it when the owner asks
+    /// and when the Mac wakes from sleep (`NSWorkspace.didWakeNotification`):
+    /// network changes are noticed by the core itself, but a wake with the
+    /// same network may not post one.
     pub fn sync_now(&self) {
         if let Some(running) = self.running() {
             running.sync_now();

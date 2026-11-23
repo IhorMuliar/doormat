@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-use doormat_text::{Readable, readable};
+use doormat_text::{Readable, find_code, readable};
 
 fn render(r: &Readable) -> String {
     let mut s = String::new();
@@ -93,4 +93,29 @@ fn link_ranges_are_labels() {
             last = l.end;
         }
     }
+}
+
+/// One-time codes in the fixtures: the two code mails give their code (as
+/// pasted, without the space), every other kind of mail gives none.
+#[test]
+fn codes_in_fixtures() {
+    let cases = [
+        ("login_code.html", "Your sign-in code", Some("481907")),
+        ("cyrillic_code.html", "Код подтверждения", Some("734912")),
+        ("receipt_nested.html", "Your receipt", None),
+        ("shipping.html", "Your order has shipped", None),
+        ("cyrillic_receipt.html", "Ваш чек", None),
+        ("newsletter.html", "This week", None),
+        ("reply_gmail.html", "Re: plans", None),
+        ("reply_outlook.html", "RE: plans", None),
+        ("malformed.html", "", None),
+        ("promo_zero_font.html", "Sale", None),
+        ("order_layout.html", "Your order", None),
+    ];
+    for (name, subject, want) in cases {
+        let r = readable(None, Some(&read(name)));
+        assert_eq!(find_code(subject, &r.text).as_deref(), want, "{name}");
+    }
+    let plain = readable(Some(&read("plain_reply.txt")), None);
+    assert_eq!(find_code("Re: the plan", &plain.text), None);
 }

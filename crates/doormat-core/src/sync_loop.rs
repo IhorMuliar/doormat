@@ -30,16 +30,34 @@
 //! - **Stale text** (a new converter): reconverted on this thread before
 //!   the first pass, never on the caller's. If it fails, the pass still
 //!   runs, so queued actions are still sent.
+//! - **Push**: after a pass, every account whose backend can push gets a
+//!   stream, kept open on a thread of its own (see [`crate::push`]). When a
+//!   stream connects or reports a change, that account alone is synced
+//!   (others are not); news that comes while a pass runs makes one more
+//!   pass after it, so a burst costs at most two. While every account's
+//!   stream is connected, the timed full pass waits
+//!   [`LoopOptions::push_interval`] (5 min) instead of the interval: it is
+//!   only a safety net then. A stream that drops brings the interval back
+//!   at once, so mail is never later than the timer would have had it.
+//!   [`SyncWaker::sync_now`] also makes the streams check their connections,
+//!   as a network change does.
+//! - **New mail**: after every pass, what it stored as new mail and is
+//!   still unseen in the inbox goes to [`SyncObserver::arrived`] in one
+//!   call, newest first; see `Store::take_arrivals` and
+//!   [`crate::ANNOUNCE_WINDOW`].
 //! - **Stopping** cancels the network wait in progress (the engine makes
-//!   dropping a step safe), shuts the runtime down without waiting for its
-//!   blocking tasks, and joins the thread. No callback starts after
-//!   [`SyncLoop::stop`] returns.
+//!   dropping a step safe), ends the push thread, shuts the runtime down
+//!   without waiting for its blocking tasks, and joins the thread. No
+//!   callback starts after [`SyncLoop::stop`] returns. A stream never holds
+//!   the sync lock and never delays a stop.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::api::ErrorKind;
+use crate::api::{AccountInfo, ErrorKind};
+use crate::push::{PushHub, PushNotice, PushNoticeKind, PushStatus};
 use crate::facade::{CoreError, CoreResult};
 use crate::local::lock;
 use crate::syncer::{Cancel, Connector, Syncer};
@@ -67,6 +85,19 @@ pub trait SyncObserver: Send + Sync {
     fn changed(&self);
     /// The state moved: a job started or ended, or its error changed.
     fn state(&self, state: &SyncState);
+    /// New mail that deserves a notification, newest first: everything
+    /// one pass brought, in one call (after its `changed`), so a batch can
+    /// be shown as one summary. Each message is announced at most once,
+    /// ever (see `Store::take_arrivals` for the rules). Not called when
+    /// there is none.
+    fn arrived(&self, mail: &[crate::Arrival]) {
+        let _ = mail;
+    }
+    /// A push stream event, as it happened (with its time), relayed on the
+    /// loop's thread; for diagnostics such as `doormat watch`.
+    fn push(&self, notice: &PushNotice) {
+        let _ = notice;
+    }
 }
 
 /// The loop's timing. [`SyncLoop::start`] clamps every value to a sane
@@ -80,6 +111,15 @@ pub struct LoopOptions {
     /// The longest wait for the next timed pass after failures (never less
     /// than `interval`).
     pub max_backoff: Duration,
+    /// Keep a push stream open for every account whose backend has one.
+    pub push: bool,
+    /// The time between full passes while every account has a push stream
+    /// open (never less than `interval`). The timer is then only a safety
+    /// net, for an event the server failed to send.
+    pub push_interval: Duration,
+    /// The Darwin notification that means the network changed (see
+    /// [`crate::NETWORK_CHANGE`]), or `None` to not listen for one.
+    pub network_key: Option<String>,
 }
 
 impl Default for LoopOptions {
@@ -88,6 +128,9 @@ impl Default for LoopOptions {
             interval: Duration::from_secs(60),
             busy_retry: Duration::from_secs(1),
             max_backoff: Duration::from_secs(15 * 60),
+            push: true,
+            push_interval: Duration::from_secs(5 * 60),
+            network_key: Some(crate::NETWORK_CHANGE.to_owned()),
         }
     }
 }
@@ -99,16 +142,30 @@ const MAX_WAIT: Duration = Duration::from_secs(24 * 3600);
 const MIN_BUSY_RETRY: Duration = Duration::from_millis(50);
 const MAX_BUSY_RETRY: Duration = Duration::from_secs(60);
 
+/// How long after a stream gave up for a reason other than a refused
+/// password (no push on the server, a set-up problem) it is tried again.
+const RETRY_GAVE_UP: Duration = Duration::from_secs(30 * 60);
+
+/// After a pass asked for by push fails, a full pass follows this soon.
+/// Push said there is something to fetch, and the longer push timer must
+/// not leave it for minutes. The typical cause is a pooled connection a
+/// restarted server has closed; the failed account's backend is made anew
+/// for the next pass. If that full pass fails too, the usual backoff runs.
+const RETRY_PUSHED: Duration = Duration::from_secs(2);
+
 impl LoopOptions {
     /// These options with the interval between 1 s and a day, the busy
-    /// retry between 50 ms and a minute, and the backoff cap between the
-    /// interval and a day.
+    /// retry between 50 ms and a minute, and the backoff cap and the push
+    /// interval between the interval and a day.
     pub fn clamped(&self) -> Self {
         let interval = self.interval.clamp(MIN_INTERVAL, MAX_WAIT);
         LoopOptions {
             interval,
             busy_retry: self.busy_retry.clamp(MIN_BUSY_RETRY, MAX_BUSY_RETRY),
             max_backoff: self.max_backoff.clamp(interval, MAX_WAIT),
+            push: self.push,
+            push_interval: self.push_interval.clamp(interval, MAX_WAIT),
+            network_key: self.network_key.clone(),
         }
     }
 
@@ -120,6 +177,19 @@ impl LoopOptions {
         let factor = 1u32 << failures.saturating_sub(1).min(16);
         self.interval.saturating_mul(factor).min(cap)
     }
+
+    /// The wait from the end of a full pass to the next timed one: the
+    /// backoff after failures, else the push interval while push covers
+    /// every account, else the interval.
+    fn timed_wait(&self, failures: u32, push_covers_all: bool) -> Duration {
+        if failures > 0 {
+            self.backoff(failures)
+        } else if push_covers_all {
+            self.push_interval
+        } else {
+            self.interval
+        }
+    }
 }
 
 /// `now + d`, or a day from now if that overflows.
@@ -130,9 +200,16 @@ fn after(now: Instant, d: Duration) -> Instant {
 /// What the thread has been asked to do.
 #[derive(Debug, Default)]
 struct Wake {
+    /// A full pass.
     pass: bool,
+    /// Passes for these accounts only (their push streams asked).
+    accounts: BTreeSet<i64>,
     flush: bool,
     stop: bool,
+    /// Every push stream should check its connection (a sync was asked for).
+    kick: bool,
+    /// Push news to hand to the observer, in order.
+    notices: Vec<PushNotice>,
 }
 
 struct Shared {
@@ -168,9 +245,14 @@ pub struct SyncWaker {
 }
 
 impl SyncWaker {
-    /// Asks for a full pass now (after the one running, if any).
+    /// Asks for a full pass now (after the one running, if any), and for
+    /// every push stream to check its connection: what the app calls when
+    /// the owner asks, and should call when the Mac wakes from sleep.
     pub fn sync_now(&self) {
-        lock(&self.shared.wake).pass = true;
+        let mut wake = lock(&self.shared.wake);
+        wake.pass = true;
+        wake.kick = true;
+        drop(wake);
         self.shared.cv.notify_one();
     }
 
@@ -211,7 +293,7 @@ impl SyncLoop {
             .name("doormat-sync".into())
             .spawn(move || {
                 let _finished = Finished(theirs.clone());
-                run(syncer, observer.as_ref(), &theirs, &options);
+                run(syncer, observer.as_ref(), theirs, &options);
             })
             .map_err(CoreError::Runtime)?;
         Ok(SyncLoop {
@@ -228,7 +310,8 @@ impl SyncLoop {
         }
     }
 
-    /// Asks for a full pass now.
+    /// Asks for a full pass now, and for push streams to check their
+    /// connections (see [`SyncWaker::sync_now`]).
     pub fn sync_now(&self) {
         self.waker().sync_now();
     }
@@ -243,13 +326,13 @@ impl SyncLoop {
         self.shared.stopping()
     }
 
-    /// Ends the loop: cancels the network wait in progress, if any, and
-    /// waits for the thread to finish, so no observer callback starts after
-    /// this returns. What the current job had committed stays. Safe to call
-    /// more than once and from several threads at once (each waits for the
-    /// end). Called from the loop's own thread (inside an observer
-    /// callback), it only asks: the thread ends when the callback returns
-    /// and makes no further callbacks.
+    /// Ends the loop: cancels the network wait in progress, if any, ends
+    /// the push thread, and waits for both threads to finish, so no
+    /// observer callback starts after this returns. What the current job
+    /// had committed stays. Safe to call more than once and from several
+    /// threads at once (each waits for the end). Called from the loop's own
+    /// thread (inside an observer callback), it only asks: the thread ends
+    /// when the callback returns and makes no further callbacks.
     pub fn stop(&self) {
         lock(&self.shared.wake).stop = true;
         self.shared.cancel.cancel();
@@ -275,10 +358,22 @@ impl Drop for SyncLoop {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Job {
+    /// A full pass, every account.
     Pass,
+    /// A pass for these accounts, asked for by their push streams.
+    Accounts(Vec<i64>),
     Flush,
+    /// No network: hand push news to the observer, reconnect streams if
+    /// asked, and set the timer again (push health may have changed).
+    Relay { notices: Vec<PushNotice>, kick: bool },
+}
+
+impl Job {
+    fn is_pass(&self) -> bool {
+        matches!(self, Job::Pass | Job::Accounts(_))
+    }
 }
 
 /// Talks to the observer: each state once, and nothing once a stop has
@@ -312,25 +407,48 @@ impl Reporter<'_> {
             self.observer.changed();
         }
     }
+
+    fn arrived(&self, mail: &[crate::Arrival]) {
+        if !mail.is_empty() && !self.shared.stopping() {
+            self.observer.arrived(mail);
+        }
+    }
+
+    fn push(&self, notice: &PushNotice) {
+        if !self.shared.stopping() {
+            self.observer.push(notice);
+        }
+    }
 }
 
-/// Waits until there is a job, or `None` when the loop is to stop. A
-/// requested job waits for `blocked_until` (another process's sync); a
-/// timed pass waits for `next_pass`.
+/// Waits until there is a job, or `None` when the loop is to stop. Push
+/// news is relayed at once; a requested job waits for `blocked_until`
+/// (another process's sync); a timed pass waits for `next_pass`.
 fn next_job(shared: &Shared, next_pass: Instant, blocked_until: Option<Instant>) -> Option<Job> {
     let mut wake = lock(&shared.wake);
     loop {
         if wake.stop {
             return None;
         }
+        if !wake.notices.is_empty() || wake.kick {
+            return Some(Job::Relay {
+                notices: std::mem::take(&mut wake.notices),
+                kick: std::mem::take(&mut wake.kick),
+            });
+        }
         let now = Instant::now();
         let blocked = blocked_until.filter(|t| *t > now);
         if blocked.is_none() {
             if wake.pass || now >= next_pass {
                 wake.pass = false;
-                // A pass pushes queued actions first.
+                // A pass pushes queued actions first, and covers every
+                // account.
                 wake.flush = false;
+                wake.accounts.clear();
                 return Some(Job::Pass);
+            }
+            if !wake.accounts.is_empty() {
+                return Some(Job::Accounts(std::mem::take(&mut wake.accounts).into_iter().collect()));
             }
             if wake.flush {
                 wake.flush = false;
@@ -382,20 +500,11 @@ pub fn unsent(n: u64) -> String {
     }
 }
 
-/// The caption for the failing accounts (distinct captions joined with
-/// " · "), or `None` if none failed. The full reasons go to the log.
-fn failures(outcomes: &[crate::SyncOutcome]) -> Option<String> {
-    let mut captions: Vec<String> = Vec::new();
-    for o in outcomes {
-        if let Err(e) = &o.result {
-            log(&format!("{}: {}", o.address, e.message));
-            let c = caption(e.kind, &o.address);
-            if !captions.contains(&c) {
-                captions.push(c);
-            }
-        }
-    }
-    (!captions.is_empty()).then(|| captions.join(" · "))
+/// The caption for one account's failure; the full reason goes to the log.
+fn account_caption(o: &crate::SyncOutcome) -> Option<String> {
+    let e = o.result.as_ref().err()?;
+    log(&format!("{}: {}", o.address, e.message));
+    Some(caption(e.kind, &o.address))
 }
 
 /// The detailed reason for a failure, on standard error (which the app's
@@ -406,7 +515,7 @@ fn log(detail: &str) {
 
 /// The state's error: every distinct caption among the parts, joined with
 /// " · ".
-fn join(parts: [&Option<String>; 3]) -> Option<String> {
+fn join(parts: [&Option<String>; 4]) -> Option<String> {
     let mut out: Vec<&str> = Vec::new();
     for c in parts.iter().filter_map(|p| p.as_deref()).flat_map(|p| p.split(" · ")) {
         if !out.contains(&c) {
@@ -416,28 +525,117 @@ fn join(parts: [&Option<String>; 3]) -> Option<String> {
     (!out.is_empty()).then(|| out.join(" · "))
 }
 
+/// True when every account has a push connection open, so the timer can
+/// wait the longer push interval.
+fn push_covers(push: &PushHub, accounts: &[AccountInfo]) -> bool {
+    let entries = push.entries();
+    !accounts.is_empty()
+        && accounts.iter().all(|a| {
+            entries
+                .iter()
+                .any(|(id, _, status)| *id == a.id && *status == PushStatus::Connected)
+        })
+}
+
+/// Gives every account that should have a push stream one, and ends the
+/// streams of accounts that are gone. A stream comes from the backend the
+/// account's last pass used, so an account whose pass failed gets one
+/// after its next good pass. A stream that gave up on a refused password
+/// is replaced only after a pass of that account succeeded (`ok`), so a
+/// wrong password is never retried by push; one that gave up for another
+/// reason, after [`RETRY_GAVE_UP`].
+fn refresh_push<C: Connector>(push: &mut PushHub, syncer: &mut Syncer<C>, accounts: &[AccountInfo], ok: &[i64]) {
+    let entries = push.entries();
+    for (id, _, _) in &entries {
+        if !accounts.iter().any(|a| a.id == *id) {
+            push.unwatch(*id);
+        }
+    }
+    for a in accounts {
+        let identity = (a.address.clone(), a.server_url.clone());
+        let want = match entries.iter().find(|(id, _, _)| *id == a.id) {
+            None => true,
+            Some((_, made_for, _)) if *made_for != identity => true,
+            Some((_, _, PushStatus::GaveUp { auth: true, .. })) => ok.contains(&a.id),
+            Some((_, _, PushStatus::GaveUp { auth: false, at })) => at.elapsed() >= RETRY_GAVE_UP,
+            Some(_) => false,
+        };
+        if want && let Some(stream) = syncer.push_stream(a.id) {
+            push.watch(a.id, identity, stream);
+        }
+    }
+}
+
+/// Asks for a flush when actions are queued: a pass that failed before it
+/// could push leaves its send to one.
+fn flush_if_pending<C: Connector>(syncer: &mut Syncer<C>, shared: &Shared) {
+    if syncer.pending_actions().unwrap_or(1) > 0 {
+        lock(&shared.wake).flush = true;
+    }
+}
+
 /// The loop's thread.
-fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared: &Shared, options: &LoopOptions) {
+fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared: Arc<Shared>, options: &LoopOptions) {
     let mut report = Reporter {
         observer,
-        shared,
+        shared: &shared,
         state: SyncState::default(),
     };
     let mut failed_passes: u32 = 0;
+    // When the last full pass ended: the timer counts from there.
+    let mut last_full: Option<Instant> = None;
     let mut next_pass = Instant::now();
+    // A full pass soon, after a pass asked for by push failed.
+    let mut retry_soon: Option<Instant> = None;
     let mut blocked_until = None;
     let mut text_checked = false;
-    // What the last pass, and the last flush since it, said was wrong.
+    // What is wrong: the last full pass as a whole (or "no account"),
+    // each account as of its latest pass, and the last flush since.
     let mut pass_error: Option<String> = None;
+    let mut account_errors: BTreeMap<i64, String> = BTreeMap::new();
     let mut flush_error: Option<String> = None;
+    let mut accounts: Vec<AccountInfo> = Vec::new();
+    // Push news arrives on the push thread; it only sets flags here, and
+    // the loop relays it on its own thread.
+    let theirs = shared.clone();
+    let mut push = PushHub::new(
+        Arc::new(move |notice: PushNotice| {
+            let mut wake = lock(&theirs.wake);
+            if matches!(notice.kind, PushNoticeKind::Connected | PushNoticeKind::Changed) {
+                wake.accounts.insert(notice.account_id);
+            }
+            wake.notices.push(notice);
+            drop(wake);
+            theirs.cv.notify_one();
+        }),
+        options.network_key.clone(),
+    );
     // Commits by other connections up to now are in what the window's
     // first read will show.
     let _ = syncer.foreign_change();
-    while let Some(job) = next_job(shared, next_pass, blocked_until) {
+    while let Some(job) = next_job(&shared, next_pass, blocked_until) {
+        if let Job::Relay { notices, kick } = &job {
+            for n in notices {
+                report.push(n);
+            }
+            if *kick {
+                push.kick();
+            }
+            if let Some(end) = last_full {
+                next_pass = after(end, options.timed_wait(failed_passes, push_covers(&push, &accounts)));
+            }
+            if let Some(t) = retry_soon {
+                next_pass = next_pass.min(t);
+            }
+            continue;
+        }
+        if job == Job::Pass {
+            retry_soon = None;
+        }
         blocked_until = None;
         report.busy(true);
         let mut changed = false;
-        let result = match job {
+        let result = match &job {
             Job::Pass => {
                 if !text_checked {
                     match syncer.text_is_stale().and_then(|stale| {
@@ -460,7 +658,9 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
                 }
                 syncer.sync()
             }
+            Job::Accounts(ids) => syncer.sync_accounts(ids),
             Job::Flush => syncer.flush(),
+            Job::Relay { .. } => unreachable!("relayed above"),
         };
         // Whatever the outcome, committed pages may have changed the lists;
         // and another process may have written meanwhile.
@@ -473,62 +673,109 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
             report.changed();
         }
         let now = Instant::now();
+        let mut ok: Vec<i64> = Vec::new();
         match result {
             Err(CoreError::Stopped) => return,
             Err(CoreError::Busy) => {
                 // Keep the job and stay busy: someone else is syncing.
                 let mut wake = lock(&shared.wake);
-                match job {
+                match &job {
                     Job::Pass => wake.pass = true,
+                    Job::Accounts(ids) => wake.accounts.extend(ids.iter().copied()),
                     Job::Flush => wake.flush = true,
+                    Job::Relay { .. } => {}
                 }
                 blocked_until = Some(after(now, options.busy_retry));
                 continue;
             }
             Err(e) => {
                 log(&e.to_string());
-                let c = Some(caption(crate::error_kind(&e), ""));
-                match job {
+                let c = caption(crate::error_kind(&e), "");
+                match &job {
                     Job::Pass => {
-                        pass_error = c;
+                        pass_error = Some(c);
                         failed_passes += 1;
-                        next_pass = after(now, options.backoff(failed_passes));
+                        last_full = Some(now);
                         // The pass failed before it could push: the send
                         // request stays, tried once more as a flush.
-                        if syncer.pending_actions().unwrap_or(1) > 0 {
-                            lock(&shared.wake).flush = true;
-                        }
+                        flush_if_pending(&mut syncer, &shared);
                     }
-                    Job::Flush => flush_error = c,
+                    Job::Accounts(ids) => {
+                        for id in ids {
+                            account_errors.insert(*id, c.clone());
+                        }
+                        retry_soon = Some(after(now, RETRY_PUSHED));
+                        flush_if_pending(&mut syncer, &shared);
+                    }
+                    Job::Flush | Job::Relay { .. } => flush_error = Some(c),
                 }
             }
-            Ok(outcomes) if job == Job::Pass && outcomes.is_empty() => {
-                // Nothing to sync: the window shows how to add an account.
-                pass_error = Some(NO_ACCOUNT.into());
-                flush_error = None;
-                failed_passes = 0;
-                next_pass = after(now, options.interval);
-            }
-            Ok(outcomes) => match job {
-                Job::Pass => {
-                    pass_error = failures(&outcomes);
-                    if pass_error.is_some() {
-                        failed_passes += 1;
-                        next_pass = after(now, options.backoff(failed_passes));
-                        // An account may have failed before its push (a
-                        // Keychain hiccup): the send request stays, tried
-                        // once more as a flush.
-                        if syncer.pending_actions().unwrap_or(1) > 0 {
-                            lock(&shared.wake).flush = true;
+            Ok(outcomes) => {
+                ok = outcomes.iter().filter(|o| o.result.is_ok()).map(|o| o.account_id).collect();
+                match &job {
+                    Job::Pass => {
+                        last_full = Some(now);
+                        account_errors = outcomes
+                            .iter()
+                            .filter_map(|o| Some((o.account_id, account_caption(o)?)))
+                            .collect();
+                        // Nothing to sync: the window shows how to add an account.
+                        pass_error = outcomes.is_empty().then(|| NO_ACCOUNT.to_owned());
+                        if account_errors.is_empty() {
+                            failed_passes = 0;
+                            flush_error = None;
+                        } else {
+                            failed_passes += 1;
+                            // An account may have failed before its push (a
+                            // Keychain hiccup): the send request stays, tried
+                            // once more as a flush.
+                            flush_if_pending(&mut syncer, &shared);
                         }
-                    } else {
-                        failed_passes = 0;
-                        flush_error = None;
-                        next_pass = after(now, options.interval);
+                    }
+                    Job::Accounts(_) => {
+                        for o in &outcomes {
+                            match account_caption(o) {
+                                Some(c) => {
+                                    account_errors.insert(o.account_id, c);
+                                }
+                                None => {
+                                    account_errors.remove(&o.account_id);
+                                }
+                            }
+                        }
+                        if outcomes.iter().any(|o| o.result.is_err()) {
+                            retry_soon = Some(after(now, RETRY_PUSHED));
+                            flush_if_pending(&mut syncer, &shared);
+                        }
+                    }
+                    Job::Flush | Job::Relay { .. } => {
+                        let captions: Vec<String> = outcomes.iter().filter_map(account_caption).collect();
+                        flush_error = (!captions.is_empty()).then(|| captions.join(" · "));
                     }
                 }
-                Job::Flush => flush_error = failures(&outcomes),
-            },
+            }
+        }
+        if job.is_pass() {
+            // New mail, after the reload it belongs to.
+            match syncer.take_arrivals() {
+                Ok(mail) => report.arrived(&mail),
+                Err(e) => log(&format!("reading new mail: {e}")),
+            }
+            match syncer.accounts() {
+                Ok(a) => accounts = a,
+                Err(e) => log(&format!("reading the accounts: {e}")),
+            }
+            if options.push {
+                refresh_push(&mut push, &mut syncer, &accounts, &ok);
+            }
+            // Errors of accounts that are gone go with them.
+            account_errors.retain(|id, _| accounts.iter().any(|a| a.id == *id));
+        }
+        if let Some(end) = last_full {
+            next_pass = after(end, options.timed_wait(failed_passes, push_covers(&push, &accounts)));
+        }
+        if let Some(t) = retry_soon {
+            next_pass = next_pass.min(t);
         }
         // Actions the server has not taken yet are part of the state, and a
         // pass that leaves any is not a clean success.
@@ -545,12 +792,14 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
             Some(n) => Some(unsent(n)),
             None => Some(caption(ErrorKind::Storage, "")),
         };
+        let accounts_caption =
+            (!account_errors.is_empty()).then(|| account_errors.values().cloned().collect::<Vec<_>>().join(" · "));
         let mut state = SyncState {
             busy: false,
-            error: join([&pass_error, &flush_error, &notice]),
+            error: join([&pass_error, &accounts_caption, &flush_error, &notice]),
             ..report.state.clone()
         };
-        if job == Job::Pass && pass_error.is_none() && pending == Some(0) {
+        if job.is_pass() && pass_error.is_none() && account_errors.is_empty() && pending == Some(0) {
             state.last_success = Some(SystemTime::now());
         }
         report.set(state);
@@ -580,11 +829,14 @@ mod tests {
             interval: Duration::MAX,
             busy_retry: Duration::ZERO,
             max_backoff: Duration::ZERO,
+            push_interval: Duration::ZERO,
+            ..LoopOptions::default()
         }
         .clamped();
         assert_eq!(wild.interval, MAX_WAIT);
         assert_eq!(wild.busy_retry, MIN_BUSY_RETRY, "zero cannot spin");
         assert_eq!(wild.max_backoff, MAX_WAIT);
+        assert_eq!(wild.push_interval, MAX_WAIT, "never below the interval");
         let tiny = LoopOptions {
             interval: Duration::from_nanos(1),
             ..LoopOptions::default()
@@ -602,9 +854,9 @@ mod tests {
         assert_eq!(unsent(3), "3 actions not sent yet");
         let off = Some("Offline".to_owned());
         let n = Some(unsent(2));
-        assert_eq!(join([&off, &None, &n]).as_deref(), Some("Offline · 2 actions not sent yet"));
-        assert_eq!(join([&None, &None, &None]), None);
+        assert_eq!(join([&off, &None, &None, &n]).as_deref(), Some("Offline · 2 actions not sent yet"));
+        assert_eq!(join([&None, &None, &None, &None]), None);
         let store = Some("Local storage problem".to_owned());
-        assert_eq!(join([&store, &off, &store]).as_deref(), Some("Local storage problem · Offline"));
+        assert_eq!(join([&store, &off, &None, &store]).as_deref(), Some("Local storage problem · Offline"));
     }
 }

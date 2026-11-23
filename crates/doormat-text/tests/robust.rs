@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use doormat_text::{MAX_TEXT, Readable, Source, from_html, from_plain, readable};
+use doormat_text::{MAX_TEXT, Readable, Source, find_code, from_html, from_plain, readable};
 
 /// Link ranges are ordered, non-empty, inside the text, on char boundaries.
 fn valid(r: &Readable) {
@@ -297,4 +297,81 @@ fn speed_typical_message() {
         assert_eq!(r.links.len(), 300);
     }
     assert!(t.elapsed() < Duration::from_secs(2));
+}
+
+/// One-time code detection on hostile text: huge lines, endless numbers,
+/// endless code words, many lines that each look like a code. Each must
+/// finish fast (it runs on every message at sync) and give no code.
+#[test]
+fn find_code_hostile_input() {
+    let max = MAX_TEXT;
+    let cut = |s: String| s[..s.len().min(max)].to_owned();
+    let cases = [
+        // One line of code words and codes, all different.
+        cut((0..200_000).map(|i| format!("code {:06} ", 100_000 + i % 900_000)).collect()),
+        // Digits joined by single spaces, forever.
+        cut("1 ".repeat(400_000)),
+        cut("12 34 ".repeat(100_000)),
+        // A code word on every line with a different code under each.
+        cut((0..60_000).map(|i| format!("Your verification code\n{:06}\n", 100_000 + i)).collect()),
+        // Code words and punctuation with no digits.
+        cut("verification code: ".repeat(40_000)),
+        // A single enormous word.
+        cut("7".repeat(max)),
+        cut("A1".repeat(max / 2)),
+        // Hyphens and capitals that almost make a code.
+        cut("K7-Q2-Z ".repeat(80_000)),
+        // Multibyte text with digits.
+        cut("Код підтвердження ﻿٤٨٢٩١٣ 😀1234😀 ".repeat(15_000)),
+    ];
+    for text in &cases {
+        let t = Instant::now();
+        let got = find_code("Your verification code", text);
+        assert_eq!(got, None, "input starting {:?}", &text[..40.min(text.len())]);
+        assert!(t.elapsed() < Duration::from_secs(2), "slow on input starting {:?}", &text[..40.min(text.len())]);
+    }
+    // A huge subject.
+    let subject = "Your verification code is 482913 ".repeat(100_000);
+    let t = Instant::now();
+    let _ = find_code(&subject, &subject);
+    assert!(t.elapsed() < Duration::from_secs(2));
+}
+
+/// Random pieces of code mail, glued at random: nothing may panic, and a
+/// code, when found, is 4 to 10 ASCII letters and digits.
+#[test]
+fn find_code_random_pieces() {
+    const PIECES: &[&str] = &[
+        "code", "Code:", "код", "kodas", "PIN", "OTP", "verification", "sign", "in", "is", "your", "-", "—",
+        "482913", "4829", "482", "913", "48291375", "2026", "G-482913", "K7Q2ZP", "A1B2-C3D4", "order",
+        "zip", "promo", "off", "20%", "$9", "грн", "minutes", "#", "@acme.example", "#482913", "****",
+        "•", "\n", "\n\n", " ", "  ", "\u{A0}", "\u{202F}", ".", ",", ":", "/", "(", ")", "«", "»",
+        "підтвердження", "patvirtinimo", "одноразовий", "пароль", "one-time", "password", "😀", "\u{0}",
+        "> ", "Ä", "ß", "İ", "\u{301}", "1", "2", "3",
+    ];
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..10_000 {
+        let mut subject = String::new();
+        let mut text = String::new();
+        for _ in 0..(next() % 8) {
+            subject.push_str(PIECES[(next() % PIECES.len() as u64) as usize]);
+            subject.push(' ');
+        }
+        for _ in 0..(next() % 120) {
+            text.push_str(PIECES[(next() % PIECES.len() as u64) as usize]);
+            if next() % 3 > 0 {
+                text.push(' ');
+            }
+        }
+        if let Some(c) = find_code(&subject, &text) {
+            assert!((4..=10).contains(&c.len()), "{c:?} from {subject:?} / {text:?}");
+            assert!(c.bytes().all(|b| b.is_ascii_alphanumeric()), "{c:?}");
+        }
+    }
 }

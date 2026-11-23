@@ -11,8 +11,22 @@ import Foundation
 ///   from that keychain file instead (development; never the login one).
 /// - `DOORMAT_SYNC_INTERVAL=seconds`: time between sync passes (default 60).
 /// - `--fake-core` or `DOORMAT_CORE=fake`: the in-memory fake core instead;
-///   `DOORMAT_FAKE_ROWS=N`, `DOORMAT_FAKE_ARRIVE=seconds` and
+///   `DOORMAT_FAKE_ROWS=N`, `DOORMAT_FAKE_ARRIVE=seconds`,
+///   `DOORMAT_FAKE_ARRIVE_BATCH=N` (letters per arrival) and
 ///   `DOORMAT_FAKE_ERROR=text` shape it.
+/// - `--fake-notifications` or `DOORMAT_FAKE_NOTIFICATIONS=1`: the in-memory
+///   notification centre and login item instead of the system's;
+///   `DOORMAT_FAKE_PERMISSION=allowed|denied|banners-off|not-determined`
+///   sets what it answers.
+///
+/// The system's notification centre, the login item and the owner's hotkey
+/// are used only by the owner's build: bundle identifier `local.doormat`,
+/// no `--fake-notifications`, no bench (`systemIntegration`). Any other
+/// bundle (the test build, `local.doormat.test`) gets the in-memory centre
+/// and login item and the test hotkey ⌃⌥⇧⌘F19, and never opens the default
+/// store: without `DOORMAT_DB` it runs on the fake core. So a test run can
+/// never prompt, post a banner, add a login item, take ⌃⌥M or touch the
+/// owner's mail.
 /// - `--measure` or `DOORMAT_MEASURE=1`: print timings to stderr.
 /// - `--bench=launch|memory|speed|show-key|snapshot`: a scripted measurement
 ///   (see `Bench`) on whichever core was chosen; implies `--measure` and
@@ -21,23 +35,41 @@ struct LaunchOptions {
     var fakeCore: Bool
     var fakeRows: Int?
     var fakeArrivalEvery: Duration?
+    var fakeArrivalBatch: Int
     var fakeSyncError: String?
+    var fakePermission: NotificationPermission
+    /// The owner's build, on the system's services (see above).
+    var systemIntegration: Bool
     var database: String
     var keychain: String?
     var syncInterval: Double
     var measure: Bool
     var bench: Bench.Mode?
 
-    init(arguments: [String] = CommandLine.arguments, environment: [String: String] = ProcessInfo.processInfo.environment) {
+    /// The owner's build's bundle identifier.
+    static let ownerBundleID = "local.doormat"
+
+    init(arguments: [String] = CommandLine.arguments, environment: [String: String] = ProcessInfo.processInfo.environment,
+         bundleID: String? = Bundle.main.bundleIdentifier) {
         let env = environment.filter { !$0.value.isEmpty }
         bench = arguments.lazy
             .compactMap { $0.hasPrefix("--bench=") ? Bench.Mode(rawValue: String($0.dropFirst("--bench=".count))) : nil }
             .first
+        let fakeNotifications = arguments.contains("--fake-notifications") || env["DOORMAT_FAKE_NOTIFICATIONS"] == "1"
+        systemIntegration = bundleID == Self.ownerBundleID && !fakeNotifications && bench == nil
         fakeCore = arguments.contains("--fake-core") || env["DOORMAT_CORE"] == "fake"
+            || (bundleID != Self.ownerBundleID && env["DOORMAT_DB"] == nil)
         fakeRows = env["DOORMAT_FAKE_ROWS"].flatMap(Int.init)
         if bench == .speed, fakeCore { fakeRows = fakeRows ?? 400 }
         fakeArrivalEvery = env["DOORMAT_FAKE_ARRIVE"].flatMap(Double.init).map { .milliseconds(Int($0 * 1000)) }
+        fakeArrivalBatch = env["DOORMAT_FAKE_ARRIVE_BATCH"].flatMap(Int.init) ?? 1
         fakeSyncError = env["DOORMAT_FAKE_ERROR"]
+        fakePermission = switch env["DOORMAT_FAKE_PERMISSION"] {
+        case "denied": .denied
+        case "banners-off": .bannersOff
+        case "not-determined": .notDetermined
+        default: .allowed
+        }
         database = env["DOORMAT_DB"] ?? Self.defaultDatabase
         keychain = env["DOORMAT_KEYCHAIN"]
         syncInterval = env["DOORMAT_SYNC_INTERVAL"].flatMap(Double.init).map { max(1, $0) } ?? 60
@@ -56,6 +88,7 @@ struct LaunchOptions {
         return FakeMailCore(
             sample: fakeRows.map { .bulk($0) } ?? .standard,
             arrivalEvery: fakeArrivalEvery,
+            arrivalBatch: fakeArrivalBatch,
             syncError: fakeSyncError)
     }
 }

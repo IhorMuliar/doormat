@@ -69,6 +69,9 @@ pub(crate) struct Session {
     pub username: String,
     pub state: String,
     pub limits: CoreLimits,
+    /// The EventSource URI template as the server wrote it, unexpanded and
+    /// not yet moved onto the base origin (see `push::event_source_url`).
+    pub event_source_url: Option<String>,
     /// Enforces the server's `maxConcurrentRequests`.
     limiter: Semaphore,
 }
@@ -80,6 +83,20 @@ pub(crate) struct Client {
     credentials: Credentials,
     trust_session_urls: bool,
     session: RwLock<Option<Arc<Session>>>,
+}
+
+/// What a [`Client`] is for, which decides how its HTTP client is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Use {
+    /// Method calls: one timeout for the whole request, HTTP/2 when the
+    /// server offers it.
+    Api { timeout: Duration },
+    /// One long-lived push response: no overall timeout (the stream
+    /// watches the server's keep-alive itself), HTTP/1.1 only, so that
+    /// dropping a dead stream closes its TCP connection instead of leaving
+    /// a shared HTTP/2 connection in the pool for method calls to hang on,
+    /// and TCP keep-alive as a second line.
+    Stream,
 }
 
 /// One method invocation: name, arguments, call id.
@@ -144,7 +161,7 @@ impl Client {
     pub(crate) fn new(
         base: Url,
         credentials: Credentials,
-        timeout: Duration,
+        usage: Use,
         trust_session_urls: bool,
     ) -> BackendResult<Self> {
         let host = base.host_str().map(str::to_owned);
@@ -159,11 +176,17 @@ impl Client {
                 attempt.stop()
             }
         });
-        let http = reqwest::Client::builder()
+        let builder = reqwest::Client::builder()
             .redirect(policy)
             .connect_timeout(Duration::from_secs(15))
-            .timeout(timeout)
-            .user_agent(concat!("doormat/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("doormat/", env!("CARGO_PKG_VERSION")));
+        let builder = match usage {
+            Use::Api { timeout } => builder.timeout(timeout),
+            Use::Stream => builder
+                .http1_only()
+                .tcp_keepalive(Duration::from_secs(30)),
+        };
+        let http = builder
             .build()
             .map_err(|e| BackendError::Protocol(format!("cannot build the HTTP client: {e}")))?;
         Ok(Self {
@@ -188,6 +211,54 @@ impl Client {
         let fresh = Arc::new(self.fetch_session().await?);
         *slot = Some(fresh.clone());
         Ok(fresh)
+    }
+
+    /// Drops the cached session, so the next call fetches it again (a push
+    /// stream does after every lost connection, in case its URL moved).
+    pub(crate) async fn forget_session(&self) {
+        *self.session.write().await = None;
+    }
+
+    /// Resolves a URL the session named, by the same rule as `apiUrl`
+    /// (see [`resolve_session_url`]).
+    pub(crate) fn session_url(&self, raw: &str) -> BackendResult<Url> {
+        resolve_session_url(raw, &self.base, self.trust_session_urls)
+    }
+
+    /// Opens an EventSource response at `url` (already resolved by
+    /// [`session_url`](Client::session_url), so the credentials only go to
+    /// the configured origin). Fails unless the server answers 2xx with
+    /// `text/event-stream`.
+    pub(crate) async fn open_event_stream(&self, url: Url) -> BackendResult<reqwest::Response> {
+        let response = self
+            .credentials
+            .authorize(self.http.get(url))
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .header(reqwest::header::CACHE_CONTROL, "no-cache")
+            .send()
+            .await
+            .map_err(transport_error)?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+        ) {
+            return Err(BackendError::Refused(format!(
+                "the server has no push endpoint ({})",
+                response.status()
+            )));
+        }
+        let response = check_status(response).await?;
+        let kind = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if !kind.trim_start().starts_with("text/event-stream") {
+            return Err(BackendError::Protocol(format!(
+                "the push endpoint answered with {kind:?}, not an event stream"
+            )));
+        }
+        Ok(response)
     }
 
     async fn fetch_session(&self) -> BackendResult<Session> {
@@ -280,6 +351,7 @@ pub(crate) fn session_from_wire(
         username: wire.username,
         state: wire.state,
         limits,
+        event_source_url: wire.event_source_url,
         limiter: Semaphore::new(limits.max_concurrent_requests.max(1)),
     })
 }

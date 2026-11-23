@@ -475,6 +475,7 @@ fn links_preview_and_originals_round_trip() {
                 html: Some("<p>Track <a href=x>here</a></p>"),
                 text_plain: Some("Track here: https://t.example/1"),
                 needs_original: true,
+                code: Some("482913"),
             },
         )
         .unwrap();
@@ -951,4 +952,120 @@ fn coalesced_moves_end_as_the_moves_one_by_one() {
     // A later deciding move replaces both.
     s.apply_action(id, &Action::Restore).unwrap();
     assert_eq!(queue(&s), [Action::Restore]);
+}
+
+/// Stores messages first seen by a sync and records each as an arrival,
+/// in one batch, as the engine does for new mail.
+fn arrive(s: &mut Store, a: AccountId, messages: &[FetchedMessage]) {
+    let mut batch = s.begin_sync(a).unwrap();
+    for m in messages {
+        let up = batch.upsert(m, &Body { code: Some("4821"), ..Body::text("x") }).unwrap();
+        if up.created {
+            batch.note_arrival(&m.remote_id, m.received_at).unwrap();
+        }
+    }
+    batch.commit().unwrap();
+}
+
+/// Only unseen inbox mail with nothing done to it, received since the
+/// cutoff, is announced; newest first; every arrival is decided once and
+/// for all; a message removed and stored again is never announced twice.
+#[test]
+fn arrivals_are_announced_once_and_only_when_still_new() {
+    let (mut s, a) = setup();
+    let now = 1_800_000_000;
+    let mut seen = msg("seen", now - 10, "in", "read elsewhere");
+    seen.seen = true;
+    arrive(
+        &mut s,
+        a,
+        &[
+            msg("old", now - 3600 * 13, "in", "too old"),
+            msg("new1", now - 60, "in", "first"),
+            msg("new2", now - 30, "in", "second"),
+            msg("junk", now - 20, "junk", "spam"),
+            seen,
+            msg("acted", now - 5, "in", "put away here"),
+            msg("both", now - 4, "in", "in junk too"),
+        ],
+    );
+    // In the inbox and in Junk: Junk wins, never announced.
+    let mut both = msg("both", now - 4, "in", "in junk too");
+    both.mailbox_ids.push("junk".into());
+    s.upsert_message(a, &both, "x", None).unwrap();
+    let acted = s.find_message(a, "acted").unwrap().unwrap();
+    s.apply_action(acted, &Action::SetFlagged(true)).unwrap();
+    assert_eq!(s.pending_arrivals().unwrap(), 7);
+
+    let got = s.take_arrivals(now - 12 * 3600, now - 36 * 3600).unwrap();
+    assert_eq!(subjects(&got), ["second", "first"], "newest first, the rest passed over");
+    assert_eq!(got[0].code.as_deref(), Some("4821"));
+    assert_eq!(s.pending_arrivals().unwrap(), 0);
+    assert!(s.take_arrivals(now - 12 * 3600, now - 36 * 3600).unwrap().is_empty());
+
+    // Marked unseen again, or removed and listed again by a relisting:
+    // still never announced a second time.
+    let first = s.find_message(a, "new1").unwrap().unwrap();
+    let mut batch = s.begin_sync(a).unwrap();
+    batch.remove(&["new1".to_owned(), "seen".to_owned()]).unwrap();
+    batch.commit().unwrap();
+    let mut again = msg("seen", now - 10, "in", "read elsewhere");
+    again.seen = false;
+    arrive(&mut s, a, &[msg("new1", now - 60, "in", "first"), again, msg("new3", now, "in", "third")]);
+    assert_ne!(s.find_message(a, "new1").unwrap().unwrap(), first, "stored anew");
+    assert_eq!(subjects(&s.take_arrivals(now - 12 * 3600, now - 36 * 3600).unwrap()), ["third"]);
+
+    // Decided arrivals are forgotten once too old to matter.
+    let kept: i64 = s.connection().query_row("SELECT count(*) FROM arrivals", [], |r| r.get(0)).unwrap();
+    s.take_arrivals(now, now + 1).unwrap();
+    let left: i64 = s.connection().query_row("SELECT count(*) FROM arrivals", [], |r| r.get(0)).unwrap();
+    assert_eq!((kept, left), (8, 0));
+}
+
+/// The caught-up mark: set by a page that reached the end of the feed,
+/// cleared by a relisting, set again when it finishes; removing an account
+/// removes its arrivals.
+#[test]
+fn caught_up_follows_the_feed_and_relistings() {
+    let (mut s, a) = setup();
+    assert!(!s.account(a).unwrap().unwrap().caught_up, "a new account has not synced");
+    let mut batch = s.begin_sync(a).unwrap();
+    batch.set_cursor(Some(&Cursor("c1".into()))).unwrap();
+    batch.set_caught_up().unwrap();
+    batch.commit().unwrap();
+    assert!(s.account(a).unwrap().unwrap().caught_up);
+    s.begin_relist(a).unwrap();
+    let acc = s.account(a).unwrap().unwrap();
+    assert!(acc.relisting && !acc.caught_up);
+    let mut batch = s.begin_sync(a).unwrap();
+    batch.finish_relist().unwrap();
+    batch.commit().unwrap();
+    assert!(s.account(a).unwrap().unwrap().caught_up);
+
+    arrive(&mut s, a, &[msg("r1", 1, "in", "x")]);
+    s.remove_account(a).unwrap();
+    let left: i64 = s.connection().query_row("SELECT count(*) FROM arrivals", [], |r| r.get(0)).unwrap();
+    assert_eq!(left, 0);
+}
+
+/// One row by id, with its code; `None` once the message is gone.
+#[test]
+fn a_row_by_id_carries_the_code() {
+    let (mut s, a) = setup();
+    let mut batch = s.begin_sync(a).unwrap();
+    let up = batch
+        .upsert(&msg("r1", 10, "in", "Sign in"), &Body { code: Some("482913"), ..Body::text("Your code is 482913") })
+        .unwrap();
+    batch.commit().unwrap();
+    let row = s.row(up.id).unwrap().unwrap();
+    assert_eq!((row.subject.as_str(), row.code.as_deref()), ("Sign in", Some("482913")));
+    assert_eq!(s.list(ListKind::Inbox, 10, None).unwrap()[0].code.as_deref(), Some("482913"));
+    assert_eq!(s.message(up.id).unwrap().unwrap().code.as_deref(), Some("482913"));
+    let changed = s.set_codes(&[(up.id, None), (MessageId(999), Some("1"))]).unwrap();
+    assert_eq!(changed, 1);
+    assert_eq!(s.row(up.id).unwrap().unwrap().code, None);
+    let mut batch = s.begin_sync(a).unwrap();
+    batch.remove(&["r1".to_owned()]).unwrap();
+    batch.commit().unwrap();
+    assert_eq!(s.row(up.id).unwrap(), None);
 }

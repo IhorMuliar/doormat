@@ -10,6 +10,10 @@ import Synchronization
 /// triggers reads everything anyway), and only the latest state is kept.
 /// The reload itself keeps the selection on the same message and is thrown
 /// away if a key press changed the list meanwhile (see `CatchUpModel`).
+///
+/// Arrivals are never coalesced: each call is one batch the core reports
+/// exactly once, so each is handed on whole, with the moment it was heard
+/// (to measure how long it takes to reach the notification centre).
 final class CoreEvents: Sendable {
     private struct Pending {
         var change = false
@@ -35,6 +39,14 @@ final class CoreEvents: Sendable {
         worker.toMain { [self] in
             pending.withLock { $0.change = false }
             model?.coreChanged()
+        }
+    }
+
+    /// The core's `onArrival`, on any thread.
+    @Sendable func arrived(_ rows: [MailRow]) {
+        let heard = ProcessInfo.processInfo.systemUptime
+        worker.toMain { [self] in
+            model?.arrived(rows, heardAt: heard)
         }
     }
 

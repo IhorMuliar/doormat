@@ -33,6 +33,7 @@ const VISIBLE: &[&str] = &[
     "sender_email",
     "subject",
     "preview",
+    "code",
 ];
 
 impl Store {

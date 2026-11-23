@@ -22,8 +22,16 @@ import QuartzCore
 ///   subjects it acts on.
 /// - `snapshot`: draws the panel's own views in light and dark into PNGs in
 ///   DOORMAT_SNAPSHOT_DIR (no screen capture, so no permission), for
-///   the list, an open letter with links, a junk row, the toast and the
-///   empty state.
+///   the list, an open letter with links, a junk row, the letter a
+///   notification opened, the caption while notifications are off, the toast
+///   and the empty state.
+/// - `notify` (fake core, in-memory notification centre): new mail by
+///   `syncNow` to the request handed to the centre; a banner button handled
+///   with the panel hidden (main-thread CPU, and whether the app came
+///   forward, the panel showed or the front app changed); a banner click to
+///   the single letter on screen, then Esc; banners withdrawn by ⌫.
+///
+/// Every bench runs on the in-memory notification centre (`LaunchOptions`).
 ///
 /// Every mode but `show-key` shows the panel without making it key and hands
 /// keys straight to it, so a bench run on a Mac someone is typing on never
@@ -34,7 +42,7 @@ import QuartzCore
 /// synthesis and so a permission).
 @MainActor
 final class Bench {
-    enum Mode: String { case speed, memory, launch, showKey = "show-key", snapshot, flow }
+    enum Mode: String { case speed, memory, launch, showKey = "show-key", snapshot, flow, notify }
 
     var launchReadyMs: Double?
 
@@ -43,12 +51,16 @@ final class Bench {
     private let panel: PanelController
     private let hotKey: HotKey
     private let measure: Measure
+    private let center: InMemoryBannerCenter?
+    private let announcer: MailAnnouncer
     private let syncNow: () -> Void
     private var awaiting: (prefix: String, resume: (Measure.Sample?) -> Void)?
 
     init(mode: Mode, model: CatchUpModel, panel: PanelController, hotKey: HotKey, measure: Measure,
-         syncNow: @escaping () -> Void) {
+         center: InMemoryBannerCenter?, announcer: MailAnnouncer, syncNow: @escaping () -> Void) {
         self.syncNow = syncNow
+        self.center = center
+        self.announcer = announcer
         self.mode = mode
         self.model = model
         self.panel = panel
@@ -81,7 +93,112 @@ final class Bench {
         case .flow:
             await flow()
             NSApp.terminate(nil)
+        case .notify:
+            await notify()
+            NSApp.terminate(nil)
         }
+    }
+
+    // MARK: Notifications
+
+    private func notify() async {
+        guard let center else { return emit("bench failed: notify needs the in-memory centre") }
+        var handOff: [Double] = []
+        announcer.onMeasure = { line in
+            if let ms = line.split(separator: " ").first(where: { $0.hasPrefix("ms=") }).flatMap({ Double($0.dropFirst(3)) }) {
+                handOff.append(ms)
+            }
+        }
+        // 1. New mail to the request handed to the centre.
+        let arrivals = reps(40)
+        for _ in 0..<arrivals {
+            let before = center.added.count
+            syncNow()
+            _ = await wait(seconds: 2, until: { center.added.count > before })
+            await jitter()
+        }
+        summarizeValues("arrival-to-request", handOff)
+        emit("bench banners added=\(center.added.count) shown=\(center.shown.count) tracked=\(announcer.bannersTracked)")
+
+        // 2. Banner buttons with the panel hidden.
+        let me = ProcessInfo.processInfo.processIdentifier
+        var cpu: [Double] = [], done: [Double] = []
+        var activated = 0, shownPanel = 0, inFront = 0
+        for banner in center.added.filter({ $0.id.hasPrefix("mail-") }).suffix(reps(20)) {
+            guard center.shown[banner.id] != nil, let id = BannerRules.messageID(ofLetter: banner.id) else { continue }
+            let action = center.actions(of: banner.id).first?.id ?? BannerRules.putAwayAction
+            // Main-thread CPU and time from the response to the row off the
+            // list (the core's state read on the worker in between).
+            // Time and CPU are read where the put-away changes the counts
+            // (the status callback, inside the put-away), so the polling
+            // below costs nothing measured.
+            var at: (time: CFTimeInterval, cpu: UInt64)?
+            let status = model.onStatusChange
+            model.onStatusChange = { counts, state in
+                if at == nil { at = (CACurrentMediaTime(), Measure.threadCPU()) }
+                status?(counts, state)
+            }
+            let t0 = CACurrentMediaTime(), c0 = Measure.threadCPU()
+            center.respond(BannerResponse(bannerID: banner.id, kind: .action(action)))
+            _ = await wait(seconds: 2, until: { self.model.row(id: id) == nil })
+            model.onStatusChange = status
+            if let at {
+                done.append((at.time - t0) * 1000)
+                cpu.append(Double(at.cpu - c0) / 1e6)
+            }
+            await pause(30)
+            if NSApp.isActive { activated += 1 }
+            if panel.isShown { shownPanel += 1 }
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == me { inFront += 1 }
+        }
+        summarizeValues("banner-action-main-thread-cpu", cpu)
+        summarizeValues("banner-action-to-row-gone", done)
+        emit("bench banner-action n=\(cpu.count) app-activated=\(activated) panel-shown=\(shownPanel) doormat-frontmost=\(inFront)")
+
+        // 3. A banner click to the single letter on screen, then Esc.
+        var opens: [Double] = []
+        var leftBehind = 0
+        for _ in 0..<reps(10) {
+            let before = center.added.count
+            syncNow()
+            _ = await wait(seconds: 2, until: { center.added.count > before })
+            guard let banner = center.added.last, let id = BannerRules.messageID(ofLetter: banner.id) else { continue }
+            let t0 = CACurrentMediaTime()
+            center.respond(BannerResponse(bannerID: banner.id, kind: .open))
+            let shown = await wait(seconds: 2, every: 0.2, until: {
+                guard self.panel.isShown, self.model.single?.id == id, case .loaded = self.model.letter else { return false }
+                return true
+            })
+            if shown { opens.append((CACurrentMediaTime() - t0) * 1000) }
+            await pause(100)
+            post(keyCode: kVK_Escape, chars: "\u{1B}")
+            _ = await wait(seconds: 2, until: { !self.panel.isShown })
+            if panel.isShown || model.single != nil { leftBehind += 1 }
+            await jitter()
+        }
+        summarizeValues("banner-open-to-single-letter", opens)
+        emit("bench banner-open n=\(opens.count) left-open-after-esc=\(leftBehind)")
+
+        // 4. ⌫ in the list withdraws a banner.
+        let before = center.removed.count, added = center.added.count
+        syncNow()
+        _ = await wait(seconds: 2, until: { center.added.count > added })
+        if let banner = center.added.last, let id = BannerRules.messageID(ofLetter: banner.id) {
+            _ = await show()
+            model.click(id)
+            model.click(id)
+            post(keyCode: kVK_Delete, chars: "\u{7F}")
+            let withdrawn = await wait(seconds: 2, until: { center.removed.count > before })
+            emit("bench withdraw-on-putaway \(withdrawn ? "ok" : "failed")")
+            await hide()
+        }
+    }
+
+    private func summarizeValues(_ label: String, _ values: [Double]) {
+        let v = values.sorted()
+        guard !v.isEmpty else { return emit("bench \(label) n=0") }
+        let p95 = v[min(v.count - 1, Int((Double(v.count) * 0.95).rounded(.up)) - 1)]
+        emit("bench \(label) n=\(v.count) median=\(f(v[v.count / 2]))ms p95=\(f(p95))ms max=\(f(v.last!))ms")
     }
 
     // MARK: Modes
@@ -226,13 +343,33 @@ final class Bench {
         let put = await self.next("key-") { self.post(keyCode: kVK_Delete, chars: "\u{7F}") }
         _ = await next("putaway subject=\(firstSubject) gone-at-once=\(first.map { model.row(id: $0) == nil } ?? false) cpu=\(f(put?.value("cpu") ?? -1))ms frame=\(f(put?.value("frame") ?? -1))ms")
 
-        // 3. New mail with no key press: by the timer, then by syncNow.
+        // 3. New mail with no key press: by the timer, then by syncNow. Each
+        // must also be announced (the in-memory centre stands in for the
+        // system's); the second is then put away from its banner's button.
+        var announced: Banner?
         for how in ["timer", "syncNow"] {
             let wanted = await next("waiting-new-mail-\(how)")
             let asked = CACurrentMediaTime()
             if how == "syncNow" { syncNow() }
             let shown = await wait(seconds: 90, until: { self.model.rows.contains { $0.subject == wanted } })
-            _ = await next("new-mail-\(how) shown=\(shown) after=\(f(CACurrentMediaTime() - asked))s selected-kept=\(model.selectedID != nil)")
+            let bannered = await wait(seconds: 10, until: { self.center?.shown.values.contains { $0.subtitle == wanted } == true })
+            announced = center?.shown.values.first { $0.subtitle == wanted }
+            _ = await next("new-mail-\(how) shown=\(shown) after=\(f(CACurrentMediaTime() - asked))s selected-kept=\(model.selectedID != nil) banner=\(bannered) buttons=\(announced.map { center?.actions(of: $0.id).map(\.title).joined(separator: "|") ?? "" } ?? "none")")
+        }
+        if let banner = announced, let center, let id = BannerRules.messageID(ofLetter: banner.id) {
+            let action = center.actions(of: banner.id).last?.id ?? BannerRules.putAwayAction
+            await hide()
+            center.respond(BannerResponse(bannerID: banner.id, kind: .action(action)))
+            let gone = await wait(seconds: 5, until: { self.model.row(id: id) == nil })
+            _ = await next("banner-putaway subject=\(banner.subtitle) gone-at-once=\(gone) panel-shown=\(panel.isShown) app-active=\(NSApp.isActive) withdrawn=\(center.shown[banner.id] == nil)")
+            _ = await show()
+            await pause(200)
+            // The banner's put-away is on the take-back stack like ⌫: Z
+            // brings it back first.
+            _ = await self.next("key-") { self.post(keyCode: kVK_ANSI_Z, chars: "z") }
+            _ = await next("takeback-banner subject=\(banner.subtitle) back-at-once=\(model.row(id: id) != nil)")
+        } else {
+            _ = await next("banner-putaway failed: no banner for the new mail")
         }
 
         // 4. Take back the put-away: back on screen and on the server.
@@ -289,6 +426,26 @@ final class Bench {
             if let junk = model.rows.first(where: { $0.place == .junk }) { model.click(junk.id); model.click(junk.id) }
             await pause(200)
             snap(dir, "\(name)-junk-selected")
+        }
+        // The letter a notification opened (GitHub's, with a code), shown alone.
+        if let coded = model.rows.first(where: { $0.code != nil }) {
+            await hide()
+            panel.openFromNotification(coded.id)
+            _ = await wait(seconds: 2, until: { self.panel.isShown && self.model.single != nil })
+            await pause(300)
+            snap(dir, "dark-single-letter")
+            model.handle(.escape)
+            _ = await wait(seconds: 2, until: { !self.panel.isShown })
+            _ = await show()
+            await pause(200)
+        }
+        if let center {
+            center.permissionValue = .denied
+            announcer.refreshPermission()
+            await pause(300)
+            snap(dir, "dark-notifications-off")
+            center.permissionValue = .allowed
+            announcer.refreshPermission()
         }
         model.handle(.putAway)
         await pause(200)
@@ -441,11 +598,13 @@ final class Bench {
         try? await Task.sleep(for: .milliseconds(ms))
     }
 
-    private func wait(seconds: Double, until condition: @escaping () -> Bool) async -> Bool {
+    /// Polls `condition` every `every` milliseconds (5 by default; finer
+    /// where the wait itself is what is measured).
+    private func wait(seconds: Double, every: Double = 5, until condition: @escaping () -> Bool) async -> Bool {
         let deadline = CACurrentMediaTime() + seconds
         while !condition() {
             if CACurrentMediaTime() > deadline { return false }
-            await pause(5)
+            try? await Task.sleep(for: .microseconds(Int(every * 1000)))
         }
         return true
     }

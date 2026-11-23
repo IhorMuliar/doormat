@@ -28,6 +28,8 @@
 	<string>NSApplication</string>
 	<key>NSSupportsAutomaticTermination</key>
 	<false/>
+	<key>NSUserNotificationAlertStyle</key>
+	<string>alert</string>
 	<key>NSSupportsSuddenTermination</key>
 	<true/>
 </dict>

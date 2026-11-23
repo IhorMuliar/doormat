@@ -5,6 +5,7 @@
 mod bench;
 mod out;
 mod scratch;
+mod watch;
 
 use std::io::{BufWriter, IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -33,6 +34,11 @@ Mail
   sync [--verify]       send queued actions, then fetch what changed; with
                         --verify also compare everything with the server
   flush                 send queued actions only
+  watch [--interval S] [--no-push] [--for S]
+                        run the app's sync loop: keep a push stream open
+                        per account and print, with timestamps, what each
+                        stream reports and what each pass announced as new
+                        mail, until Ctrl-C (or for S seconds)
   reconvert [--all]     rebuild every message's readable text from its
                         stored originals with this build's converter;
                         --all rewrites even unchanged ones, which also
@@ -186,16 +192,18 @@ fn main() -> ExitCode {
     }
 }
 
+/// The keychain passwords come from: DOORMAT_KEYCHAIN names a keychain file
+/// to use instead of the default one, so development runs never touch the
+/// login keychain.
+fn keychain() -> KeychainSecrets {
+    match std::env::var_os("DOORMAT_KEYCHAIN").filter(|p| !p.is_empty()) {
+        Some(file) => KeychainSecrets::with("doormat", Some(PathBuf::from(file))),
+        None => KeychainSecrets::new(),
+    }
+}
+
 fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
-    let open = || {
-        // DOORMAT_KEYCHAIN names a keychain file to use instead of the
-        // default one, so development runs never touch the login keychain.
-        let secrets = match std::env::var_os("DOORMAT_KEYCHAIN").filter(|p| !p.is_empty()) {
-            Some(file) => KeychainSecrets::with("doormat", Some(PathBuf::from(file))),
-            None => KeychainSecrets::new(),
-        };
-        Doormat::open_with_secrets(db, Box::new(secrets)).map_err(Fail::from)
-    };
+    let open = || Doormat::open_with_secrets(db, Box::new(keychain())).map_err(Fail::from);
     match command {
         "help" => {
             println!("{USAGE}");
@@ -210,6 +218,20 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
             let wait = !args.flag("--no-wait");
             args.done()?;
             sync(&open()?, verify, wait)
+        }
+        "watch" => {
+            let interval = args.number("--interval", 60)?;
+            let push = !args.flag("--no-push");
+            let run_for = args.value("--for")?.map(|v| v.parse::<u64>()).transpose().map_err(|_| usage("--for takes seconds"))?;
+            args.done()?;
+            let secrets: std::sync::Arc<dyn doormat_core::SecretStore> = std::sync::Arc::new(keychain());
+            watch::watch(
+                db,
+                secrets,
+                std::time::Duration::from_secs(u64::from(interval)),
+                push,
+                run_for.map(std::time::Duration::from_secs),
+            )
         }
         "flush" => {
             let wait = !args.flag("--no-wait");
@@ -618,6 +640,9 @@ fn show(core: &Doormat, ids: &[i64]) -> Res {
         }
         writeln!(w, "Date:     {}", out::long_date(m.sent_at.unwrap_or(m.summary.received_at)))?;
         writeln!(w, "Subject:  {}", out::line(&m.summary.subject))?;
+        if let Some(code) = &m.summary.code {
+            writeln!(w, "Code:     {}", out::line(code))?;
+        }
         let mut state = vec![out::location(m.summary.location).to_owned()];
         if m.summary.kept {
             state.push("kept".into());

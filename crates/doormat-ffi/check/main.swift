@@ -43,6 +43,14 @@ final class Observer: MailObserver, @unchecked Sendable {
         cond.unlock()
     }
 
+    private(set) var announced: [MailRow] = []
+
+    func arrived(rows: [MailRow]) {
+        cond.lock()
+        announced.append(contentsOf: rows)
+        cond.unlock()
+    }
+
     /// How many jobs have ended so far.
     var jobs: Int {
         cond.lock()

@@ -21,13 +21,19 @@
 //! The client is a thin layer over `reqwest` and `serde_json` rather than a
 //! JMAP library, so the same HTTP stack can serve the Gmail API and
 //! Microsoft Graph backends and the dependency tree stays small.
+//!
+//! [`doormat_model::Backend::push`] gives an EventSource stream
+//! ([`JmapPush`]) on its own HTTP client; see [`push`] for what it asks the
+//! server for and how it tells a dead connection.
 
 mod backend;
 mod client;
 mod convert;
 mod cursor;
 mod protocol;
+pub mod push;
 mod time;
 
 pub use backend::{JmapBackend, JmapBuilder};
 pub use client::Credentials;
+pub use push::JmapPush;

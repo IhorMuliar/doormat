@@ -26,6 +26,8 @@ pub struct Body<'a> {
     /// The converter judged the text unable to stand in for the message
     /// (image-only mail): the reader offers the original instead.
     pub needs_original: bool,
+    /// The one-time code found in the subject and text, shown on the row.
+    pub code: Option<&'a str>,
 }
 
 impl<'a> Body<'a> {
@@ -158,12 +160,39 @@ impl<'a> SyncBatch<'a> {
         Ok(())
     }
 
-    /// Ends a relisting: clears [`Account::relisting`](crate::Account) and
-    /// its marks. Commit it together with the removal of what the listing
-    /// no longer contained.
-    pub fn finish_relist(&mut self) -> Result<()> {
+    /// Records a message this batch stores for the first time as new
+    /// mail to announce (see [`Store::take_arrivals`](crate::Store::take_arrivals)),
+    /// in the same transaction as the message itself. A message recorded
+    /// once, ever, is never recorded again, even if it was removed and
+    /// stored anew since.
+    pub fn note_arrival(&mut self, remote_id: &str, received_at: doormat_model::Timestamp) -> Result<()> {
         self.tx
-            .execute("UPDATE accounts SET relisting = 0 WHERE id = ?1", [self.account.0])?;
+            .prepare_cached(
+                "INSERT OR IGNORE INTO arrivals (account_id, remote_id, received_at) VALUES (?1, ?2, ?3)",
+            )?
+            .execute(params![self.account.0, remote_id, received_at])?;
+        Ok(())
+    }
+
+    /// Marks the account's change feed as followed to its end (see
+    /// [`Account::caught_up`](crate::Account)): from now on, messages it
+    /// stores for the first time are new mail. Commit it with the page
+    /// that reached the end.
+    pub fn set_caught_up(&mut self) -> Result<()> {
+        self.tx
+            .prepare_cached("UPDATE accounts SET caught_up = 1 WHERE id = ?1 AND caught_up = 0")?
+            .execute([self.account.0])?;
+        Ok(())
+    }
+
+    /// Ends a relisting: clears [`Account::relisting`](crate::Account) and
+    /// its marks, and counts the account as caught up again. Commit it
+    /// together with the removal of what the listing no longer contained.
+    pub fn finish_relist(&mut self) -> Result<()> {
+        self.tx.execute(
+            "UPDATE accounts SET relisting = 0, caught_up = 1 WHERE id = ?1",
+            [self.account.0],
+        )?;
         self.tx
             .execute("DELETE FROM relist_seen WHERE account_id = ?1", [self.account.0])?;
         Ok(())
@@ -306,7 +335,7 @@ fn upsert(tx: &Transaction<'_>, account: AccountId, m: &FetchedMessage, body: &B
         Some((id, old_hash)) => {
             tx.prepare_cached(
                 "UPDATE messages SET received_at = ?2, seen = ?3, flagged = ?4, has_attachments = ?5,
-                 sender_name = ?6, sender_email = ?7, subject = ?8, preview = ?9, fts_hash = ?10
+                 sender_name = ?6, sender_email = ?7, subject = ?8, preview = ?9, fts_hash = ?10, code = ?11
                  WHERE id = ?1",
             )?
             .execute(params![
@@ -319,15 +348,16 @@ fn upsert(tx: &Transaction<'_>, account: AccountId, m: &FetchedMessage, body: &B
                 sender.map(|a| a.email.as_str()),
                 m.subject,
                 preview,
-                hash
+                hash,
+                body.code
             ])?;
             (id, old_hash != hash)
         }
         None => {
             tx.prepare_cached(
                 "INSERT INTO messages (account_id, remote_id, received_at, seen, flagged,
-                 has_attachments, sender_name, sender_email, subject, preview, fts_hash)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                 has_attachments, sender_name, sender_email, subject, preview, fts_hash, code)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             )?
             .execute(params![
                 account.0,
@@ -340,7 +370,8 @@ fn upsert(tx: &Transaction<'_>, account: AccountId, m: &FetchedMessage, body: &B
                 sender.map(|a| a.email.as_str()),
                 m.subject,
                 preview,
-                hash
+                hash,
+                body.code
             ])?;
             (tx.last_insert_rowid(), true)
         }
@@ -504,18 +535,18 @@ pub(crate) fn mailbox_with_role(conn: &Connection, account: AccountId, role: Rol
         .ok_or(StoreError::MissingMailbox { account, role })
 }
 
-/// Replaces a stored message's readable text, preview, links and
+/// Replaces a stored message's readable text, preview, links, code and
 /// `needs_original` verdict (the rest of `body` is ignored) and rewrites its rows in both full-text indexes,
 /// leaving its id, mailboxes, markers, attachments and queued actions
 /// alone. Returns whether it rewrote anything: only if something changed,
 /// unless `always`, which rewrites the stored text and both index rows
 /// regardless (a repair for a damaged index).
 pub(crate) fn rewrite_text(tx: &Transaction<'_>, id: MessageId, body: &Body<'_>, always: bool) -> Result<bool> {
-    type Row = (String, i64, String, String, String, String, String, String, Option<String>, bool);
+    type Row = (String, i64, String, String, String, String, String, String, Option<String>, bool, Option<String>);
     let row: Option<Row> = tx
         .prepare_cached(
             "SELECT m.subject, m.fts_hash, m.preview, d.body_text, d.links,
-                    d.from_addrs, d.to_addrs, d.cc_addrs, d.delivered_to, d.needs_original
+                    d.from_addrs, d.to_addrs, d.cc_addrs, d.delivered_to, d.needs_original, m.code
              FROM messages m JOIN message_details d ON d.message_id = m.id WHERE m.id = ?1",
         )?
         .query_row([id.0], |r| {
@@ -530,10 +561,12 @@ pub(crate) fn rewrite_text(tx: &Transaction<'_>, id: MessageId, body: &Body<'_>,
                 r.get(7)?,
                 r.get(8)?,
                 r.get(9)?,
+                r.get(10)?,
             ))
         })
         .optional()?;
-    let Some((subject, old_hash, old_preview, old_text, old_links, from, to, cc, delivered_to, old_needs)) = row
+    let Some((subject, old_hash, old_preview, old_text, old_links, from, to, cc, delivered_to, old_needs, old_code)) =
+        row
     else {
         return Ok(false);
     };
@@ -544,6 +577,7 @@ pub(crate) fn rewrite_text(tx: &Transaction<'_>, id: MessageId, body: &Body<'_>,
         && old_preview == preview
         && old_links == links
         && old_needs == body.needs_original
+        && old_code.as_deref() == body.code
     {
         return Ok(false);
     }
@@ -558,8 +592,8 @@ pub(crate) fn rewrite_text(tx: &Transaction<'_>, id: MessageId, body: &Body<'_>,
 
     tx.prepare_cached("UPDATE message_details SET body_text = ?2, links = ?3, needs_original = ?4 WHERE message_id = ?1")?
         .execute(params![id.0, body.text, links, body.needs_original])?;
-    tx.prepare_cached("UPDATE messages SET preview = ?2, fts_hash = ?3 WHERE id = ?1")?
-        .execute(params![id.0, preview, hash])?;
+    tx.prepare_cached("UPDATE messages SET preview = ?2, fts_hash = ?3, code = ?4 WHERE id = ?1")?
+        .execute(params![id.0, preview, hash, body.code])?;
     if always || hash != old_hash {
         tx.prepare_cached("DELETE FROM message_fts WHERE rowid = ?1")?.execute([id.0])?;
         tx.prepare_cached(

@@ -218,6 +218,7 @@ impl Local {
                 kept: m.flagged,
                 has_files,
                 location: Location::from_role(m.role),
+                code: m.code,
             },
             account_address,
             from: people(m.from),
@@ -254,6 +255,22 @@ impl Local {
             has_original_html: m.has_original_html,
             needs_original: m.needs_original,
         }))
+    }
+
+    /// One message's list row with its account's address, or `None` when
+    /// the message is not stored (any more): what a notification is read
+    /// again by, to act on it or to withdraw it once it was dealt with on
+    /// another device. One indexed read.
+    pub fn row(&self, id: i64) -> CoreResult<Option<(MessageSummary, String)>> {
+        let store = self.store();
+        let read = store.snapshot(|s| {
+            let Some(r) = s.row(MessageId(id))? else {
+                return Ok(None);
+            };
+            let address = s.account(r.account)?.map(|a| a.address).unwrap_or_default();
+            Ok(Some((MessageSummary::from_row(r), address)))
+        })?;
+        Ok(read)
     }
 
     /// The message's original HTML, when it was stored.

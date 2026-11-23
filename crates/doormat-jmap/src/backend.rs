@@ -5,13 +5,14 @@ use std::time::Duration;
 
 use doormat_model::{
     Action, Backend, BackendError, BackendResult, Changes, Cursor, FetchedMessage, Mailbox,
-    RemoteId, Role,
+    PushStream, RemoteId, Role,
 };
 use reqwest::Url;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::client::{Call, Client, Credentials, method_error};
+use crate::client::{Call, Client, Credentials, Use, method_error};
+use crate::push::JmapPush;
 use crate::convert;
 use crate::cursor::{Anchor, Phase, Position};
 use crate::protocol::{
@@ -52,9 +53,19 @@ pub struct JmapBuilder {
     page_size: usize,
     timeout: Duration,
     trust_session_urls: bool,
+    ping: Duration,
 }
 
 impl JmapBuilder {
+    /// The keep-alive interval a push stream asks the server for (default
+    /// 60 s; see [`crate::push`]). A stream that hears nothing for about
+    /// one and a half intervals takes its connection for dead. Stalwart
+    /// sends no ping more often than every 30 s, whatever is asked.
+    pub fn ping_interval(mut self, every: Duration) -> Self {
+        self.ping = every.max(Duration::from_secs(1));
+        self
+    }
+
     /// Messages per page of the initial listing and of `Email/changes`
     /// (default 500). Never more than the server's `maxObjectsInGet`, whatever
     /// is set here. Tests use small pages to exercise paging without
@@ -93,14 +104,22 @@ impl JmapBuilder {
         }
         Ok(JmapBackend {
             client: Client::new(
-                base,
-                self.credentials,
-                self.timeout,
+                base.clone(),
+                self.credentials.clone(),
+                Use::Api {
+                    timeout: self.timeout,
+                },
                 self.trust_session_urls,
             )?,
             page_size: self.page_size,
             roles: Mutex::new(None),
             resolving: Mutex::new(()),
+            push: PushSettings {
+                base,
+                credentials: self.credentials,
+                trust_session_urls: self.trust_session_urls,
+                ping: self.ping,
+            },
         })
     }
 }
@@ -127,6 +146,17 @@ pub struct JmapBackend {
     /// Held for the whole of `mailboxes()`, so two calls on one backend
     /// cannot both find no archive and both create one.
     resolving: Mutex<()>,
+    /// What a push stream is built from: each gets its own HTTP client.
+    push: PushSettings,
+}
+
+/// The settings a [`JmapPush`] stream is made with.
+#[derive(Debug, Clone)]
+struct PushSettings {
+    base: Url,
+    credentials: Credentials,
+    trust_session_urls: bool,
+    ping: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +179,7 @@ impl JmapBackend {
             page_size: 500,
             timeout: Duration::from_secs(120),
             trust_session_urls: false,
+            ping: crate::push::PING,
         }
     }
 
@@ -802,6 +833,17 @@ impl Backend for JmapBackend {
             Action::SetSeen(on) => self.set_keyword(&account, id, "$seen", *on).await,
             Action::SetFlagged(on) => self.set_keyword(&account, id, "$flagged", *on).await,
         }
+    }
+
+    /// An EventSource stream on its own HTTP client (see [`JmapPush`]).
+    /// `None` only if that client cannot be built; a server without an
+    /// `eventSourceUrl` is found out on the first `next`, as
+    /// [`BackendError::Refused`].
+    fn push(&self) -> Option<Box<dyn PushStream>> {
+        let s = &self.push;
+        JmapPush::new(s.base.clone(), s.credentials.clone(), s.trust_session_urls, s.ping)
+            .ok()
+            .map(|p| Box::new(p) as Box<dyn PushStream>)
     }
 }
 

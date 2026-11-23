@@ -35,7 +35,7 @@ pub(crate) const PREFIX: &str = "1 2 3";
 pub(crate) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// The migrations, in order. Never edit one that has shipped; append.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
 
 /// Version 1. (Its accounts and message details gained columns in version
 /// 2.)
@@ -276,6 +276,41 @@ ALTER TABLE message_details ADD COLUMN needs_original INTEGER NOT NULL DEFAULT 0
 DELETE FROM settings WHERE key = 'converter_version';
 "#;
 
+/// Version 5: notifications and the code on the row.
+///
+/// - `messages.code`: the one-time code the converter found in the
+///   message (`doormat_text::find_code`), shown on the list row and offered
+///   on the notification. Computed at sync and at reconvert.
+/// - `accounts.caught_up`: the account's change feed has been followed to
+///   its end since the account was added or last relisted. Only messages
+///   first stored after that are new mail; the first full sync and a
+///   relisting bring old mail, which must never be announced. Accounts
+///   that already have a cursor and are not relisting have synced before.
+/// - `arrivals`: new mail to announce, and what was announced. A sync
+///   writes a row in the same transaction as the message it first stores,
+///   so a crash between the store and the announcement loses nothing.
+///   The announcer decides each row once (`state` 1 announced, 2 passed
+///   over: seen, moved, acted on, or too old by then) and never again. A
+///   row outlives its message, so a message removed and listed again (a
+///   relisting, a verify) is never announced twice; rows are pruned only
+///   once they are too old to be announced anyway.
+/// - The stored converter version is forgotten, so the next reconvert
+///   fills in the codes of mail stored before this version.
+const V5: &str = r#"
+ALTER TABLE messages ADD COLUMN code TEXT;
+ALTER TABLE accounts ADD COLUMN caught_up INTEGER NOT NULL DEFAULT 0;
+UPDATE accounts SET caught_up = 1 WHERE cursor IS NOT NULL AND relisting = 0;
+CREATE TABLE arrivals (
+    account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    remote_id    TEXT NOT NULL,
+    received_at  INTEGER NOT NULL,
+    state        INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account_id, remote_id)
+) WITHOUT ROWID;
+CREATE INDEX arrivals_pending ON arrivals(account_id) WHERE state = 0;
+DELETE FROM settings WHERE key = 'converter_version';
+"#;
+
 /// Brings the schema up to [`VERSION`].
 ///
 /// Each step runs in an immediate (write-locked) transaction that reads the
@@ -329,12 +364,13 @@ mod tests {
         migrate(&mut conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, VERSION);
-        let (cursor, url, relisting): (String, Option<String>, i64) = conn
-            .query_row("SELECT cursor, server_url, relisting FROM accounts", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        let (cursor, url, relisting, caught_up): (String, Option<String>, i64, i64) = conn
+            .query_row("SELECT cursor, server_url, relisting, caught_up FROM accounts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .unwrap();
         assert_eq!((cursor.as_str(), url, relisting), ("c1", None, 0));
+        assert_eq!(caught_up, 1, "an account that has synced before is caught up");
 
         // The rebuilt table still anchors the cascades, and ids are not reused.
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();

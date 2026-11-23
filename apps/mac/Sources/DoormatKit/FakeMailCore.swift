@@ -7,9 +7,12 @@ import Synchronization
 /// actions that return at once, callbacks on a background thread.
 ///
 /// Options (set by the app from the environment):
-/// - `arrivalEvery`: a new letter arrives on that interval (exercises
-///   `onChange` and reload-keeps-selection on screen). Off by default, so
-///   the idle app does no work at all.
+/// - `arrivalEvery`: new mail arrives on that interval, reported like the
+///   core does after a pass: `onChange`, then `onArrival` with the new rows
+///   (so banners and reload-keeps-selection can be seen on screen). Off by
+///   default, so the idle app does no work at all.
+/// - `arrivalBatch`: how many letters each arrival brings (1 by default; a
+///   number above `BannerRules.batchThreshold` shows the summary banner).
 /// - `syncError`: reported as the sync problem from the start, e.g. "offline".
 public final class FakeMailCore: MailCore {
     /// One stored message and its letter.
@@ -46,17 +49,21 @@ public final class FakeMailCore: MailCore {
         var arrivals = 0
         var onChange: (@Sendable () -> Void)?
         var onState: (@Sendable (SyncState) -> Void)?
+        var onArrival: (@Sendable ([MailRow]) -> Void)?
         var timer: DispatchSourceTimer?
     }
 
     private let state = Mutex(State())
     private let queue = DispatchQueue(label: "doormat.fake-core")
     private let arrivalEvery: Duration?
+    private let arrivalBatch: Int
     private let syncError: String?
 
     /// - Parameter sample: which invented mail to start with.
-    public init(sample: Sample = .standard, now: Date = Date(), arrivalEvery: Duration? = nil, syncError: String? = nil) {
+    public init(sample: Sample = .standard, now: Date = Date(), arrivalEvery: Duration? = nil, arrivalBatch: Int = 1,
+                syncError: String? = nil) {
         self.arrivalEvery = arrivalEvery
+        self.arrivalBatch = max(1, arrivalBatch)
         self.syncError = syncError
         let messages = sample.messages(now: now)
         state.withLock { s in
@@ -108,6 +115,13 @@ public final class FakeMailCore: MailCore {
         }
     }
 
+    public func row(id: Int64) throws -> MailRow? {
+        try state.withLock { s in
+            if s.failReads { throw FakeError.unreadable }
+            return s.messages[id]?.row
+        }
+    }
+
     public func apply(_ action: MailAction, to ids: [Int64]) throws {
         try state.withLock { s in
             if s.refuseNext {
@@ -131,7 +145,8 @@ public final class FakeMailCore: MailCore {
         }
     }
 
-    public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void) {
+    public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void,
+                      onArrival: @escaping @Sendable ([MailRow]) -> Void) {
         let timer: DispatchSourceTimer? = arrivalEvery.map { every in
             let t = DispatchSource.makeTimerSource(queue: queue)
             let seconds = Double(every.components.seconds) + Double(every.components.attoseconds) / 1e18
@@ -142,6 +157,7 @@ public final class FakeMailCore: MailCore {
         state.withLock { s in
             s.onChange = onChange
             s.onState = onState
+            s.onArrival = onArrival
             s.timer = timer
         }
         timer?.resume()
@@ -151,7 +167,7 @@ public final class FakeMailCore: MailCore {
         }
     }
 
-    /// A sync pass: reports busy, brings the next invented letter, reports
+    /// A sync pass: reports busy, brings the next invented mail, reports
     /// done. Lets "Check for Mail Now" show an arrival with the fake.
     public func syncNow() {
         queue.async { [weak self] in
@@ -167,6 +183,7 @@ public final class FakeMailCore: MailCore {
         let timer = state.withLock { s in
             s.onChange = nil
             s.onState = nil
+            s.onArrival = nil
             defer { s.timer = nil }
             return s.timer
         }
@@ -219,14 +236,32 @@ public final class FakeMailCore: MailCore {
         _ = state.withLock { s in s.messages.removeValue(forKey: id) }
     }
 
+    /// Changes a message's place or seen state as another device would,
+    /// without calling `onChange` (the test calls it when it wants).
+    func move(_ id: Int64, to place: Place? = nil, seen: Bool? = nil) {
+        state.withLock { s in
+            if let place { s.messages[id]?.row.place = place }
+            if let seen { s.messages[id]?.row.seen = seen }
+        }
+    }
+
+    /// New mail, as the core reports it after a pass: the rows are stored,
+    /// `onChange` is called, then `onArrival` with them, newest first.
     private func arrive() {
-        let (onChange, n) = state.withLock { s in
-            defer { s.arrivals += 1 }
-            return (s.onChange, s.arrivals)
+        let (onChange, onArrival, first) = state.withLock { s in
+            defer { s.arrivals += arrivalBatch }
+            return (s.onChange, s.onArrival, s.arrivals)
         }
         let incoming = Sample.incoming
-        deliver(incoming[n % incoming.count], receivedAt: Date())
+        let now = Date()
+        var rows: [MailRow] = []
+        for k in 0..<arrivalBatch {
+            // Oldest first, a second apart, so the newest is the last one.
+            let id = deliver(incoming[(first + k) % incoming.count], receivedAt: now.addingTimeInterval(Double(k - arrivalBatch)))
+            if let row = state.withLock({ $0.messages[id]?.row }) { rows.append(row) }
+        }
         onChange?()
+        onArrival?(rows.reversed())
     }
 
     private static func newestFirst(_ a: MailRow, _ b: MailRow) -> Bool {

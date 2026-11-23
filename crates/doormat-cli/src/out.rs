@@ -284,6 +284,7 @@ mod tests {
             kept: false,
             has_files: false,
             location: Location::Inbox,
+            code: None,
         };
         let shown = row(&m, 1, 0, Some(200), true);
         assert!(!shown.contains('\u{1b}'), "{shown:?}");

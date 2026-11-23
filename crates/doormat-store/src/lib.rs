@@ -143,8 +143,20 @@ pub struct OperationId(pub i64);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredOriginals {
     pub id: MessageId,
+    /// The subject, which a one-time code may be in.
+    pub subject: String,
     pub text_plain: Option<String>,
     pub html: Option<String>,
+}
+
+/// A message's stored readable text and code (see
+/// [`Store::texts_without_originals_after`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredText {
+    pub id: MessageId,
+    pub subject: String,
+    pub text: String,
+    pub code: Option<String>,
 }
 
 /// One account as the store knows it.
@@ -160,6 +172,12 @@ pub struct Account {
     pub cursor: Option<Cursor>,
     /// A full relisting is in progress (see [`Store::begin_relist`]).
     pub relisting: bool,
+    /// The change feed has been followed to its end since the account was
+    /// added or last relisted ([`SyncBatch::set_caught_up`]): messages
+    /// stored for the first time from now on are new mail, to announce.
+    /// False through the first full sync and a relisting, which bring old
+    /// mail.
+    pub caught_up: bool,
 }
 
 /// One message in full, as shown when it is opened.
@@ -205,6 +223,8 @@ pub struct Message {
     /// as judged when it was converted; the reader should offer the
     /// original.
     pub needs_original: bool,
+    /// The one-time code found when it was converted, if any.
+    pub code: Option<String>,
     pub attachments: Vec<(AttachmentId, AttachmentMeta)>,
     pub list_unsubscribe: Option<String>,
     pub list_unsubscribe_post: Option<String>,
@@ -331,7 +351,7 @@ impl Store {
     /// Every account, in the order they were added.
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, kind, address, server_url, cursor, relisting FROM accounts ORDER BY id",
+            "SELECT id, kind, address, server_url, cursor, relisting, caught_up FROM accounts ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -341,11 +361,12 @@ impl Store {
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, bool>(5)?,
+                r.get::<_, bool>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, kind, address, server_url, cursor, relisting) = row?;
+            let (id, kind, address, server_url, cursor, relisting, caught_up) = row?;
             out.push(Account {
                 id: AccountId(id),
                 kind: AccountKind::parse(&kind)
@@ -354,6 +375,7 @@ impl Store {
                 server_url,
                 cursor: cursor.map(Cursor),
                 relisting,
+                caught_up,
             });
         }
         Ok(out)
@@ -434,14 +456,15 @@ impl Store {
     /// Starts a full relisting of an account whose change cursor has
     /// expired: clears the cursor (so the next `changes` lists everything),
     /// forgets any earlier relisting's marks and sets
-    /// [`Account::relisting`], in one transaction. The sync then marks every
+    /// [`Account::relisting`] (and clears [`Account::caught_up`]: what
+    /// the listing brings is not new mail), in one transaction. The sync then marks every
     /// listed id with [`SyncBatch::mark_listed`] and, once the listing and
     /// its catch-up are done, removes what [`Store::relist_unseen`] names
     /// and calls [`SyncBatch::finish_relist`]. All of it survives a crash.
     pub fn begin_relist(&mut self, account: AccountId) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let n = tx.execute(
-            "UPDATE accounts SET cursor = NULL, relisting = 1 WHERE id = ?1",
+            "UPDATE accounts SET cursor = NULL, relisting = 1, caught_up = 0 WHERE id = ?1",
             [account.0],
         )?;
         if n == 0 {
@@ -529,18 +552,58 @@ impl Store {
     /// can rebuild without the network.
     pub fn originals_after(&self, after: Option<MessageId>, limit: usize) -> Result<Vec<StoredOriginals>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT message_id, text_plain, html FROM message_details
-             WHERE message_id > ?1 AND (html IS NOT NULL OR text_plain IS NOT NULL)
-             ORDER BY message_id LIMIT ?2",
+            "SELECT d.message_id, m.subject, d.text_plain, d.html
+             FROM message_details d JOIN messages m ON m.id = d.message_id
+             WHERE d.message_id > ?1 AND (d.html IS NOT NULL OR d.text_plain IS NOT NULL)
+             ORDER BY d.message_id LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![after.map_or(0, |m| m.0), limit as i64], |r| {
             Ok(StoredOriginals {
                 id: MessageId(r.get(0)?),
-                text_plain: r.get(1)?,
-                html: r.get(2)?,
+                subject: r.get(1)?,
+                text_plain: r.get(2)?,
+                html: r.get(3)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Messages after `after` (in id order) with no stored original, at
+    /// most `limit`: their text cannot be rebuilt, but their code can be
+    /// found again in it.
+    pub fn texts_without_originals_after(&self, after: Option<MessageId>, limit: usize) -> Result<Vec<StoredText>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT d.message_id, m.subject, d.body_text, m.code
+             FROM message_details d JOIN messages m ON m.id = d.message_id
+             WHERE d.message_id > ?1 AND d.html IS NULL AND d.text_plain IS NULL
+             ORDER BY d.message_id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after.map_or(0, |m| m.0), limit as i64], |r| {
+            Ok(StoredText {
+                id: MessageId(r.get(0)?),
+                subject: r.get(1)?,
+                text: r.get(2)?,
+                code: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Sets the code of each message, in one transaction; returns how many
+    /// changed. Unknown ids are skipped.
+    pub fn set_codes(&mut self, codes: &[(MessageId, Option<&str>)]) -> Result<usize> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let started = Instant::now();
+        let mut changed = 0;
+        {
+            let mut stmt = tx.prepare_cached("UPDATE messages SET code = ?2 WHERE id = ?1 AND code IS NOT ?2")?;
+            for (id, code) in codes {
+                changed += stmt.execute(params![id.0, code])?;
+            }
+        }
+        tx.commit()?;
+        note_write(&self.longest_write, started);
+        Ok(changed)
     }
 
     /// How many messages have neither original part stored: their text can
@@ -601,6 +664,48 @@ impl Store {
             params![key, value],
         )?;
         Ok(())
+    }
+
+    /// New mail to announce now, newest first, marking every recorded
+    /// arrival as decided, all in one short write transaction. An arrival
+    /// (see [`SyncBatch::note_arrival`]) is announced if, as of now, its
+    /// message is in the inbox (and so not junk), unseen, has no local
+    /// action queued (the owner already did something with it) and was
+    /// received at or after `not_before`. Every other one is passed over,
+    /// for good: a later change never brings it back. Decided arrivals
+    /// received before `forget_before` are deleted; they could not be
+    /// announced again anyway.
+    pub fn take_arrivals(&mut self, not_before: Timestamp, forget_before: Timestamp) -> Result<Vec<MessageRow>> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let started = Instant::now();
+        let mut rows = Vec::new();
+        let pending: i64 = tx
+            .prepare_cached("SELECT count(*) FROM arrivals WHERE state = 0")?
+            .query_row([], |r| r.get(0))?;
+        if pending > 0 {
+            rows = query::announceable(&tx, not_before)?;
+            let mut mark = tx.prepare_cached(
+                "UPDATE arrivals SET state = 1
+                 WHERE state = 0 AND (account_id, remote_id) = (SELECT account_id, remote_id FROM messages WHERE id = ?1)",
+            )?;
+            for r in &rows {
+                mark.execute([r.id.0])?;
+            }
+            tx.execute("UPDATE arrivals SET state = 2 WHERE state = 0", [])?;
+        }
+        tx.prepare_cached("DELETE FROM arrivals WHERE state != 0 AND received_at < ?1")?
+            .execute([forget_before])?;
+        tx.commit()?;
+        note_write(&self.longest_write, started);
+        Ok(rows)
+    }
+
+    /// Arrivals recorded and not decided yet, for tests and diagnostics.
+    pub fn pending_arrivals(&self) -> Result<u64> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM arrivals WHERE state = 0", [], |r| r.get(0))?;
+        Ok(n.max(0) as u64)
     }
 
     /// The local id of a message by its remote id, e.g. to open the message

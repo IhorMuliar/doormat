@@ -1,8 +1,8 @@
 import AppKit
 import DoormatKit
 
-/// One mail row: sender, account, attachment mark and time on the first
-/// line; subject and the first line of the text on the second.
+/// One mail row: sender, account, attachment mark, one-time code and time
+/// on the first line; subject and the first line of the text on the second.
 ///
 /// Plain labels with system colours, laid out by hand in `layout()` (no Auto
 /// Layout on a reused cell): the labels' colours follow the table's
@@ -17,6 +17,8 @@ final class RowCell: NSTableCellView {
     private let subject = RowCell.label(size: NSFont.systemFontSize, color: .labelColor)
     private let preview = RowCell.label(size: NSFont.systemFontSize, color: .secondaryLabelColor)
     private let clip = NSImageView()
+    /// The code C copies, in the accent colour (the prototype's code chip).
+    private let code = RowCell.label(size: NSFont.smallSystemFontSize, color: .controlAccentColor)
     private var seen: Bool?
 
     init() {
@@ -26,7 +28,8 @@ final class RowCell: NSTableCellView {
         clip.symbolConfiguration = .init(pointSize: NSFont.smallSystemFontSize, weight: .regular)
         clip.contentTintColor = .secondaryLabelColor
         time.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-        for view in [sender, account, time, subject, preview, clip] { addSubview(view) }
+        code.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        for view in [sender, account, time, subject, preview, clip, code] { addSubview(view) }
     }
 
     required init?(coder: NSCoder) { fatalError("RowCell is built in code") }
@@ -44,6 +47,8 @@ final class RowCell: NSTableCellView {
         subject.stringValue = row.subject
         preview.stringValue = row.preview.isEmpty ? "" : "· \(row.preview)"
         clip.isHidden = !row.hasAttachment
+        code.stringValue = row.code ?? ""
+        code.isHidden = row.code == nil
         needsLayout = true
     }
 
@@ -59,10 +64,13 @@ final class RowCell: NSTableCellView {
         sender.frame = NSRect(x: x, y: line1, width: senderW, height: 17)
         x += senderW + gap
         let clipW: CGFloat = clip.isHidden ? 0 : 14
-        let accountW = max(0, min(Self.fit(account), timeX - gap - x - clipW))
+        let codeW: CGFloat = code.isHidden ? 0 : Self.fit(code) + gap
+        let accountW = max(0, min(Self.fit(account), timeX - gap - x - clipW - codeW))
         account.frame = NSRect(x: x, y: line1 + 2, width: accountW, height: 15)
         x += accountW + (clip.isHidden ? 0 : 4)
         clip.frame = NSRect(x: x, y: line1 + 2, width: 12, height: 14)
+        x += clipW + gap
+        code.frame = NSRect(x: x, y: line1 + 2, width: max(0, min(codeW - gap, timeX - gap - x)), height: 15)
         let subjectW = min(Self.fit(subject), w - 2 * pad)
         subject.frame = NSRect(x: pad, y: line2, width: subjectW, height: 17)
         let previewX = pad + subjectW + 4
@@ -124,7 +132,8 @@ final class HeadingCell: NSTableCellView {
 /// The open letter under its row: who it came from and was sent to, a note
 /// when the mail is made of pictures, the readable text in a read-only
 /// `NSTextView` (the system's selection, ⌘C through the Edit menu, links that
-/// open in the default browser), and the attached files' names.
+/// open in the default browser), and the attached files' names. A one-time
+/// code is shown large above the text, as in the prototype's letter.
 ///
 /// Links open only for http, https and mailto; anything else a mail can
 /// carry (file:, custom app schemes) is ignored. There is one instance, kept
@@ -132,6 +141,7 @@ final class HeadingCell: NSTableCellView {
 /// it, so a letter is laid out once.
 final class LetterCell: NSTableCellView, NSTextViewDelegate {
     private let meta = RowCell.label(size: NSFont.smallSystemFontSize, color: .secondaryLabelColor)
+    private let code = RowCell.label(size: 22, color: .labelColor)
     private let note = NSTextField(wrappingLabelWithString: "")
     private let files = NSTextField(wrappingLabelWithString: "")
     private let rule = RuleView()
@@ -139,7 +149,7 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
     private var shown: (id: Int64, state: CatchUpModel.LetterState?)?
     private var measured: (width: CGFloat, height: CGFloat, text: CGFloat)?
 
-    private static let left: CGFloat = 18, right: CGFloat = 8, gap: CGFloat = 6
+    private static let left: CGFloat = 18, right: CGFloat = 8, gap: CGFloat = 6, codeHeight: CGFloat = 28
 
     init() {
         // TextKit 2. With TextKit 1, a letter taller than about the list's
@@ -172,7 +182,8 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
             label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
             label.textColor = .secondaryLabelColor
         }
-        for view in [rule, meta, note, text, files] as [NSView] { addSubview(view) }
+        code.font = .monospacedSystemFont(ofSize: 22, weight: .medium)
+        for view in [rule, meta, code, note, text, files] as [NSView] { addSubview(view) }
     }
 
     required init?(coder: NSCoder) { fatalError("LetterCell is built in code") }
@@ -204,6 +215,8 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
             text.textStorage?.setAttributedString(Self.plain(row.preview, color: .secondaryLabelColor))
             files.stringValue = ""
         }
+        code.stringValue = row.code ?? ""
+        code.isHidden = row.code == nil
         note.isHidden = note.stringValue.isEmpty
         files.isHidden = files.stringValue.isEmpty
         needsLayout = true
@@ -220,6 +233,7 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
             textHeight = ceil(layout.usageBoundsForTextContainer.height)
         }
         var h: CGFloat = 4 + 15 + Self.gap + textHeight
+        if !code.isHidden { h += Self.codeHeight + Self.gap }
         if !note.isHidden { h += Self.gap + labelHeight(note, inner) }
         if !files.isHidden { h += Self.gap + labelHeight(files, inner) }
         h += 12
@@ -235,6 +249,10 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
         var y: CGFloat = 4
         meta.frame = NSRect(x: Self.left, y: y, width: inner, height: 15)
         y += 15 + Self.gap
+        if !code.isHidden {
+            code.frame = NSRect(x: Self.left, y: y, width: inner, height: Self.codeHeight)
+            y += Self.codeHeight + Self.gap
+        }
         if !note.isHidden {
             let h = labelHeight(note, inner)
             note.frame = NSRect(x: Self.left, y: y, width: inner, height: h)

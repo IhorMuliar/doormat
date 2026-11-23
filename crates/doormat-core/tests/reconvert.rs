@@ -52,6 +52,7 @@ fn reconvert_rewrites_text_preview_links_and_search_and_keeps_everything_else() 
                 html: m.html.as_deref(),
                 text_plain: None,
                 needs_original: false,
+                code: None,
             },
         )
         .unwrap()
@@ -134,6 +135,7 @@ fn reconvert_all_rewrites_unchanged_text_and_repairs_the_index() {
                 html: m.html.as_deref(),
                 text_plain: None,
                 needs_original: current.needs_original,
+                code: None,
             },
         )
         .unwrap()
@@ -151,4 +153,41 @@ fn reconvert_all_rewrites_unchanged_text_and_repairs_the_index() {
     assert_eq!((r.examined, r.changed), (1, 1));
     assert_eq!(s.search("quokka", 10, None).unwrap().len(), 1);
     assert_eq!(s.search("parcel", 10, None).unwrap().len(), 1);
+}
+
+/// A reconvert finds every message's code again with this build's finder:
+/// from the new text where originals are stored, from the stored text
+/// where they are not; a stale code is replaced either way.
+#[test]
+fn reconvert_finds_codes_again_with_and_without_originals() {
+    let mut s = Store::open_in_memory().unwrap();
+    let a = s.add_account(AccountKind::Jmap, "me@example.com", None).unwrap();
+    let mb = |id: &str, role| Mailbox { remote_id: id.into(), name: id.into(), role };
+    s.set_mailboxes(a, &[mb("in", Role::Inbox)]).unwrap();
+    let text = "Your verification code is 482913. It expires in 10 minutes.";
+    let mut ids = Vec::new();
+    for (remote, plain) in [("with", Some(text)), ("without", None)] {
+        let m = FetchedMessage {
+            remote_id: remote.into(),
+            mailbox_ids: vec!["in".into()],
+            received_at: 100,
+            subject: "Sign in to Example".into(),
+            text_plain: plain.map(str::to_owned),
+            ..Default::default()
+        };
+        let mut batch = s.begin_sync(a).unwrap();
+        let up = batch
+            .upsert(&m, &Body { text_plain: plain, code: Some("stale"), ..Body::text(text) })
+            .unwrap();
+        batch.commit().unwrap();
+        ids.push(up.id);
+    }
+    let current = |plain: Option<&str>, html: Option<&str>| doormat_core::reconvert::current(plain, html);
+    reconvert(&mut s, &current, 1, false).unwrap();
+    let with_text = s.message(ids[0]).unwrap().unwrap().text;
+    let want_with = doormat_core::reconvert::code("Sign in to Example", &with_text);
+    let want_without = doormat_core::reconvert::code("Sign in to Example", text);
+    assert_eq!(s.row(ids[0]).unwrap().unwrap().code, want_with);
+    assert_eq!(s.row(ids[1]).unwrap().unwrap().code, want_without);
+    assert_ne!(want_without.as_deref(), Some("stale"));
 }

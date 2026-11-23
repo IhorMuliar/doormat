@@ -13,6 +13,15 @@
 //!    message that keeps failing never delays new mail, and its failure
 //!    does not fail the pass.
 //!
+//! # New mail
+//!
+//! A message the pull or the retry stores for the first time, once the
+//! account has followed its feed to the end at least once
+//! (`Account::caught_up`) and is not relisting, is new mail: it is
+//! recorded as an arrival in the same transaction as its page
+//! (`SyncBatch::note_arrival`), for the sync loop to announce. The first
+//! full sync, a relisting and a verify store old mail and record none.
+//!
 //! # One syncer per database
 //!
 //! The engine assumes it is the only writer of server state for the
@@ -107,6 +116,8 @@ pub struct PassReport {
     pub updated: u64,
     /// Messages removed because the server no longer has them.
     pub removed: u64,
+    /// Messages recorded as new mail to announce (see the module docs).
+    pub arrived: u64,
     /// Queued actions the server confirmed.
     pub actions_sent: u64,
     /// Queued actions whose message the server no longer has; done, and
@@ -207,6 +218,7 @@ struct Prepared {
     preview: String,
     links: Vec<Link>,
     needs_original: bool,
+    code: Option<String>,
 }
 
 impl Prepared {
@@ -217,6 +229,7 @@ impl Prepared {
             message.text_plain = None;
         }
         Prepared {
+            code: crate::reconvert::code(&message.subject, &r.text),
             message,
             needs_original: r.needs_original,
             links: r.links,
@@ -233,6 +246,7 @@ impl Prepared {
             html: self.message.html.as_deref(),
             text_plain: self.message.text_plain.as_deref(),
             needs_original: self.needs_original,
+            code: self.code.as_deref(),
         }
     }
 }
@@ -493,6 +507,9 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                 .account(self.account)?
                 .ok_or(StoreError::UnknownAccount(self.account))?;
             report.relisted |= account.relisting;
+            // Before the feed was followed to its end once, and while
+            // relisting, what comes is old mail.
+            let new_mail = account.caught_up && !account.relisting;
             let cursor = account.cursor;
             let generation = self.store.sync_generation(self.account)?;
             let changes = match self.backend.changes(cursor.as_ref()).await {
@@ -533,9 +550,14 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                 }
                 continue;
             }
+            let mut arrived = 0;
             for p in &fetched.ok {
                 if batch.upsert(&p.message, &p.body())?.created {
                     report.added += 1;
+                    if new_mail {
+                        batch.note_arrival(&p.message.remote_id, p.message.received_at)?;
+                        arrived += 1;
+                    }
                 } else {
                     report.updated += 1;
                 }
@@ -547,9 +569,13 @@ impl<'a, B: Backend> AccountSync<'a, B> {
             report.removed += batch.remove(&changes.removed)? as u64;
             if account.relisting {
                 batch.mark_listed(&changes.upserted)?;
+            } else if !changes.has_more {
+                // The end of the feed: from the next page on, new mail.
+                batch.set_caught_up()?;
             }
             batch.set_cursor(Some(&changes.cursor))?;
             batch.commit()?;
+            report.arrived += arrived;
             report.pages += 1;
 
             if !changes.has_more {
@@ -635,6 +661,12 @@ impl<'a, B: Backend> AccountSync<'a, B> {
             .map(|(id, _)| id.as_str())
             .collect();
         let ids: Vec<RemoteId> = earlier.iter().map(|(id, _)| id.clone()).collect();
+        // A message listed by the feed after the account caught up, now
+        // stored at last, is new mail too.
+        let new_mail = self
+            .store
+            .account(self.account)?
+            .is_some_and(|a| a.caught_up && !a.relisting);
         for chunk in ids.chunks(self.options.fetch_batch.max(1)) {
             let mut stale = 0;
             loop {
@@ -650,9 +682,14 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                     }
                     continue;
                 };
+                let mut arrived = 0;
                 for p in &fetched.ok {
                     if batch.upsert(&p.message, &p.body())?.created {
                         report.added += 1;
+                        if new_mail {
+                            batch.note_arrival(&p.message.remote_id, p.message.received_at)?;
+                            arrived += 1;
+                        }
                     } else {
                         report.updated += 1;
                     }
@@ -669,6 +706,7 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                 batch.forget_unfetched(&gone)?;
                 report.removed += batch.remove(&removable)? as u64;
                 batch.commit()?;
+                report.arrived += arrived;
                 break;
             }
         }

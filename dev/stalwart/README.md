@@ -6,6 +6,7 @@ developing and testing `doormat-jmap`. Needs Docker and `python3`.
 ```sh
 dev/stalwart/up.sh          # start; provisions and seeds on first run
 dev/stalwart/up.sh --reset  # wipe all data and start over
+dev/stalwart/up.sh --restart  # restart it, data kept (push reconnect tests)
 docker compose -f dev/stalwart/compose.yaml down   # stop
 ```
 

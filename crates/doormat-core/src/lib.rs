@@ -19,21 +19,25 @@
 //! Threading: the two halves have one SQLite connection each on the same
 //! file (WAL), so reads never wait for a sync and a local action waits at
 //! most for one page's commit. Network work runs inside a current-thread
-//! tokio runtime on whichever thread owns the [`Syncer`]; the only thread
-//! the core starts is the [`SyncLoop`]'s.
+//! tokio runtime on whichever thread owns the [`Syncer`]. The core starts
+//! two threads, both from the [`SyncLoop`]: the loop's own, and, once an
+//! account has a push stream, the push thread that keeps the streams open
+//! (see the [`SyncLoop`] docs).
 
 pub mod api;
 pub mod engine;
 mod facade;
 mod local;
 pub mod measure;
+mod netwatch;
+mod push;
 pub mod reconvert;
 pub mod secrets;
 mod sync_loop;
 mod syncer;
 
 pub use api::{
-    AccountInfo, AccountSetup, CatchUpList, ErrorKind, FileHit, FileView, LinkView, Location, MailList, MessageSummary,
+    AccountInfo, AccountSetup, Arrival, CatchUpList, ErrorKind, FileHit, FileView, LinkView, Location, MailList, MessageSummary,
     MessageView, OutcomeError, PagePosition, Person, SyncOutcome, UserAction, VerifyOutcome,
 };
 pub use doormat_model::AccountKind;
@@ -44,4 +48,5 @@ pub use local::Local;
 pub use reconvert::ReconvertReport;
 pub use secrets::{KeychainSecrets, MemorySecrets, Secret, SecretError, SecretStore};
 pub use sync_loop::{LoopOptions, NO_ACCOUNT, SyncLoop, SyncObserver, SyncState, SyncWaker, caption, unsent};
-pub use syncer::{Cancel, Connector, JmapConnector, Syncer, error_kind, sync_lock_path};
+pub use push::{NETWORK_CHANGE, PushNotice, PushNoticeKind, PushStatus};
+pub use syncer::{ANNOUNCE_WINDOW, Cancel, Connector, JmapConnector, Syncer, error_kind, sync_lock_path};

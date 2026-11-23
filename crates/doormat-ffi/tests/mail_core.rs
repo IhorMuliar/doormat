@@ -45,7 +45,13 @@ fn fill(db: &std::path::Path) {
         batch
             .upsert(
                 &msg(id, at, mailbox, seen),
-                &Body { text: "Track your parcel", links: &links, needs_original: id == "i2", ..Body::default() },
+                &Body {
+                    text: "Track your parcel",
+                    links: &links,
+                    needs_original: id == "i2",
+                    code: (id == "i3").then_some("482913"),
+                    ..Body::default()
+                },
             )
             .unwrap();
     }
@@ -80,6 +86,13 @@ fn catch_up_counts_letter_and_actions() {
     let snap = core.catch_up_snapshot(NativeInt(1)).unwrap();
     assert_eq!(snap.rows.len(), 2, "the limit caps each part");
     assert_eq!(snap.counts, counts, "the counts are of the whole lists, from the same read");
+
+    // The code is on the row and the letter; one row reads by id.
+    assert_eq!(rows[1].code.as_deref(), Some("482913"));
+    assert_eq!(rows[0].code, None);
+    assert_eq!(core.letter(rows[1].id).unwrap().row.code.as_deref(), Some("482913"));
+    assert_eq!(core.row(rows[1].id).unwrap().as_ref(), Some(&rows[1]));
+    assert_eq!(core.row(999).unwrap(), None, "nil once the message is gone");
 
     let letter = core.letter(rows[0].id).unwrap();
     assert_eq!(letter.text, "Track your parcel");
@@ -127,6 +140,10 @@ impl doormat_ffi::MailObserver for Calls {
 
     fn state(&self, state: doormat_ffi::SyncState) {
         self.0.lock().unwrap().push(state);
+    }
+
+    fn arrived(&self, rows: Vec<doormat_ffi::MailRow>) {
+        assert!(!rows.is_empty(), "arrived is never called with nothing");
     }
 }
 

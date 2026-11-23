@@ -6,8 +6,11 @@ import SwiftUI
 /// drawn by its own small SwiftUI view, around the AppKit list.
 ///
 /// ```
-/// caption       SwiftUI   "On the mat · 3", sync problem, esc hint
-/// list          AppKit    CatchUpList (or, when empty, a SwiftUI message)
+/// caption       SwiftUI   "On the mat · 3" or "New mail", sync problem,
+///                         notifications off, esc hint
+/// list          AppKit    CatchUpList (or, when empty, a SwiftUI message);
+///                         a letter a notification opened is its one row,
+///                         open
 /// action bar    SwiftUI   the selected row's actions
 /// toast         SwiftUI   over the bottom of the list
 /// ```
@@ -22,10 +25,10 @@ final class PanelContentView: NSView {
     private let model: CatchUpModel
     private var observer: ModelObserver?
 
-    init(model: CatchUpModel) {
+    init(model: CatchUpModel, announcer: MailAnnouncer) {
         self.model = model
         super.init(frame: .zero)
-        let caption = Self.host(CaptionHost(model: model))
+        let caption = Self.host(CaptionHost(model: model, announcer: announcer))
         let empty = Self.host(EmptyStateHost(model: model))
         let actions = Self.host(ActionBarHost(model: model))
         let toast = Self.host(ToastHost(model: model))
@@ -65,9 +68,13 @@ final class PanelContentView: NSView {
         observer = ModelObserver { [weak self] in
             guard let self else { return }
             let model = self.model
-            self.list.apply(rows: model.rows, junkStart: model.junkStart, selectedID: model.selectedID,
-                            openID: model.openID, letter: model.letter)
-            let showList = model.loadProblem == nil && !model.rows.isEmpty
+            if let single = model.single {
+                self.list.apply(rows: [single], junkStart: 1, selectedID: single.id, openID: single.id, letter: model.letter)
+            } else {
+                self.list.apply(rows: model.rows, junkStart: model.junkStart, selectedID: model.selectedID,
+                                openID: model.openID, letter: model.letter)
+            }
+            let showList = model.single != nil || (model.loadProblem == nil && !model.rows.isEmpty)
             if self.list.scrollView.isHidden == showList { self.list.scrollView.isHidden = !showList }
             if empty.isHidden != showList { empty.isHidden = showList }
         }

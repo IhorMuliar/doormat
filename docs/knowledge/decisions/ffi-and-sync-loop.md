@@ -1,10 +1,10 @@
 ---
 type: Decision
 title: The window and the sync each have their own half of the core, the sync loop runs in Rust, and Swift gets it as a local package with an XCFramework
-description: doormat-core is split into Local (the window's half, its own SQLite connection, never the network or the sync lock) and Syncer (its own connection, the tokio runtime and the backends), and a SyncLoop thread in Rust owns the Syncer, syncing at once, every 60 s, after a local action and on request, at 0% CPU between jobs; doormat-ffi exports both to Swift with UniFFI 0.32.2 as a generated local SwiftPM package (a static-library XCFramework plus the bindings target), and through those bindings catchUp(50) takes 0.27 ms, letter 0.05 ms and apply 0.02 ms on the owner's real-sized store.
+description: doormat-core is split into Local (the window's half, its own SQLite connection, never the network or the sync lock) and Syncer (its own connection, the tokio runtime and the backends), and a SyncLoop thread in Rust owns the Syncer, syncing at once, on every push event (one account), every 60 s (5 min while every account's push stream is open), after a local action and on request, at 0% CPU between jobs; doormat-ffi exports both to Swift with UniFFI 0.32.2 as a generated local SwiftPM package (a static-library XCFramework plus the bindings target), and through those bindings catchUp(50) takes 0.27 ms, letter 0.05 ms and apply 0.02 ms on the owner's real-sized store.
 tags: [ffi, uniffi, swift, threading, sync, sqlite, measurement, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T18:00:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T19:20:00+02:00" }
 sources:
   - id: brief
     resource: "Owner's brief for the bridge to the Mac window, 2026-11-23: UI calls must never wait for the network or a sync pass, the sync loop lives in Rust for reuse by the iPhone app and the relay, measure through the Swift bindings"
@@ -52,17 +52,18 @@ sources:
 |---|---|
 | Who the window talks to | `Local`: one SQLite connection of its own behind a mutex only its own callers share. Lists, a message, counts, search and actions. It never touches the network, the runtime or the sync lock[^core] |
 | Who talks to servers | `Syncer`: its own connection (opened on first use), the current-thread tokio runtime and the cached backends, owned by one thread with `&mut self` methods. It is generic over a `Connector` that makes backends, so tests can put a blocking backend behind the real loop[^core] |
-| Where the sync loop lives | `SyncLoop` in doormat-core, one thread named `doormat-sync`, so the iPhone app and the relay reuse it unchanged[^brief] |
-| When it syncs | A full pass at once (after reconverting stale text), then `interval` (60 s) after each pass ends; `sync_now` for a pass now; after a local action, `flush_soon` sends only the queued actions, with no pull behind them |
-| How it waits | A condition variable with a deadline. No polling and no timer thread. While another process holds the sync lock, it retries every second and reports busy |
-| Errors | Shown in `SyncState.error` as a short caption (see State below), with the full reason on standard error. The next timed pass waits the interval doubled per failure in a row, up to 15 min; a wake still runs at once. A reconvert that fails does not stop the pass from pushing. Nothing ends the thread except `stop` |
+| Where the sync loop lives | `SyncLoop` in doormat-core, one thread named `doormat-sync`, so the iPhone app and the relay reuse it unchanged[^brief]. Once an account has a push stream, a second thread, `doormat-push`, keeps the streams open (see [push and arrivals](/decisions/push-and-arrivals.md)) |
+| When it syncs | A full pass at once (after reconverting stale text), then `interval` (60 s) after each full pass ends, or 5 min while every account's push stream is connected; a pass of one account when its stream connects or reports a change; `sync_now` for a full pass now (it also makes push streams check their connections); after a local action, `flush_soon` sends only the queued actions, with no pull behind them |
+| New mail | After every pass, `arrived` with what it stored as new mail and is still unseen in the inbox, newest first, in one call after `changed` (rules in [push and arrivals](/decisions/push-and-arrivals.md)) |
+| How it waits | A condition variable with a deadline. No polling and no timer thread. While another process holds the sync lock, it retries every second and reports busy. Push news sets flags under the same mutex and signals it |
+| Errors | Shown in `SyncState.error` as a short caption (see State below), with the full reason on standard error; each account's caption is kept as of its latest pass, full or push-asked. The next timed pass waits the interval doubled per failed full pass in a row, up to 15 min; a wake still runs at once, and a failed push-asked pass is followed by a full pass 2 s later. A reconvert that fails does not stop the pass from pushing. Nothing ends the thread except `stop` |
 | Stopping | `stop` cancels the network wait in progress (a `Cancel` raced against every engine step and checked between reconvert batches) and joins the thread. Dropping a step mid-await is safe because the engine holds no transaction across an await |
 | `changed()` | Called after a job that left a message row visibly different (`TEMP` triggers on the syncing connection keep each touched row's list columns as they were, compared afterwards), after a reconvert that rewrote text, and after another process's commit (`PRAGMA data_version`) when the catch-up list's fingerprint no longer matches what the window last read. Checked after every job, timer passes included. A version is taken as seen only after a fingerprint read after it was sampled has been compared, so a commit after the window's read is never lost[^changes][^review] |
 | Window writes behind sync writes | A page commits with its cursor in one transaction, so the JMAP page is 25 messages. Reconvert transactions hold at most 25 messages or 32 KB of text, with a 2 ms gap between them. A write waiting for the lock retries every millisecond for up to 20 s, then fails as `MailError.Busy`. The window's connection leaves WAL checkpoints to the sync connection[^writelock] |
 | Reads | Catch-up (both lists, both counts, the addresses), counts and a letter each read from one snapshot (one read transaction). `catchUpSnapshot(limit:)` returns `CatchUp { rows, counts }` from that one read, for the window's reload[^review] |
 | Moves and the junk mark | Every JMAP move sets the junk mark: a put-away and a restore clear `$junk`, Junk sets it (and clears `$notjunk`), Trash leaves it. So a queued move replaces an earlier one, except Trash, which queues behind it. A deferred action holds back that message's later actions, so they reach the server in order. An action the backend cannot carry out for one message (`BackendError::Refused`, such as no junk mailbox on the server) is deferred and the pass goes on; `Config` stops the pass only for account-level problems[^review] |
-| Start and stop | `start` checks and publishes under one lock, so a wake right after it is never lost, and a second `start` while running does nothing. `stop` waits for the thread to end (no callback starts after it returns), is safe twice and from several threads at once, and from inside a callback only asks. The runtime shuts down in the background, so a DNS lookup cannot hold up stopping[^review] |
-| State | `error` is a caption: "Offline", "Password refused for <address>", "No password saved for <address>", "Keychain not available", "Server busy, retrying later", "Server problem", "Check the account settings for <address>", "Local storage problem", "Sync problem", "No account yet", and "1 action not sent yet" / "<n> actions not sent yet", distinct parts joined with " · ". The full reason goes to standard error. `last_success` is a pass with every account in order and nothing left unsent[^review] |
+| Start and stop | `start` checks and publishes under one lock, so a wake right after it is never lost, and a second `start` while running does nothing. `stop` ends the push thread and waits for both threads to end (no callback starts after it returns), is safe twice and from several threads at once, and from inside a callback only asks. The runtime shuts down in the background, so a DNS lookup cannot hold up stopping[^review] |
+| State | `error` is a caption: "Offline", "Password refused for <address>", "No password saved for <address>", "Keychain not available", "Server busy, retrying later", "Server problem", "Check the account settings for <address>", "Local storage problem", "Sync problem", "No account yet", and "1 action not sent yet" / "<n> actions not sent yet", distinct parts joined with " · ". The full reason goes to standard error. `last_success` is a pass (full, or one account's) after which every account is in order as of its latest pass and nothing is left unsent[^review] |
 | Unseen junk | `ListKind::UnseenJunk` read through a partial index, `messages_junk_unseen ON messages(received_at) WHERE role = 1 AND seen = 0`, pinned with `INDEXED BY` because the planner picks `messages_role` when it has no statistics |
 | `needs_original` | Computed when a message is converted (at sync and at reconvert) as `image_only` or `near_empty`, and stored in `message_details`, so `letter` parses nothing. Schema version 4 adds the column and forgets the converter version, so the next reconvert fills it in from the stored originals[^converter] |
 | Build cache | The static library is built in `target/core/mac` without the `rustc-wrapper` (kache) set in `~/.cargo/config.toml`. kache's cache key leaves out `MACOSX_DEPLOYMENT_TARGET` and the C archives bundled into rlibs, so it kept returning C objects built for the SDK's macOS (27.2), and every app link warned about them[^build] |
@@ -110,7 +111,8 @@ sources:
 ## What differs from the window's draft protocol
 
 UniFFI has no closure arguments, so `start(observer:interval:)` takes a
-`MailObserver` protocol with `changed()` and `state(state:)`. Arguments
+`MailObserver` protocol with `changed()`, `state(state:)` and
+`arrived(rows:)`. Arguments
 keep their labels: `apply(action:ids:)`, not `apply(_:to:)`. The generated
 class is `MailCore`; its protocol is `MailCoreProtocol: AnyObject,
 Sendable`. Records are `Equatable, Hashable, Sendable` but not
@@ -118,7 +120,9 @@ Sendable`. Records are `Equatable, Hashable, Sendable` but not
 (`UnknownMessage(id:)`, `Store(message:)`, `Other(message:)`). The
 constructors are `MailCore.open(path:)` and
 `MailCore.openWithKeychain(path:keychain:)`; the second takes a test
-keychain file.[^ffi]
+keychain file. `MailCore.row(id:)` reads one row again (nil once the
+message is gone) and `MailRow.code` carries the one-time code found at
+sync.[^ffi]
 
 ## Measurements
 
@@ -144,7 +148,8 @@ one the converter review found.[^measured][^converter]
 
 ## What this gives up
 
-The app holds two SQLite connections and one extra thread. A local action
+The app holds two SQLite connections and one extra thread, two while push
+runs. A local action
 can still wait behind one sync transaction, about 50 ms at worst when the
 largest message is being indexed. A first sync makes eight times as many
 page round trips as it would with 200-message pages. `catchUp` spends most of its time copying records into Swift,

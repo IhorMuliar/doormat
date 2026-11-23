@@ -33,13 +33,20 @@
 //!
 //! `--show ID` prints one message's converted text and links instead.
 //! `--part html|plain` converts only that part, bypassing the choice.
+//!
+//! `--codes` reviews one-time code detection ([`doormat_text::find_code`])
+//! instead: how many messages carry a code, how long detection takes, and
+//! one line per code found (id, code, subject, the line it came from) for a
+//! human to check. `--misses` adds the messages without a code whose subject
+//! or text uses a code word (code, OTP, PIN, password, verification, код,
+//! пароль, kodas, …), with the line that uses it, to look for codes missed.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write as _};
 use std::time::Instant;
 
-use doormat_text::{Flags, Readable, Source, assess, readable};
+use doormat_text::{Flags, Readable, Source, assess, find_code, readable};
 
 #[derive(serde::Deserialize)]
 struct Msg {
@@ -71,6 +78,8 @@ struct Args {
     repeat: usize,
     show: Option<String>,
     part: Option<Source>,
+    codes: bool,
+    misses: bool,
 }
 
 fn parse_args() -> std::result::Result<Args, String> {
@@ -83,6 +92,8 @@ fn parse_args() -> std::result::Result<Args, String> {
         repeat: 1,
         show: None,
         part: None,
+        codes: false,
+        misses: false,
     };
     let num = |v: Option<String>, name: &str| -> std::result::Result<usize, String> {
         v.and_then(|s| s.parse().ok())
@@ -102,6 +113,8 @@ fn parse_args() -> std::result::Result<Args, String> {
                     _ => return Err("--part needs html or plain".into()),
                 }
             }
+            "--codes" => a.codes = true,
+            "--misses" => a.misses = true,
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             s => a.input = s.to_owned(),
@@ -121,7 +134,7 @@ fn main() {
                 eprintln!("error: {e}");
             }
             eprintln!(
-                "usage: eval MAIL.jsonl [--report out.html] [--report-limit N] [--worst N] [--repeat N] [--show ID] [--part html|plain]"
+                "usage: eval MAIL.jsonl [--report out.html] [--report-limit N] [--worst N] [--repeat N] [--show ID] [--part html|plain] [--codes [--misses]]"
             );
             std::process::exit(2);
         }
@@ -192,6 +205,10 @@ fn main() {
         return;
     }
 
+    if args.codes {
+        codes(&results, args.repeat, args.misses);
+        return;
+    }
     summary(&results, bad_lines, input_bytes, args.worst);
     if let Some(path) = &args.report {
         let html = report(&results, args.report_limit);
@@ -500,4 +517,100 @@ document.querySelectorAll('header button').forEach((btn) => btn.addEventListener
 "#,
     );
     h
+}
+
+/// One line of `text`, trimmed and cut, for a review listing.
+fn excerpt(line: &str) -> String {
+    let l = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if l.chars().count() > 110 { format!("{}…", l.chars().take(110).collect::<String>()) } else { l }
+}
+
+/// The first line of `text` holding `code`, also when the sender spaced or
+/// hyphenated it.
+fn code_line<'a>(text: &'a str, code: &str) -> Option<&'a str> {
+    text.lines().find(|l| {
+        let squeezed: String = l.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        squeezed.contains(code)
+    })
+}
+
+/// Words that suggest a message carries a code.
+fn code_word(s: &str) -> bool {
+    let l = s.to_lowercase();
+    const WORDS: &[&str] = &[
+        "code", "otp", "passcode", "pin ", "pin:", "password", "verification", "verify", "one-time",
+        "код", "пароль", "підтвердж", "подтвержд", "kodas", "kodą", "kodo", "slaptažod", "patvirtin",
+        "código", "codice", "kod ", "kod:", "tan ",
+    ];
+    WORDS.iter().any(|w| l.contains(w))
+}
+
+fn codes(results: &[Result], repeat: usize, misses: bool) {
+    let mut times = Vec::with_capacity(results.len());
+    let mut hits = Vec::new();
+    for r in results {
+        let subject = r.msg.subject.as_deref().unwrap_or("");
+        let mut best = f64::MAX;
+        let mut code = None;
+        for _ in 0..repeat {
+            let t = Instant::now();
+            code = find_code(subject, &r.out.text);
+            best = best.min(t.elapsed().as_secs_f64() * 1e6);
+        }
+        times.push(best);
+        hits.push(code);
+    }
+    let n = results.len();
+    let with = hits.iter().filter(|h| h.is_some()).count();
+    let (p50, p95, p99, max, mean) = quantiles(times);
+    println!("messages        {n}");
+    println!("with a code     {with}   ({:.1}%)", pct(with, n));
+    println!("find_code µs    p50 {p50:.1}   p95 {p95:.1}   p99 {p99:.1}   max {max:.1}   mean {mean:.1}");
+    println!("\ncodes found (id, code, subject, where)");
+    for (r, h) in results.iter().zip(&hits) {
+        let Some(code) = h else { continue };
+        let subject = r.msg.subject.as_deref().unwrap_or("");
+        let at = code_line(&r.out.text, code).map_or_else(|| "(subject only)".to_owned(), excerpt);
+        println!("  {}\t{code}\t{}\t{at}", r.msg.id, excerpt(subject));
+    }
+    if !misses {
+        return;
+    }
+    println!("\nno code, but a code word near a code-like token (id, subject, then the lines)");
+    for (r, h) in results.iter().zip(&hits) {
+        let subject = r.msg.subject.as_deref().unwrap_or("");
+        if h.is_some() || !(code_word(subject) || code_word(&r.out.text)) {
+            continue;
+        }
+        let lines: Vec<&str> = r.out.text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let mut shown = Vec::new();
+        for (i, l) in lines.iter().enumerate() {
+            let near = code_word(subject)
+                || lines[i.saturating_sub(1)..(i + 2).min(lines.len())].iter().any(|n| code_word(n));
+            if near && code_like(l) && !l.starts_with('>') {
+                shown.push(excerpt(l));
+            }
+            if shown.len() == 3 {
+                break;
+            }
+        }
+        if shown.is_empty() {
+            continue;
+        }
+        println!("  {}\t{}", r.msg.id, excerpt(subject));
+        for l in shown {
+            println!("      {l}");
+        }
+    }
+}
+
+/// Whether a line holds a token that could be a code: 4 or more letters
+/// and digits with at least one digit, not glued to `.,:/` (dates, prices).
+fn code_like(line: &str) -> bool {
+    line.split_whitespace().any(|w| {
+        let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+        w.chars().filter(char::is_ascii_alphanumeric).count() >= 4
+            && w.chars().any(|c| c.is_ascii_digit())
+            && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
 }

@@ -1,11 +1,11 @@
 ---
 type: Decision
 title: Mail bodies are converted to text by our own walker on the html5gum tokenizer
-description: doormat-text parses HTML with html5gum (a standards-compliant tokenizer with no dependencies) plus its own tree building, drops hidden content, reads tables row by row (short-cell rows become aligned lines, long cells become blocks) and keeps URLs out of the text in a separate link list; on 3,385 public HTML bodies it left 85 flagged unreadable against 100 to 3,112 for the existing crates, with no panics, and a hand review of 140 of the owner's real messages found plain text enough for all but image-only mail (under 1%).
-tags: [text, html, reader, rendering, decision]
+description: doormat-text parses HTML with html5gum (a standards-compliant tokenizer with no dependencies) plus its own tree building, drops hidden content, reads tables row by row (short-cell rows become aligned lines, long cells become blocks) and keeps URLs out of the text in a separate link list; on 3,385 public HTML bodies it left 85 flagged unreadable against 100 to 3,112 for the existing crates, with no panics, and a hand review of 140 of the owner's real messages found plain text enough for all but image-only mail (under 1%). It also finds the one-time code in a message with a hand-written, precision-first rule that returned 14 of 14 codes and no wrong value on the owner's mail.
+tags: [text, html, reader, rendering, otp, decision]
 status: stable
 stale_after: "2027-05-23T00:00:00Z"
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T12:07:08Z" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T16:28:58Z" }
 sources:
   - id: bakeoff
     resource: "Bake-off and harness runs with crates/doormat-text/examples/eval.rs and a scratch comparison binary in local/, on the public corpus fetched by crates/doormat-text/corpus/fetch.sh, 2026-11-23"
@@ -46,12 +46,27 @@ sources:
   - id: subscribe
     resource: https://subscribe.ru/archive
     title: subscribe.ru newsletter archive (KOI8-R Russian newsletters)
+  - id: codereview
+    resource: "Code detection runs with `eval --codes --misses` on the public corpus and the owner's mailbox export, every hit and every message with a code word near a code-like token read by hand, 2026-11-23; review sheets kept locally under local/, not in the repo"
+    title: Measurements and hand review of one-time code detection
+  - id: yup
+    resource: https://yup.email/docs/artifacts
+    title: yup.email, extracted artifacts (one-time code rules and rejections)
+  - id: zephbox
+    resource: https://zephbox.com/blog/why-otp-regex-keeps-breaking
+    title: Why your OTP regex keeps breaking (zephbox, 2026)
+  - id: mailextract
+    resource: https://npmjs.com/package/@lacspace/mail-extract
+    title: "@lacspace/mail-extract, OTP heuristics"
+  - id: webotp
+    resource: https://wicg.github.io/WebOTP
+    title: WebOTP API and origin-bound one-time code messages (WICG)
 ---
 
 # Mail bodies are converted to text by our own walker on the html5gum tokenizer
 
 The reader shows text, codes and links, not styling.[^spec] This is how
-`doormat-text` produces that text.
+`doormat-text` produces that text, and how it picks out the one-time code.
 
 ## Bake-off
 
@@ -180,6 +195,94 @@ For the spec's reader-rendering question:[^spec] plain text is enough for
 this mailbox; a "show original" fallback is needed for under 1% of mail,
 the image-only kind, and `image_only` is the trigger.
 
+## One-time codes
+
+`doormat_text::find_code(subject, text)` returns the sign-in or confirmation
+code for the "copy the code" button on a notification. The button pastes
+blind, so the rule is tuned for precision: a missed code is typed by hand,
+a wrong one is pasted. The full rule is documented in `src/code.rs`; in
+short:
+
+- **Shapes:** 4 to 8 digits, equal digit groups joined by single spaces or
+  hyphens (`482 913`, `4 8 2 9 1 3`), `G-482913` (returned as the digits),
+  and 6 to 10 capitals and digits with both present (`K7Q2ZP`,
+  `A1B2-C3D4`). Anything glued to other characters (dates, times,
+  decimals, URLs, `#`, `+`, `****`) is not a candidate.
+- **Named as a code:** a code noun (code, OTP, PIN, код, kodas, "one-time
+  password", …) right before or after it, earlier in its sentence, or on
+  the line above or below a code standing alone. The nearest deciding word
+  wins, so a label such as "Order number" closer than the code noun
+  rejects it. A code noun beside a modifier that makes it another code
+  (zip, promo, gift card, registration, authorization, поштовий, отримання,
+  pašto, atsiėmimo, …) names nothing. The origin-bound line
+  (`@example.com #482913`)[^webotp] counts by itself.
+- **For signing in:** except for a digit code named right next to it, a
+  word such as verification, sign-in, підтвердження or patvirtinimo must be
+  near it or in the subject; letter codes always need one near them.
+- **Vetoes:** promotion, parcel-delivery, travel-booking and meeting words
+  around the code or in the subject; a value the message calls something
+  else anywhere; a line with more than three candidates.
+- **One answer:** the strongest value wins; two different values at the
+  same strength give none.
+
+The approach is the one the published extractors converge on (a labelled
+or standalone number; reject negative labels, currency, `#`, `+`, dates,
+years; look at the subject first), and so are their reported failures:
+order numbers, postcodes, promo codes, years and split
+codes.[^yup][^zephbox][^mailextract] It is a hand-written scanner over the
+converter's text, with no new dependency. Only lines with a digit are split
+into words, and keyword lookups happen only on lines with a candidate.
+
+Evidence, after iterating on both corpora until no wrong value was
+left:[^codereview]
+
+| Corpus | Messages | Codes returned | Wrong | Codes missed | Time p50 / p95 / max |
+|---|---|---|---|---|---|
+| Owner's mailbox | 948 | 14 (1.5%) | 0 | 0 | 4.2 / 12 / 71 µs |
+| Public corpus | 3,547 | 3 | 0 | 0 | 5.0 / 29 / 316 µs |
+
+The truth sets come from reading every hit, every message (250 of the
+owner's, 447 public) where a code word stands near a code-like token
+without a hit, and, on the owner's mail, every number standing alone in
+an HTML element. One of the three public codes is inside a phishing mail
+that imitates a login code. The first version of the rule returned 21
+wrong values on the owner's mail and 20 on public mail. Each class is now
+fixed and has a synthetic test:
+
+- legal footers (a bank's "FI code", a company's "Reg. code");
+- parcel-locker and courier PINs;
+- card-payment authorization codes on receipts;
+- promo codes;
+- postcodes ("Zip/Postal Code", "Pin/Zip");
+- years after "Code";
+- an SMS short code;
+- a "company code" in fine print;
+- a decoy list of numbers in phishing.
+
+Two real codes were missed at first, because a label anywhere on the line
+above vetoed the code under it. They are found now.
+
+Not handled, by design or for lack of examples:
+
+- lower-case or mixed-case codes and 5-character letter codes (no
+  sign-in example seen; the only mixed-case one was a parcel-locker code);
+- codes of 9 or more digits;
+- all-letter codes;
+- codes only in an image or a link;
+- a code named only in the subject while the body holds the bare number;
+- "access code" and "authorization code", treated as not sign-in codes;
+- real sign-in codes inside mail that also reads as a promotion or a
+  delivery notice;
+- languages outside the keyword lists (English, Ukrainian, Russian,
+  Lithuanian, and a few words each of German, French, Spanish, Portuguese,
+  Italian, Polish and Dutch).
+
+The truth sets are small (17 codes), so the 54 synthetic cases in
+`src/code.rs` cover the patterns and false-positive classes. Run
+`eval MAIL.jsonl --codes --misses` again whenever the rule changes.
+`CONVERTER_VERSION` covers this rule too, so stores re-derive codes when it
+changes.
+
 ## Corpus
 
 This is public mail, not the owner's.
@@ -215,3 +318,8 @@ plain text, and 112 are Cyrillic.
 [^mpfix]: mail-parser test messages
 [^templates]: Transactional templates and client reply samples
 [^subscribe]: subscribe.ru newsletter archive
+[^codereview]: Measurements and hand review of one-time code detection
+[^yup]: yup.email, extracted artifacts
+[^zephbox]: Why your OTP regex keeps breaking
+[^mailextract]: @lacspace/mail-extract, OTP heuristics
+[^webotp]: WebOTP API and origin-bound one-time code messages

@@ -59,14 +59,19 @@ public final class CoreAdapter: DoormatKit.MailCore {
         try call { Convert.letter(try $0.letter(id: id)) }
     }
 
+    public func row(id: Int64) throws -> DoormatKit.MailRow? {
+        try call { try $0.row(id: id).map(Convert.row) }
+    }
+
     public func apply(_ action: DoormatKit.MailAction, to ids: [Int64]) throws {
         try call { try $0.apply(action: Convert.action(action), ids: ids) }
     }
 
-    public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (DoormatKit.SyncState) -> Void) {
+    public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (DoormatKit.SyncState) -> Void,
+                      onArrival: @escaping @Sendable ([DoormatKit.MailRow]) -> Void) {
         do {
             let core = try core()
-            core.start(observer: Observer(onChange: onChange, onState: onState), interval: interval)
+            core.start(observer: Observer(onChange: onChange, onState: onState, onArrival: onArrival), interval: interval)
         } catch {
             onState(.make(busy: false, lastSuccess: nil, error: Convert.describe(error)))
         }
@@ -132,19 +137,25 @@ public struct CoreError: LocalizedError, Equatable {
 }
 
 /// Hears from the core's sync thread and passes it on as is; `CoreEvents`
-/// in the list model hops to the main thread and coalesces.
+/// in the list model hops to the main thread (and coalesces changes; each
+/// arrivals call is one batch and is passed on whole).
 final class Observer: DoormatCore.MailObserver {
     private let onChange: @Sendable () -> Void
     private let onState: @Sendable (DoormatKit.SyncState) -> Void
+    private let onArrival: @Sendable ([DoormatKit.MailRow]) -> Void
 
-    init(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (DoormatKit.SyncState) -> Void) {
+    init(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (DoormatKit.SyncState) -> Void,
+         onArrival: @escaping @Sendable ([DoormatKit.MailRow]) -> Void) {
         self.onChange = onChange
         self.onState = onState
+        self.onArrival = onArrival
     }
 
     func changed() { onChange() }
 
     func state(state: DoormatCore.SyncState) { onState(Convert.state(state)) }
+
+    func arrived(rows: [DoormatCore.MailRow]) { onArrival(rows.map(Convert.row)) }
 }
 
 /// The one-to-one mapping between the generated values and the window's.
@@ -163,7 +174,7 @@ public enum Convert {
     public static func row(_ r: DoormatCore.MailRow) -> DoormatKit.MailRow {
         .make(id: r.id, ids: r.ids, account: r.account, senderName: r.senderName, senderEmail: r.senderEmail,
               subject: r.subject, preview: r.preview, receivedAt: r.receivedAt, seen: r.seen, flagged: r.flagged,
-              hasAttachment: r.hasAttachment, place: place(r.place))
+              hasAttachment: r.hasAttachment, place: place(r.place), code: r.code)
     }
 
     public static func letter(_ l: DoormatCore.Letter) -> DoormatKit.Letter {

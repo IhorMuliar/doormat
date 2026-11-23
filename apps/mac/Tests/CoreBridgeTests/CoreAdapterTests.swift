@@ -1,4 +1,4 @@
-import CoreBridge
+@testable import CoreBridge
 import DoormatCore
 import DoormatKit
 import Foundation
@@ -9,19 +9,28 @@ import Testing
 struct ConvertTests {
     let when = Date(timeIntervalSince1970: 1_800_000_000)
 
-    private func coreRow(place: DoormatCore.Place = .inbox) -> DoormatCore.MailRow {
+    private func coreRow(place: DoormatCore.Place = .inbox, code: String? = nil) -> DoormatCore.MailRow {
         DoormatCore.MailRow(
             id: 7, ids: [7], account: "alice@doormat.test", senderName: "Pen Store", senderEmail: "orders@pen.example",
             subject: "Order 58213", preview: "On its way", receivedAt: when, seen: true, flagged: false,
-            hasAttachment: true, place: place)
+            hasAttachment: true, place: place, code: code)
     }
 
     @Test func rowsKeepEveryField() {
-        let row = Convert.row(coreRow())
+        let row = Convert.row(coreRow(code: "482913"))
         #expect(row == DoormatKit.MailRow.make(
             id: 7, ids: [7], account: "alice@doormat.test", senderName: "Pen Store", senderEmail: "orders@pen.example",
             subject: "Order 58213", preview: "On its way", receivedAt: when, seen: true, flagged: false,
-            hasAttachment: true, place: .inbox))
+            hasAttachment: true, place: .inbox, code: "482913"))
+        #expect(Convert.row(coreRow()).code == nil)
+    }
+
+    @Test func arrivalsArePassedOnWholeAndConverted() {
+        let heard = Mutex<[[DoormatKit.MailRow]]>([])
+        let observer = Observer(onChange: {}, onState: { _ in }, onArrival: { rows in heard.withLock { $0.append(rows) } })
+        observer.arrived(rows: [coreRow(code: "7710"), coreRow(place: .inbox)])
+        #expect(heard.withLock { $0.count } == 1)
+        #expect(heard.withLock { $0.first?.map(\.code) } == ["7710", nil])
     }
 
     @Test func everyPlaceMapsToItsNamesake() {
@@ -92,6 +101,10 @@ struct CoreAdapterTests {
         #expect(try core.catchUp(limit: 50).isEmpty)
         #expect(try core.catchUpSnapshot(limit: 50) == .make(rows: [], counts: .make(inbox: 0, junkUnseen: 0)))
         #expect(try core.counts() == .make(inbox: 0, junkUnseen: 0))
+    }
+
+    @Test func aMessageThatIsNotThereHasNoRow() throws {
+        #expect(try adapter().row(id: 99) == nil)
     }
 
     @Test func anUnknownMessageIsASentenceNotACrash() {

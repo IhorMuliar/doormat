@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Measures the built Doormat.app and prints the numbers. Build first: ./build-app.sh
+# Measures the test build and prints the numbers. Build first: ./build-app.sh --test
 #
 #   ./measure.sh                 on the fake core: launch, memory, idle CPU,
 #                                speed (14 and 400 rows), bundle size
@@ -13,7 +13,14 @@
 #                                key focus (20 shows, ~5 s) and the ⌘C check
 #                                (fake core); it takes the keyboard meanwhile
 #
-# Every run registers ⌃⌥⇧⌘F19 instead of the owner's hotkey, shows the panel
+#   ./measure.sh --notify        also new mail to the notification request, a
+#                                banner button handled in the background, a
+#                                banner click to the single letter (fake core)
+#
+# Every run is the test build (bundle local.doormat.test) with
+# --fake-notifications: the in-memory notification centre and login item, so
+# nothing is asked, posted or registered with the system. Every run
+# registers ⌃⌥⇧⌘F19 instead of the owner's hotkey, shows the panel
 # without taking key focus (except --with-focus), keeps only the app's
 # "bench"/"measure" lines (no mail data, sync errors with addresses
 # redacted), and is stopped if it outlives its time limit. Only the process
@@ -21,14 +28,15 @@
 # running their own Doormat meanwhile.
 set -eu
 cd "$(dirname "$0")"
-bin=build/Doormat.app/Contents/MacOS/Doormat
-[ -x "$bin" ] || { echo "build/Doormat.app missing: run ./build-app.sh" >&2; exit 1; }
+bin=build/DoormatTest.app/Contents/MacOS/Doormat
+[ -x "$bin" ] || { echo "build/DoormatTest.app missing: run ./build-app.sh --test" >&2; exit 1; }
 
-store=""; focus=0
+store=""; focus=0; notify=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --store) store="$2"; shift 2 ;;
         --with-focus) focus=1; shift ;;
+        --notify) notify=1; shift ;;
         *) echo "measure.sh: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -64,9 +72,9 @@ fresh() {
 # is the app itself).
 start() {
     if [ -n "$store" ]; then
-        DOORMAT_DB="$work" "$bin" "$@" > >(grep --line-buffered -E '^(bench|measure)' >"$log") 2>&1 &
+        DOORMAT_DB="$work" "$bin" --fake-notifications "$@" > >(grep --line-buffered -E '^(bench|measure)' >"$log") 2>&1 &
     else
-        "$bin" --fake-core "$@" > >(grep --line-buffered -E '^(bench|measure)' >"$log") 2>&1 &
+        "$bin" --fake-core --fake-notifications "$@" > >(grep --line-buffered -E '^(bench|measure)' >"$log") 2>&1 &
     fi
     pid=$!
     started+=("$pid")
@@ -116,6 +124,14 @@ else
     done
 fi
 
+if [ "$notify" = 1 ]; then
+    echo "== notifications (fake core, in-memory centre); milliseconds"
+    saved="$store"; store=""
+    run 120 --bench=notify
+    grep -E '^bench (arrival|banner|withdraw)' "$log" | sed 's/^bench /  /'
+    store="$saved"
+fi
+
 if [ "$focus" = 1 ]; then
     echo "== hotkey with key focus, 20 shows (takes the keyboard for ~5 s; fake core)"
     store=""
@@ -124,7 +140,7 @@ if [ "$focus" = 1 ]; then
 fi
 
 echo "== size"
-echo "  bundle $(du -sh build/Doormat.app | cut -f1), executable $(du -h "$bin" | cut -f1)"
+echo "  bundle $(du -sh build/DoormatTest.app | cut -f1), executable $(du -h "$bin" | cut -f1)"
 for p in ${started[@]+"${started[@]}"}; do
     kill -0 "$p" 2>/dev/null && { echo "WARNING: process $p started here is still running; stopping it"; kill "$p"; }
 done

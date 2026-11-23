@@ -6,6 +6,7 @@ use rusqlite::{OptionalExtension, Row, params};
 use crate::{
     AccountId, AttachmentId, ListPosition, Message, MessageId, Result, RoleRank, Store, sync,
 };
+use rusqlite::Connection;
 
 /// A list the window shows. Each spans every account, newest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -39,6 +40,8 @@ pub struct MessageRow {
     pub flagged: bool,
     /// Has at least one attachment that is not an inline image.
     pub has_attachments: bool,
+    /// The one-time code in the message, if the converter found one.
+    pub code: Option<String>,
     /// The message's list role, so search results can be labelled (Trash,
     /// Junk, dismissed = Archive). `None` when it is in no mailbox.
     pub role: Option<Role>,
@@ -106,6 +109,7 @@ fn fingerprint(lists: [&[MessageRow]; 2], counts: [u64; 2]) -> u64 {
             eat(r.sender_email.as_deref().unwrap_or("").as_bytes());
             eat(r.subject.as_bytes());
             eat(r.preview.as_bytes());
+            eat(r.code.as_deref().unwrap_or("").as_bytes());
         }
     }
     h
@@ -170,7 +174,11 @@ fn is_token_char(c: char) -> bool {
 }
 
 const ROW_COLUMNS: &str = "m.id, m.account_id, m.received_at, m.sender_name, m.sender_email, \
-     m.subject, m.preview, m.seen, m.flagged, m.has_attachments, m.role";
+     m.subject, m.preview, m.seen, m.flagged, m.has_attachments, m.role, m.code";
+
+/// How many columns [`ROW_COLUMNS`] has: columns selected after them start
+/// at this index.
+const ROW_WIDTH: usize = 12;
 
 fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, Option<i64>)> {
     Ok((
@@ -185,6 +193,7 @@ fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, Option<i64>)> {
             seen: r.get(7)?,
             flagged: r.get(8)?,
             has_attachments: r.get(9)?,
+            code: r.get(11)?,
             role: None,
         },
         r.get(10)?,
@@ -227,7 +236,33 @@ fn bound(before: Option<ListPosition>) -> (i64, i64) {
     before.map_or((i64::MAX, i64::MAX), |p| (p.received_at, p.id))
 }
 
+/// The rows of recorded arrivals that may be announced as of now (see
+/// `Store::take_arrivals`), newest first, inside the caller's transaction.
+pub(crate) fn announceable(conn: &Connection, not_before: Timestamp) -> Result<Vec<MessageRow>> {
+    let sql = format!(
+        "SELECT {ROW_COLUMNS} FROM arrivals a
+         JOIN messages m ON m.account_id = a.account_id AND m.remote_id = a.remote_id
+         WHERE a.state = 0 AND m.role = {} AND m.seen = 0 AND m.received_at >= ?1
+           AND NOT EXISTS (SELECT 1 FROM pending_ops p
+                           WHERE p.account_id = m.account_id AND p.remote_id = m.remote_id)
+         ORDER BY m.received_at DESC, m.id DESC",
+        RoleRank::INBOX
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map([not_before], message_row)?;
+    rows.map(|r| finish(r?)).collect()
+}
+
 impl Store {
+    /// One message's list row, or `None` when it is not stored (any more):
+    /// what a notification shows, read again to act on it or to withdraw
+    /// it once the message was dealt with elsewhere.
+    pub fn row(&self, id: MessageId) -> Result<Option<MessageRow>> {
+        let sql = format!("SELECT {ROW_COLUMNS} FROM messages m WHERE m.id = ?1");
+        let row = self.conn.prepare_cached(&sql)?.query_row([id.0], message_row).optional()?;
+        row.map(finish).transpose()
+    }
+
     /// Up to `limit` rows of a list, newest first, starting after `before`
     /// (the position of the previous page's last row) when given.
     pub fn list(&self, kind: ListKind, limit: usize, before: Option<ListPosition>) -> Result<Vec<MessageRow>> {
@@ -321,7 +356,7 @@ impl Store {
                  d.from_addrs, d.to_addrs, d.cc_addrs, d.reply_to_addrs, d.delivered_to,
                  d.list_unsubscribe, d.list_unsubscribe_post, d.authentication_results,
                  d.spam_report, d.body_text, CASE WHEN ?2 THEN d.html END, d.links,
-                 CASE WHEN ?2 THEN d.text_plain END, d.html IS NOT NULL, d.needs_original, m.preview
+                 CASE WHEN ?2 THEN d.text_plain END, d.html IS NOT NULL, d.needs_original, m.preview, m.code
                  FROM messages m JOIN message_details d ON d.message_id = m.id WHERE m.id = ?1",
             )?
             .query_row(params![id.0, originals], |r| {
@@ -360,7 +395,12 @@ impl Store {
                         r.get::<_, String>(24)?,
                         r.get::<_, Option<String>>(25)?,
                     ),
-                    (r.get::<_, bool>(26)?, r.get::<_, bool>(27)?, r.get::<_, String>(28)?),
+                    (
+                        r.get::<_, bool>(26)?,
+                        r.get::<_, bool>(27)?,
+                        r.get::<_, String>(28)?,
+                        r.get::<_, Option<String>>(29)?,
+                    ),
                 ))
             })
             .optional()?;
@@ -369,7 +409,7 @@ impl Store {
             (thread_id, sent_at, size, message_id, in_reply_to, refs),
             (from, to, cc, reply_to, delivered_to),
             (list_unsubscribe, list_unsubscribe_post, authentication_results, spam_report, text, html, links, text_plain),
-            (has_original_html, needs_original, preview),
+            (has_original_html, needs_original, preview, code),
         )) = row
         else {
             return Ok(None);
@@ -439,6 +479,7 @@ impl Store {
             text_plain,
             has_original_html,
             needs_original,
+            code,
             attachments,
             list_unsubscribe,
             list_unsubscribe_post,
@@ -509,11 +550,11 @@ impl Store {
         let rows = stmt.query_map(params![at, id, limit as i64, fts], |r| {
             Ok((
                 message_row(r)?,
-                AttachmentId(r.get(11)?),
-                r.get::<_, Option<String>>(12)?,
-                r.get::<_, String>(13)?,
-                r.get::<_, i64>(14)?,
-                r.get::<_, String>(15)?,
+                AttachmentId(r.get(ROW_WIDTH)?),
+                r.get::<_, Option<String>>(ROW_WIDTH + 1)?,
+                r.get::<_, String>(ROW_WIDTH + 2)?,
+                r.get::<_, i64>(ROW_WIDTH + 3)?,
+                r.get::<_, String>(ROW_WIDTH + 4)?,
             ))
         })?;
         rows.map(|r| {

@@ -9,11 +9,11 @@ extension MailRow {
     public static func make(
         id: Int64, ids: [Int64], account: String, senderName: String, senderEmail: String,
         subject: String, preview: String, receivedAt: Date, seen: Bool, flagged: Bool,
-        hasAttachment: Bool, place: Place
+        hasAttachment: Bool, place: Place, code: String? = nil
     ) -> MailRow {
         MailRow(id: id, ids: ids, account: account, senderName: senderName, senderEmail: senderEmail,
                 subject: subject, preview: preview, receivedAt: receivedAt, seen: seen, flagged: flagged,
-                hasAttachment: hasAttachment, place: place)
+                hasAttachment: hasAttachment, place: place, code: code)
     }
 }
 

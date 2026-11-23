@@ -3,8 +3,9 @@ import Carbon.HIToolbox
 import DoormatKit
 import QuartzCore
 
-/// Builds the app at launch: the core, the list model, the panel (once, kept
-/// for the life of the process), the status item and the hotkey.
+/// Builds the app at launch: the core, the list model, the announcer and its
+/// notification centre, the panel (once, kept for the life of the process),
+/// the status item, the login item and the hotkey.
 ///
 /// The app is an agent (`LSUIElement`): no Dock icon, no menu bar of its
 /// own. During launch the activation policy is `.prohibited` and becomes
@@ -15,6 +16,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let options = LaunchOptions()
     private var core: (any MailCore)?
     private var model: CatchUpModel?
+    private var announcer: MailAnnouncer?
+    /// Made before launching finishes, so a banner click that launched the
+    /// app reaches it (the centre holds it until the announcer listens).
+    private var center: (any BannerCenter)?
     private var panel: PanelController?
     private var status: StatusItemController?
     private var hotKey: HotKey?
@@ -24,6 +29,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
         LaunchMarks.mark("willFinish")
         NSApp.setActivationPolicy(.prohibited)
+        center = options.systemIntegration
+            ? SystemBannerCenter()
+            : InMemoryBannerCenter(permission: options.fakePermission, answer: .allowed)
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -36,8 +44,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // worker while the main thread builds the panel's view tree.
         let measure = Measure(enabled: options.measure)
         let core = options.makeCore()
-        let model = CatchUpModel(core: core)
-        let status = StatusItemController()
+        let model = CatchUpModel(core: core, copyText: Pasteboard.copyCode)
+        let center = self.center ?? InMemoryBannerCenter()
+        let announcer = MailAnnouncer(model: model, center: center)
+        let loginItem: any LoginItem = options.systemIntegration ? SystemLoginItem() : InMemoryLoginItem()
+        let status = StatusItemController(loginItem: loginItem)
         LaunchMarks.mark("statusItem")
         // The menu-bar title follows the list 30 ms later, coalesced: setting
         // it is a round trip to the menu bar's server, which does not belong
@@ -62,38 +73,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.reportReadyOnce()
             if measuring, let model { Self.logReload(model) }
         }
+        if measuring { announcer.onMeasure = { FileHandle.standardError.write(Data(($0 + "\n").utf8)) } }
         model.start()
         LaunchMarks.mark("started")
 
-        let panel = PanelController(model: model, measure: measure)
+        let panel = PanelController(model: model, announcer: announcer, measure: measure)
         LaunchMarks.mark("panel")
+        announcer.onOpenLetter = { [weak panel] id in panel?.openFromNotification(id) }
+        announcer.onOpenList = { [weak panel] in panel?.showList() }
+        model.onSingleFinished = { [weak panel] in panel?.hide() }
+        // After the wiring above: a banner click that launched the app waits
+        // in the centre and is handed over as soon as the announcer listens.
+        announcer.start()
         let hotKey = HotKey { [weak panel] time in panel?.toggleFromHotKey(eventTime: time) }
         status.onClick = { [weak panel] time in panel?.toggleFromStatusItem(eventTime: time) }
         status.onCheckNow = { core.syncNow() }
         // With no account yet, opening the panel looks for one at once, so
         // an account just added in the terminal shows without waiting for
         // the next timed pass.
-        panel.onShow = { [weak model] in
+        panel.onShow = { [weak model, weak announcer] in
             if model?.needsAccount == true { core.syncNow() }
+            announcer?.refreshPermission()
         }
         panel.anchor = { [weak status] in status?.buttonFrame }
-        // A bench registers a combination nobody types (⌃⌥⇧⌘F19), so a
-        // measurement run never swallows the owner's own ⌃⌥M.
-        let combo = options.bench == nil
+        // A bench or a test build registers a combination nobody types
+        // (⌃⌥⇧⌘F19), so a test run never swallows the owner's own ⌃⌥M.
+        let combo = options.systemIntegration
             ? HotKey.Combo.from(.standard)
             : HotKey.Combo(keyCode: UInt32(kVK_F19), carbonModifiers: UInt32(cmdKey | controlKey | optionKey | shiftKey))
         if !hotKey.register(combo) {
             FileHandle.standardError.write(Data("doormat: the hotkey is taken by another app; change HotKeyCode/HotKeyModifiers\n".utf8))
         }
 
+        if options.systemIntegration { loginItem.setUpOnFirstLaunch() }
+
         self.core = core
         self.model = model
+        self.announcer = announcer
         self.panel = panel
         self.status = status
         self.hotKey = hotKey
 
         if let mode = options.bench {
             let bench = Bench(mode: mode, model: model, panel: panel, hotKey: hotKey, measure: measure,
+                              center: center as? InMemoryBannerCenter, announcer: announcer,
                               syncNow: { core.syncNow() })
             self.bench = bench
             Task { await bench.run() }

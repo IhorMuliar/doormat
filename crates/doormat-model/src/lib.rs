@@ -8,9 +8,12 @@
 //! - a message sits in one or more mailboxes (JMAP mailboxes, Gmail labels,
 //!   Graph folders), and a mailbox may carry a [`Role`];
 //! - "seen" and "flagged" are the only portable markers;
-//! - changes are pulled with an opaque [`Cursor`].
+//! - changes are pulled with an opaque [`Cursor`];
+//! - a backend that can hear about changes as they happen offers a
+//!   [`PushStream`]; one that cannot has none, and is polled.
 
 use std::future::Future;
+use std::pin::Pin;
 
 /// The provider's id for a message or mailbox. Opaque, unique per account.
 pub type RemoteId = String;
@@ -219,6 +222,53 @@ pub enum BackendError {
 
 pub type BackendResult<T> = Result<T, BackendError>;
 
+/// What a push connection reports. It never carries the changes
+/// themselves: the sync pulls those through [`Backend::changes`], so a
+/// missed or repeated event costs at most one pass, never mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PushEvent {
+    /// A connection is open and the server is listening. Whatever changed
+    /// while none was open is not reported by it, so sync once now.
+    Connected,
+    /// Something the sync reads (messages, mailboxes) changed on the
+    /// server: sync the account.
+    Changed,
+}
+
+/// The future [`PushStream::next`] returns.
+pub type PushFuture<'a> = Pin<Box<dyn Future<Output = BackendResult<PushEvent>> + Send + 'a>>;
+
+/// One account's long-lived connection to its server's change
+/// notifications (JMAP EventSource today; the Gmail and Graph backends get
+/// theirs through a relay later).
+///
+/// It is made without network traffic and connects on the first
+/// [`next`](PushStream::next). The owner of the stream decides when to
+/// reconnect and how fast; the stream only says what happened. It owns
+/// everything it needs (its own HTTP client included), so it can run on a
+/// thread and runtime of its own, apart from the backend that made it.
+pub trait PushStream: Send {
+    /// Waits for the next event, opening a connection first when none is
+    /// open (the first call, after an error, after [`reset`](PushStream::reset)).
+    ///
+    /// An error means the connection is gone or could not be made; the
+    /// next call opens a new one. A dead connection is detected by the
+    /// stream itself (a missed server keep-alive is reported as
+    /// [`BackendError::Network`]). [`BackendError::Auth`],
+    /// [`BackendError::Config`] and [`BackendError::Refused`] (the server
+    /// offers no push) mean calling again will not help until the account
+    /// changes.
+    ///
+    /// Dropping the future is safe at any point: an open connection stays
+    /// usable, a half-made one is abandoned.
+    fn next(&mut self) -> PushFuture<'_>;
+
+    /// Closes the connection, if one is open; the next
+    /// [`next`](PushStream::next) opens a new one. For when the network
+    /// changed under it and it may be dead without knowing.
+    fn reset(&mut self);
+}
+
 /// One account on one mail provider.
 pub trait Backend: Send + Sync {
     /// Every mailbox, with roles resolved. Guarantees an [`Role::Archive`]
@@ -246,4 +296,12 @@ pub trait Backend: Send + Sync {
         id: &RemoteId,
         action: &Action,
     ) -> impl Future<Output = BackendResult<()>> + Send;
+
+    /// A push connection for this account, or `None` when the backend
+    /// cannot push and the sync must rely on its timer. Makes no network
+    /// call; the stream connects when first polled. Each call returns a
+    /// new, independent stream.
+    fn push(&self) -> Option<Box<dyn PushStream>> {
+        None
+    }
 }

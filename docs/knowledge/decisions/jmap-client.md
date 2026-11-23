@@ -63,9 +63,11 @@ EventSource module.[^tree] It was set aside for what it does per request:
 
 ## What this gives up
 
-Typed builders for every JMAP object, and ready-made EventSource and
-WebSocket push, email submission, and blob upload and download: each is
-written in Doormat when its step comes. Stalwart-specific extensions that
+Typed builders for every JMAP object, and ready-made push, email
+submission, and blob upload and download: each is written in Doormat when
+its step comes. EventSource push is written (`doormat-jmap/src/push.rs`,
+see [push and arrivals](/decisions/push-and-arrivals.md)); WebSocket push
+is not needed. Stalwart-specific extensions that
 the vendor's crate would track are followed by hand.
 
 [^crate]: jmap-client on crates.io (versions and features)

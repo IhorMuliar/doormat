@@ -3,8 +3,10 @@
 # domain, account, alias, catch-all and allowed networks on first run, then
 # seeds the fixture mailbox once. Safe to run again at any time.
 #
-#   ./up.sh          start (provision and seed if needed)
-#   ./up.sh --reset  delete all server data first
+#   ./up.sh            start (provision and seed if needed)
+#   ./up.sh --reset    delete all server data first
+#   ./up.sh --restart  restart a running server, keeping its data (to test
+#                      how clients reconnect), and wait until it answers
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -22,6 +24,13 @@ wait_http() {
 
 if [[ "${1:-}" == "--reset" ]]; then
   docker compose down -v
+fi
+
+if [[ "${1:-}" == "--restart" ]]; then
+  docker compose restart
+  wait_http
+  echo "Stalwart restarted at $(python3 -I -c 'import time; print(f"{time.time():.3f}")')."
+  exit 0
 fi
 
 docker compose up -d

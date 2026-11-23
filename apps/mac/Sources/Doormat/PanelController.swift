@@ -10,6 +10,12 @@ import SwiftUI
 /// current while hidden, so nothing is loaded at show time. It hides on Esc,
 /// on the hotkey or status item again, and whenever it stops being the key
 /// window (a click into another app, a link opening the browser).
+///
+/// A banner click opens it on the one letter (the model's `single`), and the
+/// letter's end hides it again. Hiding always leaves the single letter, so
+/// the next show is the list and the list never shows behind a finished
+/// letter, and gives the active state back if the system had made Doormat
+/// the active app for the click, so focus returns to the app the owner was in.
 @MainActor
 final class PanelController: NSObject, NSWindowDelegate {
     static let size = NSSize(width: 520, height: 560)
@@ -17,6 +23,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     let panel: DoormatPanel
     private let host: PanelContentView
     private let model: CatchUpModel
+    private let announcer: MailAnnouncer
     private let measure: Measure
     /// The status item's button, in screen coordinates; the panel opens under it.
     var anchor: () -> NSRect? = { nil }
@@ -29,11 +36,12 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// Called each time the panel is shown (after it is on screen).
     var onShow: (() -> Void)?
 
-    init(model: CatchUpModel, measure: Measure) {
+    init(model: CatchUpModel, announcer: MailAnnouncer, measure: Measure) {
         self.model = model
+        self.announcer = announcer
         self.measure = measure
         panel = DoormatPanel(size: Self.size)
-        host = PanelContentView(model: model)
+        host = PanelContentView(model: model, announcer: announcer)
         super.init()
         host.frame = NSRect(origin: .zero, size: Self.size)
         host.autoresizingMask = [.width, .height]
@@ -58,10 +66,31 @@ final class PanelController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// A letter banner was clicked. With the panel open on the list, the row
+    /// is selected and opened there (the prototype); otherwise the panel
+    /// opens on that letter alone, once its text has been read. Mail that has
+    /// left the mat since opens the list, whose toast says where it went.
+    func openFromNotification(_ id: Int64) {
+        let listShowing = isShown && model.single == nil
+        let asked = CACurrentMediaTime()
+        model.openFromNotification(id, listShowing: listShowing) { [weak self] how in
+            guard let self else { return }
+            if how != .inList, !self.isShown { self.show(eventTime: asked) }
+        }
+    }
+
+    /// The summary banner was clicked: the list.
+    func showList() {
+        model.leaveSingle()
+        if !isShown { show(eventTime: CACurrentMediaTime()) }
+    }
+
     func show(eventTime: CFTimeInterval) {
         let entered = CACurrentMediaTime()
         let cpu = measure.enabled ? Measure.threadCPU() : 0
         let interval = Measure.signposter.beginInterval("show")
+        // Hidden by the last hide that gave the active state back.
+        if NSApp.isHidden { NSApp.unhideWithoutActivation() }
         position()
         if takesKeyFocus { panel.makeKeyAndOrderFront(nil) } else { panel.orderFrontRegardless() }
         Measure.signposter.endInterval("show", interval)
@@ -99,10 +128,21 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     func hide() {
-        guard isShown else { return }
+        guard isShown else {
+            model.leaveSingle()
+            return
+        }
         panel.orderOut(nil)
+        // After the window is off screen, so the list never shows behind it.
+        model.leaveSingle()
         measure.detach()
         pendingShow = nil
+        // The panel never activates the app, but the system may have, for
+        // the banner click that opened it: give the active state back, so
+        // the app the owner was in is in front again.
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            NSApp.hide(nil)
+        }
     }
 
     func windowDidResignKey(_ notification: Notification) {

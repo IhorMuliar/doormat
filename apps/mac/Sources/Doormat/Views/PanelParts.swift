@@ -43,12 +43,24 @@ struct NoAccountMessage: View {
     }
 }
 
-/// The caption: how much is on the mat and any sync problem.
+/// The caption: how much is on the mat (or "New mail" over a letter a
+/// notification opened), any sync problem, and whether new mail is silent.
 struct CaptionHost: View {
     let model: CatchUpModel
+    let announcer: MailAnnouncer
 
     var body: some View {
-        CaptionBar(count: model.counts.inbox, problem: model.listProblem ?? model.syncProblem)
+        CaptionBar(title: model.single != nil ? "New mail" : nil, count: model.counts.inbox,
+                   problem: model.listProblem ?? model.syncProblem,
+                   silent: announcer.permission.silent ? Self.silence(announcer.permission) : nil)
+    }
+
+    private static func silence(_ permission: NotificationPermission) -> String {
+        switch permission {
+        case .bannersOff: "Banners are off: new mail is silent"
+        case .refused: "macOS refused notifications: new mail is silent"
+        default: "Notifications are off: new mail is silent"
+        }
     }
 }
 
@@ -69,28 +81,41 @@ struct ActionBarHost: View {
     let model: CatchUpModel
 
     var body: some View {
-        if let row = model.selectedRow {
+        if let row = model.single ?? model.selectedRow {
             Divider()
-            ActionBar(isJunk: row.place == .junk) { model.handle($0) }
+            ActionBar(isJunk: row.place == .junk, hasCode: row.code != nil, single: model.single != nil) { model.handle($0) }
                 .equatable()
         }
     }
 }
 
-/// "On the mat · 3", a sync problem if there is one, and the Esc hint.
+/// "On the mat · 3", a sync problem if there is one, that new mail is
+/// silent (with the way to System Settings), and the Esc hint.
 struct CaptionBar: View {
+    /// Instead of the count (the single letter's "New mail").
+    let title: String?
     let count: Int
     let problem: String?
+    /// Why banners do not appear, when they do not.
+    let silent: String?
 
     var body: some View {
         HStack(spacing: 10) {
-            Text(count > 0 ? "On the mat · \(count)" : "Nothing on the mat")
+            Text(title ?? (count > 0 ? "On the mat · \(count)" : "Nothing on the mat"))
                 .fontWeight(.semibold)
             Spacer(minLength: 8)
             if let problem {
                 Label(problem, systemImage: "exclamationmark.triangle")
                     .lineLimit(1)
                     .help(problem)
+            }
+            if let silent {
+                Label("New mail is silent", systemImage: "bell.slash")
+                    .lineLimit(1)
+                    .help(silent)
+                Button("Settings…") { SystemBannerCenter.openSettings() }
+                    .buttonStyle(.link)
+                    .help("Open System Settings › Notifications › Doormat")
             }
             KeyHint(key: "esc", label: "hide")
         }

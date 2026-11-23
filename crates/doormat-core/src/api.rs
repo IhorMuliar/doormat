@@ -125,6 +125,9 @@ pub struct MessageSummary {
     pub kept: bool,
     pub has_files: bool,
     pub location: Location,
+    /// The one-time code in the message (a sign-in or confirmation code),
+    /// found when it was synced, to offer on the row and the notification.
+    pub code: Option<String>,
 }
 
 impl MessageSummary {
@@ -149,8 +152,17 @@ impl MessageSummary {
             kept: r.flagged,
             has_files: r.has_attachments,
             location: Location::from_role(r.role),
+            code: r.code,
         }
     }
+}
+
+/// New mail to announce: one message's row, with the address of its
+/// account (see `SyncObserver::arrived`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Arrival {
+    pub summary: MessageSummary,
+    pub account_address: String,
 }
 
 /// A person in a header.

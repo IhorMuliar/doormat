@@ -31,6 +31,7 @@ enum KeyRouter {
         case "k": return .previous
         case "i": return .rescue
         case "z": return .takeBack
+        case "c": return .copyCode
         default: return nil
         }
     }
@@ -46,6 +47,7 @@ enum KeyRouter {
         case kVK_ANSI_K: return "k"
         case kVK_ANSI_I: return "i"
         case kVK_ANSI_Z: return "z"
+        case kVK_ANSI_C: return "c"
         default: return nil
         }
     }

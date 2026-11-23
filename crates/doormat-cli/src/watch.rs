@@ -1,0 +1,149 @@
+//! `doormat watch`: the app's sync loop in the terminal, printing what its
+//! push streams report and what each resulting pass announced, with
+//! timestamps, until interrupted (or for `--for` seconds). It is how push
+//! is checked against a real server: the same loop, streams and rules the
+//! app runs, with the app's observer replaced by lines on standard output.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use doormat_core::{
+    Arrival, Local, LoopOptions, PushNotice, PushNoticeKind, SecretStore, SyncLoop, SyncObserver, SyncOptions,
+    SyncState, Syncer,
+};
+
+use crate::{Res, out};
+
+/// `HH:MM:SS.mmm` in local time.
+fn stamp(t: SystemTime) -> String {
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let l = out::local(d.as_secs() as i64);
+    // Time zones are whole minutes, so the seconds are UTC's.
+    format!("{:02}:{:02}:{:02}.{:03}", l.hour, l.minute, d.as_secs() % 60, d.subsec_millis())
+}
+
+/// Prints each callback as one line.
+struct Printer {
+    addresses: HashMap<i64, String>,
+    /// Whether the last state printed was busy, so each pass prints once
+    /// as it starts and once as it ends.
+    busy: Mutex<bool>,
+}
+
+impl Printer {
+    fn say(&self, at: SystemTime, what: &str, detail: &str) {
+        let mut o = std::io::stdout().lock();
+        let _ = writeln!(o, "{} {what:<5} {detail}", stamp(at));
+        let _ = o.flush();
+    }
+
+    fn account(&self, id: i64) -> &str {
+        if id == 0 {
+            return "every account";
+        }
+        self.addresses.get(&id).map_or("?", String::as_str)
+    }
+}
+
+impl SyncObserver for Printer {
+    fn changed(&self) {
+        self.say(SystemTime::now(), "list", "changed");
+    }
+
+    fn state(&self, state: &SyncState) {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        if state.busy == *busy {
+            return;
+        }
+        *busy = state.busy;
+        let detail = match (&state.busy, &state.error) {
+            (true, _) => "started".to_owned(),
+            (false, None) => "done".to_owned(),
+            (false, Some(e)) => format!("done: {}", out::line(e)),
+        };
+        self.say(SystemTime::now(), "sync", &detail);
+    }
+
+    fn arrived(&self, mail: &[Arrival]) {
+        let at = SystemTime::now();
+        let noun = if mail.len() == 1 { "message" } else { "messages" };
+        self.say(at, "new", &format!("{} {noun}, newest first", mail.len()));
+        for a in mail {
+            let m = &a.summary;
+            let code = m.code.as_deref().map(|c| format!("  code {c}")).unwrap_or_default();
+            self.say(
+                at,
+                "",
+                &format!(
+                    "#{} {} · {} · {}{code}",
+                    m.id,
+                    out::long_date(m.received_at),
+                    out::sender(m),
+                    out::line(&m.subject)
+                ),
+            );
+        }
+    }
+
+    fn push(&self, notice: &PushNotice) {
+        let who = self.account(notice.account_id);
+        let what = match &notice.kind {
+            PushNoticeKind::Connected => "connected".to_owned(),
+            PushNoticeKind::Changed => "change on the server".to_owned(),
+            PushNoticeKind::Lost { reason, retry_in } => {
+                format!("lost: {}; retrying in {:.1} s", out::line(reason), retry_in.as_secs_f64())
+            }
+            PushNoticeKind::GaveUp { reason } => format!("gave up: {}", out::line(reason)),
+            PushNoticeKind::Kicked => "network changed: checking connections".to_owned(),
+        };
+        self.say(notice.at, "push", &format!("{who}: {what}"));
+    }
+}
+
+/// Runs the loop on `db` until the process is interrupted, or for `run_for`.
+pub fn watch(
+    db: &Path,
+    secrets: Arc<dyn SecretStore>,
+    interval: Duration,
+    push: bool,
+    run_for: Option<Duration>,
+) -> Res {
+    let local = Local::open(db)?;
+    let addresses = local.account_addresses()?.into_iter().collect();
+    let printer = Arc::new(Printer {
+        addresses,
+        busy: Mutex::new(false),
+    });
+    let syncer = Syncer::new(&local, secrets, SyncOptions::default());
+    let options = LoopOptions {
+        interval,
+        push,
+        ..LoopOptions::default()
+    };
+    printer.say(
+        SystemTime::now(),
+        "watch",
+        &format!(
+            "{} with push {}, timer {} s ({} s while every account's stream is open); Ctrl-C to stop",
+            db.display(),
+            if push { "on" } else { "off" },
+            options.clamped().interval.as_secs(),
+            options.clamped().push_interval.as_secs(),
+        ),
+    );
+    let running = SyncLoop::start(syncer, printer.clone(), options)?;
+    match run_for {
+        Some(d) => {
+            std::thread::sleep(d);
+            running.stop();
+            printer.say(SystemTime::now(), "watch", "stopped");
+        }
+        None => loop {
+            std::thread::park();
+        },
+    }
+    Ok(())
+}
