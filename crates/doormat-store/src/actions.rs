@@ -3,7 +3,7 @@
 use doormat_model::{Action, RemoteId, Role, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::{AccountId, MessageId, OperationId, Result, Store, StoreError, sync};
+use crate::{AccountId, MessageId, OperationId, Result, RoleRank, Store, StoreError, sync};
 
 /// A queued action waiting to be sent to the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,13 +91,31 @@ fn decode(s: &str) -> Result<Action> {
 }
 
 /// Applies an action's effect to the local copy, without queueing it.
-/// Moves replace the whole membership, as the [`Action`] docs describe.
+/// Moves do what the provider will do, as the [`Action`] docs describe: on
+/// a folder provider (JMAP) the membership becomes exactly the target; on a
+/// label provider (Gmail) only the place mailboxes (inbox, archive, junk,
+/// trash) are replaced, and user labels, Sent and Drafts stay.
 fn apply_local(conn: &Connection, account: AccountId, id: MessageId, action: &Action) -> Result<()> {
     let only = |role: Role| -> Result<()> {
         let mailbox = sync::mailbox_with_role(conn, account, role)?;
-        conn.prepare_cached("DELETE FROM message_mailboxes WHERE message_id = ?1")?
-            .execute([id.0])?;
-        conn.prepare_cached("INSERT INTO message_mailboxes (message_id, mailbox_id) VALUES (?1, ?2)")?
+        if has_labels(conn, account)? {
+            conn.prepare_cached(
+                "DELETE FROM message_mailboxes WHERE message_id = ?1 AND mailbox_id IN
+                   (SELECT id FROM mailboxes WHERE account_id = ?2 AND role IN (?3, ?4, ?5, ?6))",
+            )?
+            .execute(params![
+                id.0,
+                account.0,
+                RoleRank::encode(Role::Inbox),
+                RoleRank::encode(Role::Archive),
+                RoleRank::encode(Role::Junk),
+                RoleRank::encode(Role::Trash)
+            ])?;
+        } else {
+            conn.prepare_cached("DELETE FROM message_mailboxes WHERE message_id = ?1")?
+                .execute([id.0])?;
+        }
+        conn.prepare_cached("INSERT OR IGNORE INTO message_mailboxes (message_id, mailbox_id) VALUES (?1, ?2)")?
             .execute(params![id.0, mailbox])?;
         Ok(())
     };
@@ -116,6 +134,16 @@ fn apply_local(conn: &Connection, account: AccountId, id: MessageId, action: &Ac
         }
     }
     Ok(())
+}
+
+/// True when the account's provider files mail under labels (Gmail), so a
+/// move keeps the message's other labels.
+fn has_labels(conn: &Connection, account: AccountId) -> Result<bool> {
+    let kind: Option<String> = conn
+        .prepare_cached("SELECT kind FROM accounts WHERE id = ?1")?
+        .query_row([account.0], |r| r.get(0))
+        .optional()?;
+    Ok(kind.as_deref() == Some(doormat_model::AccountKind::Gmail.as_str()))
 }
 
 /// Re-applies the actions still queued for a message over the server state

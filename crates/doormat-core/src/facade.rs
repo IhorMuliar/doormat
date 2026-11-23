@@ -18,7 +18,7 @@ use crate::api::{
 use crate::engine::{PassReport, SyncOptions};
 use crate::local::{Local, lock};
 use crate::secrets::{KeychainSecrets, Secret, SecretError, SecretStore};
-use crate::syncer::{JmapConnector, Syncer};
+use crate::syncer::Syncer;
 
 /// What can go wrong in a core call.
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +36,10 @@ pub enum CoreError {
     UnknownMessage(i64),
     #[error("no password is stored for {0}")]
     NoSecret(String),
+    /// A Google account's sign-in no longer works (revoked, expired, or
+    /// never saved): only signing in again helps.
+    #[error("{address}: sign in again ({reason})")]
+    SignIn { address: String, reason: String },
     #[error("{0}")]
     Invalid(String),
     #[error("cannot start the network runtime: {0}")]
@@ -80,7 +84,7 @@ pub enum SecretSource {
 /// `Send + Sync`.
 pub struct Doormat {
     local: Local,
-    sync: Mutex<Syncer<JmapConnector>>,
+    sync: Mutex<Syncer>,
 }
 
 impl Doormat {
@@ -128,6 +132,11 @@ impl Doormat {
     /// [`Syncer::add_account`]).
     pub fn add_account(&self, setup: AccountSetup, secret: SecretSource) -> CoreResult<AccountInfo> {
         lock(&self.sync).add_account(setup, secret)
+    }
+
+    /// Replaces a Google account's sign-in (see [`Syncer::sign_in_again`]).
+    pub fn sign_in_again(&self, id: i64, refresh_token: Secret) -> CoreResult<AccountInfo> {
+        lock(&self.sync).sign_in_again(id, refresh_token)
     }
 
     /// Removes an account and all its local mail and queued actions (see

@@ -458,6 +458,7 @@ impl JmapBackend {
             let has_more = times.state != state;
             return Some(Changes {
                 upserted: found.ids,
+                listed: Vec::new(),
                 removed: Vec::new(),
                 cursor: Position::changes(account, state).encode(),
                 has_more,
@@ -475,6 +476,7 @@ impl JmapBackend {
             .find_map(|(id, t)| t.map(|at| Anchor { id: id.clone(), at }))?;
         Some(Changes {
             upserted: found.ids,
+            listed: Vec::new(),
             removed: Vec::new(),
             cursor: Position::listing(account, state, anchor).encode(),
             has_more: true,
@@ -511,6 +513,7 @@ impl JmapBackend {
             .collect();
         Ok(Changes {
             upserted,
+            listed: Vec::new(),
             removed: ch.destroyed.clone(),
             cursor: Position::changes(account, ch.new_state).encode(),
             has_more: ch.has_more_changes,
@@ -814,7 +817,7 @@ impl Backend for JmapBackend {
             }
         });
         let mut messages = Vec::with_capacity(ids.len());
-        for part in join_all(requests).await {
+        for part in doormat_net::join_all(requests).await {
             messages.extend(part?);
         }
         Ok(messages)
@@ -851,30 +854,6 @@ fn keyword_patch(keyword: &str, on: bool) -> Value {
     let mut p = json!({});
     p[format!("keywords/{keyword}")] = if on { json!(true) } else { Value::Null };
     p
-}
-
-/// Polls every future to completion concurrently, keeping their order.
-/// A few lines instead of the `futures` crate.
-async fn join_all<F: std::future::Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
-    use std::pin::Pin;
-    use std::task::Poll;
-
-    let mut pending: Vec<Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
-    let mut done: Vec<Option<F::Output>> = pending.iter().map(|_| None).collect();
-    std::future::poll_fn(|cx| {
-        let mut all = true;
-        for (fut, slot) in pending.iter_mut().zip(done.iter_mut()) {
-            if slot.is_none() {
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready(v) => *slot = Some(v),
-                    Poll::Pending => all = false,
-                }
-            }
-        }
-        if all { Poll::Ready(()) } else { Poll::Pending }
-    })
-    .await;
-    done.into_iter().flatten().collect()
 }
 
 #[cfg(test)]
@@ -1019,16 +998,6 @@ mod tests {
             .list_page("A", "s0".into(), q(&["x"]), times("[]"), 2)
             .unwrap();
         assert!(done.cursor.0.contains(r#""phase":"changes""#) && done.has_more);
-    }
-
-    #[tokio::test]
-    async fn join_all_keeps_order() {
-        let out = join_all((0..5).map(|i| async move {
-            tokio::task::yield_now().await;
-            i * 2
-        }))
-        .await;
-        assert_eq!(out, vec![0, 2, 4, 6, 8]);
     }
 
     #[test]

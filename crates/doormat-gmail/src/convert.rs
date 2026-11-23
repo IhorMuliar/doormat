@@ -1,0 +1,212 @@
+//! A Gmail message (`messages.get`, `format=full`) as the model's
+//! [`FetchedMessage`].
+
+use std::collections::HashMap;
+
+use doormat_model::{Address, AttachmentMeta, FetchedMessage};
+
+use crate::charset;
+use crate::headers::{addresses, decode_words, message_ids, parse_date};
+use crate::labels;
+use crate::mime::{self, BodyPart, Content, FilePart, header, headers_named};
+use crate::wire::Message;
+
+/// Builds the model's message. `fetched` holds the bytes of body parts
+/// Gmail delivered by attachment id, keyed by that id; `account` is the
+/// account's own address, for [`delivered_to`].
+pub(crate) fn message(m: Message, fetched: &HashMap<String, Vec<u8>>, account: &str) -> FetchedMessage {
+    let payload = m.payload.clone().unwrap_or_default();
+    let h = &payload.headers;
+    let layout = mime::layout(&payload);
+    let text_plain = body(&layout.text, fetched);
+    let html = body(&layout.html, fetched);
+    let to = h_addresses(h, "To");
+    let cc = h_addresses(h, "Cc");
+    let delivered: Vec<&str> = headers_named(h, "Delivered-To").map(str::trim).collect();
+    let attachments = layout
+        .files
+        .iter()
+        .map(|f| attachment(f, html.as_deref()))
+        .collect();
+    FetchedMessage {
+        thread_id: m.thread_id.clone(),
+        mailbox_ids: labels::mailbox_ids(&m.label_ids),
+        seen: labels::seen(&m.label_ids),
+        flagged: labels::flagged(&m.label_ids),
+        received_at: m
+            .internal_date
+            .as_deref()
+            .and_then(|d| d.trim().parse::<i64>().ok())
+            .map(|ms| ms.div_euclid(1000))
+            .unwrap_or_default(),
+        sent_at: header(h, "Date").and_then(parse_date),
+        size: m.size_estimate,
+        message_id: header(h, "Message-ID").and_then(|v| message_ids(v).into_iter().next()),
+        in_reply_to: header(h, "In-Reply-To").map(message_ids).unwrap_or_default(),
+        references: header(h, "References").map(message_ids).unwrap_or_default(),
+        from: h_addresses(h, "From"),
+        reply_to: h_addresses(h, "Reply-To"),
+        delivered_to: delivered_to(&delivered, &to, &cc, account),
+        to,
+        cc,
+        subject: header(h, "Subject").map(|s| decode_words(s).trim().to_owned()).unwrap_or_default(),
+        text_plain,
+        html,
+        attachments,
+        list_unsubscribe: header(h, "List-Unsubscribe").map(|v| v.trim().to_owned()),
+        list_unsubscribe_post: header(h, "List-Unsubscribe-Post").map(|v| v.trim().to_owned()),
+        // The topmost is the one Gmail itself wrote on receipt.
+        authentication_results: header(h, "Authentication-Results").map(|v| v.trim().to_owned()),
+        // Gmail exposes no spam verdict header; the junk list shows the
+        // authentication results instead.
+        spam_report: None,
+        remote_id: m.id,
+    }
+}
+
+fn h_addresses(h: &[crate::wire::Header], name: &str) -> Vec<Address> {
+    // Several `To` lines are not allowed but occur; all of them count.
+    headers_named(h, name).flat_map(addresses).collect()
+}
+
+/// The body pieces of one kind decoded and joined, or `None` without any.
+fn body(parts: &[BodyPart], fetched: &HashMap<String, Vec<u8>>) -> Option<String> {
+    let texts: Vec<String> = parts
+        .iter()
+        .filter_map(|p| {
+            let bytes = match &p.content {
+                Content::Inline(data) => mime::decode_base64(data)?,
+                Content::Fetch(id) => fetched.get(id)?.clone(),
+                Content::Empty => Vec::new(),
+            };
+            Some(charset::decode(&bytes, p.charset.as_deref()))
+        })
+        .collect();
+    (!texts.is_empty()).then(|| texts.join("\n"))
+}
+
+/// The ids of body parts that must be fetched before [`message`] can read
+/// them: large bodies Gmail moved out of the message response.
+pub(crate) fn bodies_to_fetch(m: &Message) -> Vec<String> {
+    let Some(payload) = &m.payload else { return Vec::new() };
+    let layout = mime::layout(payload);
+    layout
+        .text
+        .iter()
+        .chain(&layout.html)
+        .filter_map(|p| match &p.content {
+            Content::Fetch(id) => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A file's description. `remote_ref` is `<partId>:<attachmentId>`: the
+/// attachment id downloads it (`messages.attachments.get`), and the part
+/// id, which Gmail documents as immutable, finds it again in the message
+/// if the attachment id has changed by the time it is downloaded. A small
+/// file Gmail returned inline has no attachment id (`<partId>:`).
+fn attachment(f: &FilePart, html: Option<&str>) -> AttachmentMeta {
+    // Inline means the HTML body actually shows it: referenced as `cid:`.
+    let inline = match (&f.content_id, html) {
+        (Some(cid), Some(html)) => html
+            .to_ascii_lowercase()
+            .contains(&format!("cid:{}", cid.to_ascii_lowercase())),
+        _ => false,
+    };
+    AttachmentMeta {
+        remote_ref: format!("{}:{}", f.part_id, f.attachment_id.as_deref().unwrap_or_default()),
+        name: f.name.clone(),
+        mime_type: f.mime_type.clone(),
+        size: f.size,
+        inline,
+    }
+}
+
+/// The address this copy was delivered to, which a reply goes out from.
+///
+/// Gmail writes `Delivered-To:` on receipt, topmost; mail forwarded to the
+/// account carries the earlier hops' `Delivered-To` lines below it (a
+/// per-site address on the owner's domain, say). So:
+///
+/// 1. The topmost naming anything but the account's own address (a
+///    Workspace alias, a `+tag` address) is exact and wins.
+/// 2. When it names the account itself: the account's address among
+///    To/Cc means direct mail; otherwise an earlier hop the sender
+///    addressed (in To/Cc) is the one; otherwise the earliest hop, the
+///    original envelope recipient of a forward.
+/// 3. With no earlier hop, on a Workspace domain (which can have a
+///    catch-all), the first To/Cc recipient in the same domain; on
+///    gmail.com there is no catch-all, so the account's address.
+/// 4. With no `Delivered-To` at all (imported mail), the To/Cc recipient in
+///    the account's domain, if there is one.
+pub(crate) fn delivered_to(delivered: &[&str], to: &[Address], cc: &[Address], account: &str) -> Option<String> {
+    let recipients = || to.iter().chain(cc).map(|a| a.email.as_str());
+    let in_recipients = |a: &str| recipients().find(|r| r.eq_ignore_ascii_case(a)).map(str::to_owned);
+    let same_domain = |domain: &str| {
+        recipients()
+            .find(|r| domain_of(r).is_some_and(|d| d.eq_ignore_ascii_case(domain)))
+            .map(str::to_owned)
+    };
+    let consumer = |domain: &str| domain.eq_ignore_ascii_case("gmail.com") || domain.eq_ignore_ascii_case("googlemail.com");
+    let Some((top, earlier)) = delivered.split_first() else {
+        return domain_of(account).filter(|d| !consumer(d)).and_then(same_domain);
+    };
+    if !top.eq_ignore_ascii_case(account) {
+        return Some((*top).to_owned());
+    }
+    if in_recipients(account).is_some() {
+        return Some((*top).to_owned());
+    }
+    if let Some(hop) = earlier.iter().find_map(|d| in_recipients(d)) {
+        return Some(hop);
+    }
+    if let Some(first_hop) = earlier.last() {
+        return Some((*first_hop).to_owned());
+    }
+    match domain_of(top) {
+        Some(d) if !consumer(d) => Some(same_domain(d).unwrap_or_else(|| (*top).to_owned())),
+        _ => Some((*top).to_owned()),
+    }
+}
+
+fn domain_of(address: &str) -> Option<&str> {
+    address.rsplit_once('@').map(|(_, d)| d).filter(|d| !d.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(e: &str) -> Address {
+        Address { name: None, email: e.into() }
+    }
+
+    #[test]
+    fn delivered_to_rules() {
+        let me = "owner@gmail.com";
+        assert_eq!(delivered_to(&["owner+shop@gmail.com"], &[], &[], me).as_deref(), Some("owner+shop@gmail.com"));
+        assert_eq!(delivered_to(&[me], &[addr(me)], &[], me).as_deref(), Some(me));
+        // Forwarded from the owner's domain: the hop the sender used.
+        assert_eq!(
+            delivered_to(&[me, "x@relay.example", "site-a@owner.example"], &[addr("site-a@owner.example")], &[], me)
+                .as_deref(),
+            Some("site-a@owner.example")
+        );
+        // Bcc'd through a forward: the earliest hop.
+        assert_eq!(
+            delivered_to(&[me, "site-b@owner.example"], &[addr("list@else.example")], &[], me).as_deref(),
+            Some("site-b@owner.example")
+        );
+        // gmail.com has no catch-all: another gmail.com recipient is not us.
+        assert_eq!(delivered_to(&[me], &[addr("friend@gmail.com")], &[], me).as_deref(), Some(me));
+        // A Workspace catch-all.
+        let work = "me@work.example";
+        assert_eq!(
+            delivered_to(&[work], &[addr("sales@work.example")], &[], work).as_deref(),
+            Some("sales@work.example")
+        );
+        assert_eq!(delivered_to(&[], &[addr("shop@work.example")], &[], work).as_deref(), Some("shop@work.example"));
+        assert_eq!(delivered_to(&[], &[addr("friend@gmail.com")], &[], me), None);
+    }
+}

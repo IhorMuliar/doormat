@@ -1,0 +1,299 @@
+//! Google OAuth tokens for an installed app: the client, the token
+//! endpoint, and the access-token cache every API call goes through.
+//!
+//! The refresh token is long-lived and stored by the caller (the Keychain);
+//! access tokens live about an hour and are kept only in memory here,
+//! refreshed a minute before they expire and once more when the API
+//! answers 401. A refresh Google refuses with `invalid_grant` (revoked,
+//! expired, or the password changed) is [`BackendError::Auth`]: only a new
+//! sign-in helps.
+
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use doormat_model::{BackendError, BackendResult};
+use serde::Deserialize;
+
+/// The OAuth client Doormat signs in with: a "Desktop app" client of the
+/// owner's own Google Cloud project.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GoogleClient {
+    pub client_id: String,
+    /// Google issues a secret to desktop clients too, though it cannot be
+    /// kept secret in an installed app; PKCE is what protects the flow. Sent
+    /// when present.
+    pub client_secret: Option<String>,
+    /// The authorization endpoint (`https://accounts.google.com/o/oauth2/auth`).
+    pub auth_uri: String,
+    /// The token endpoint (`https://oauth2.googleapis.com/token`).
+    pub token_uri: String,
+}
+
+impl fmt::Debug for GoogleClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoogleClient")
+            .field("client_id", &self.client_id)
+            .field("client_secret", &self.client_secret.as_ref().map(|_| "<redacted>"))
+            .field("auth_uri", &self.auth_uri)
+            .field("token_uri", &self.token_uri)
+            .finish()
+    }
+}
+
+/// Google's default endpoints, used when a client file leaves them out.
+pub const AUTH_URI: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+pub const TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
+
+#[derive(Deserialize)]
+struct ClientFile {
+    installed: Option<ClientEntry>,
+    web: Option<ClientEntry>,
+}
+
+#[derive(Deserialize)]
+struct ClientEntry {
+    client_id: String,
+    #[serde(default)]
+    client_secret: Option<String>,
+    #[serde(default)]
+    auth_uri: Option<String>,
+    #[serde(default)]
+    token_uri: Option<String>,
+}
+
+impl GoogleClient {
+    /// Reads the JSON file the Cloud console downloads for an OAuth client
+    /// (`{"installed": {"client_id", "client_secret", "auth_uri",
+    /// "token_uri", ...}}`). A "Web application" file (`"web"`) is read the
+    /// same way. Errors never quote the file, which holds the secret.
+    pub fn from_google_json(json: &str) -> Result<Self, String> {
+        let file: ClientFile =
+            serde_json::from_str(json).map_err(|e| format!("not a Google OAuth client file: {}", e.classify_name()))?;
+        let entry = file
+            .installed
+            .or(file.web)
+            .ok_or("the file has no \"installed\" client (create a Desktop app client)")?;
+        if entry.client_id.trim().is_empty() {
+            return Err("the client file has an empty client_id".into());
+        }
+        Ok(GoogleClient {
+            client_id: entry.client_id.trim().to_owned(),
+            client_secret: entry.client_secret.filter(|s| !s.is_empty()),
+            auth_uri: entry.auth_uri.unwrap_or_else(|| AUTH_URI.to_owned()),
+            token_uri: entry.token_uri.unwrap_or_else(|| TOKEN_URI.to_owned()),
+        })
+    }
+
+    /// The client as Doormat stores it (one Keychain item), the same shape
+    /// as Google's file so [`from_google_json`](Self::from_google_json)
+    /// reads both.
+    pub fn to_json(&self) -> String {
+        serde_json::json!({
+            "installed": {
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "auth_uri": self.auth_uri,
+                "token_uri": self.token_uri,
+            }
+        })
+        .to_string()
+    }
+}
+
+trait ClassifyName {
+    fn classify_name(&self) -> &'static str;
+}
+
+impl ClassifyName for serde_json::Error {
+    fn classify_name(&self) -> &'static str {
+        match self.classify() {
+            serde_json::error::Category::Io => "unreadable",
+            serde_json::error::Category::Syntax => "invalid JSON",
+            serde_json::error::Category::Data => "unexpected fields",
+            serde_json::error::Category::Eof => "truncated JSON",
+        }
+    }
+}
+
+/// What the token endpoint returned.
+#[derive(Deserialize)]
+pub(crate) struct TokenResponse {
+    pub access_token: String,
+    #[serde(default)]
+    pub expires_in: Option<u64>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct TokenError {
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+/// Posts a form to the token endpoint and maps its answer.
+pub(crate) async fn token_request(
+    http: &reqwest::Client,
+    client: &GoogleClient,
+    form: &[(&str, &str)],
+) -> BackendResult<TokenResponse> {
+    // Built in a block: the serializer is not `Send` and must not live
+    // across the await below.
+    let body = {
+        let mut body = url::form_urlencoded::Serializer::new(String::new());
+        body.append_pair("client_id", &client.client_id);
+        if let Some(secret) = &client.client_secret {
+            body.append_pair("client_secret", secret);
+        }
+        for (k, v) in form {
+            body.append_pair(k, v);
+        }
+        body.finish()
+    };
+    let response = http
+        .post(&client.token_uri)
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(body)
+        .send()
+        .await
+        .map_err(doormat_net::transport_error)?;
+    let status = response.status();
+    let bytes = response.bytes().await.map_err(doormat_net::transport_error)?;
+    if status.is_success() {
+        return serde_json::from_slice(&bytes)
+            .map_err(|_| BackendError::Protocol("the token endpoint answered with something unreadable".into()));
+    }
+    let err: TokenError = serde_json::from_slice(&bytes).unwrap_or_default();
+    let detail = match &err.error_description {
+        Some(d) => format!("{}: {d}", err.error),
+        None => err.error.clone(),
+    };
+    Err(match (status.as_u16(), err.error.as_str()) {
+        // Revoked, expired (an app in Testing loses it after 7 days), or the
+        // account's password changed: only signing in again helps.
+        (_, "invalid_grant") => BackendError::Auth(format!("Google refused the sign-in ({detail}); sign in again")),
+        (_, "invalid_client" | "unauthorized_client") => {
+            BackendError::Config(format!("Google refused the OAuth client ({detail})"))
+        }
+        (429, _) => BackendError::RateLimited,
+        (s, _) if s >= 500 => BackendError::Network(format!("token endpoint: HTTP {s}")),
+        (s, _) => BackendError::Protocol(format!("token endpoint: HTTP {s} {detail}")),
+    })
+}
+
+/// Called with a new refresh token when Google issues one on a refresh, so
+/// the caller can store it in place of the old.
+pub type RotationHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+struct Access {
+    token: String,
+    expires: Instant,
+}
+
+/// Refresh a token this long before Google says it expires, so a request
+/// never starts with a token about to lapse.
+const EARLY: Duration = Duration::from_secs(60);
+
+/// The access-token cache of one account.
+pub(crate) struct Tokens {
+    http: reqwest::Client,
+    client: GoogleClient,
+    refresh: Mutex<String>,
+    access: tokio::sync::Mutex<Option<Access>>,
+    on_rotate: Option<RotationHook>,
+}
+
+impl fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Tokens(redacted)")
+    }
+}
+
+impl Tokens {
+    pub(crate) fn new(http: reqwest::Client, client: GoogleClient, refresh: String, on_rotate: Option<RotationHook>) -> Self {
+        Tokens {
+            http,
+            client,
+            refresh: Mutex::new(refresh),
+            access: tokio::sync::Mutex::new(None),
+            on_rotate,
+        }
+    }
+
+    /// Starts with a known access token (the one a sign-in just returned).
+    pub(crate) fn seed(&self, token: String, expires_in: u64) {
+        if let Ok(mut slot) = self.access.try_lock() {
+            *slot = Some(Access {
+                token,
+                expires: Instant::now() + Duration::from_secs(expires_in),
+            });
+        }
+    }
+
+    /// The current refresh token (Google may have issued a new one).
+    pub(crate) fn refresh_token(&self) -> String {
+        self.refresh.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// A valid access token, refreshing it first if it is missing or about
+    /// to expire. One refresh at a time: concurrent callers wait for it.
+    pub(crate) async fn access(&self) -> BackendResult<String> {
+        let mut slot = self.access.lock().await;
+        if let Some(a) = slot.as_ref().filter(|a| a.expires > Instant::now() + EARLY) {
+            return Ok(a.token.clone());
+        }
+        let refresh = self.refresh_token();
+        let r = token_request(&self.http, &self.client, &[("grant_type", "refresh_token"), ("refresh_token", &refresh)])
+            .await?;
+        if let Some(new) = r.refresh_token.filter(|t| !t.is_empty() && *t != refresh) {
+            *self.refresh.lock().unwrap_or_else(|e| e.into_inner()) = new.clone();
+            if let Some(hook) = &self.on_rotate {
+                hook(&new);
+            }
+        }
+        let token = r.access_token.clone();
+        *slot = Some(Access {
+            token: r.access_token,
+            expires: Instant::now() + Duration::from_secs(r.expires_in.unwrap_or(3600)),
+        });
+        Ok(token)
+    }
+
+    /// Forgets `stale` (the server refused it), unless another call already
+    /// replaced it, so the next [`access`](Self::access) refreshes.
+    pub(crate) async fn invalidate(&self, stale: &str) {
+        let mut slot = self.access.lock().await;
+        if slot.as_ref().is_some_and(|a| a.token == stale) {
+            *slot = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_googles_client_file_without_quoting_it() {
+        let json = r#"{"installed":{"client_id":"123.apps.googleusercontent.com","project_id":"p",
+            "auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token",
+            "auth_provider_x509_cert_url":"https://www.googleapis.com/oauth2/v1/certs",
+            "client_secret":"GOCSPX-shh","redirect_uris":["http://localhost"]}}"#;
+        let c = GoogleClient::from_google_json(json).unwrap();
+        assert_eq!(c.client_id, "123.apps.googleusercontent.com");
+        assert_eq!(c.client_secret.as_deref(), Some("GOCSPX-shh"));
+        assert_eq!(c.token_uri, "https://oauth2.googleapis.com/token");
+        assert!(!format!("{c:?}").contains("GOCSPX"));
+        assert_eq!(GoogleClient::from_google_json(&c.to_json()).unwrap(), c);
+        let e = GoogleClient::from_google_json(r#"{"installed":{"client_secret":"GOCSPX-shh"}}"#).unwrap_err();
+        assert!(!e.contains("GOCSPX"), "{e}");
+        assert!(GoogleClient::from_google_json(r#"{"other":{}}"#).is_err());
+        let minimal = GoogleClient::from_google_json(r#"{"installed":{"client_id":"x"}}"#).unwrap();
+        assert_eq!((minimal.auth_uri.as_str(), minimal.token_uri.as_str()), (AUTH_URI, TOKEN_URI));
+    }
+}

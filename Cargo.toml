@@ -13,6 +13,8 @@ doormat-model = { path = "crates/doormat-model" }
 doormat-store = { path = "crates/doormat-store" }
 doormat-text = { path = "crates/doormat-text" }
 doormat-jmap = { path = "crates/doormat-jmap" }
+doormat-net = { path = "crates/doormat-net" }
+doormat-gmail = { path = "crates/doormat-gmail" }
 doormat-core = { path = "crates/doormat-core" }
 thiserror = "2"
 # Shared by more than one crate. The core and the CLI own the runtime; the

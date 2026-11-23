@@ -11,7 +11,11 @@ doormat-model.workspace = true
 doormat-store.workspace = true
 doormat-text.workspace = true
 doormat-jmap.workspace = true
+doormat-gmail.workspace = true
+doormat-net.workspace = true
 thiserror.workspace = true
+# The stored Google client and refresh tokens are small JSON documents.
+serde_json.workspace = true
 rusqlite.workspace = true
 # One current-thread runtime, created on the first network call, so opening
 # the store and reading a list never start it. `net` and `time` are the
@@ -25,10 +29,12 @@ libc = "0.2.177"
 
 [dev-dependencies]
 tempfile.workspace = true
-serde_json.workspace = true
-# The local Stalwart harness of doormat-jmap's tests is shared by path; these
-# are its dependencies.
+# The local Stalwart harness of doormat-jmap's tests and the fake Gmail API of
+# doormat-gmail's are shared by path; these are their dependencies.
 reqwest.workspace = true
+base64 = "0.23.1"
+url = "2.5.9"
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "time"] }
 # The sync loop's test reads the process's CPU time (getrusage).
 libc = "0.2.177"

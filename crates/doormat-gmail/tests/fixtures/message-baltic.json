@@ -1,0 +1,36 @@
+{
+ "id": "18c9a0f2b3d4e5f7",
+ "threadId": "18c9a0f2b3d4e5f7",
+ "labelIds": [
+  "SENT"
+ ],
+ "internalDate": "1795427200000",
+ "sizeEstimate": 800,
+ "payload": {
+  "partId": "",
+  "mimeType": "text/html",
+  "filename": "",
+  "headers": [
+   {
+    "name": "From",
+    "value": "me@gmail.com"
+   },
+   {
+    "name": "To",
+    "value": "friend@gmail.com"
+   },
+   {
+    "name": "Subject",
+    "value": "Baltic"
+   },
+   {
+    "name": "Content-Type",
+    "value": "text/html; charset=iso-8859-13"
+   }
+  ],
+  "body": {
+   "size": 52,
+   "data": "PHA-WmH98_njIGfm-mzgIGph6vEgPyBubywgSVNPLTg4NTktMjog4Ojm6-Hw-Pv-PC9wPg=="
+  }
+ }
+}

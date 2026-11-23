@@ -1,0 +1,15 @@
+[package]
+name = "doormat-net"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "What Doormat's HTTP backends (JMAP, Gmail) share: the HTTP client settings, the mapping of transport failures, concurrency without a futures crate, and civil-date arithmetic"
+
+[dependencies]
+doormat-model.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "time"] }

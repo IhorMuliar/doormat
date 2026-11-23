@@ -30,7 +30,8 @@ pub struct AccountInfo {
 pub struct AccountSetup {
     pub kind: AccountKind,
     pub address: String,
-    /// The JMAP base URL, e.g. `https://mail.example.com`.
+    /// The JMAP base URL, e.g. `https://mail.example.com`. For Gmail the
+    /// API's address, or empty for Google's own.
     pub server_url: String,
 }
 
@@ -294,6 +295,8 @@ pub enum ErrorKind {
     Offline,
     /// The server refused the password.
     PasswordRefused,
+    /// A Google account's sign-in was revoked or expired: sign in again.
+    SignInAgain,
     /// No password is saved for the account.
     NoPassword,
     /// The Keychain could not be read.

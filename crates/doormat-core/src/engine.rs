@@ -8,7 +8,8 @@
 //! 2. **Mailboxes**: refresh the mailbox list (and with it the roles that
 //!    decide which list a message is in).
 //! 3. **Pull**: follow the change feed from the stored cursor until the
-//!    server has nothing more.
+//!    server has nothing more, or until the pass's pull budget is spent
+//!    (`PassReport::more`; the next pass goes on from the stored cursor).
 //! 4. **Retry**: fetch messages earlier passes could not fetch. Last, so a
 //!    message that keeps failing never delays new mail, and its failure
 //!    does not fail the pass.
@@ -84,6 +85,11 @@ pub struct SyncOptions {
     pub retry_max: Duration,
     /// The current time. Replaceable so tests can move time forward.
     pub clock: fn() -> Timestamp,
+    /// How long one pass may keep pulling pages before it ends with
+    /// [`PassReport::more`] set, so the caller can announce new mail and
+    /// send queued actions before the next pass goes on. A first sync of a
+    /// large Gmail mailbox, paced by Google's quota, takes hours.
+    pub pull_budget: Duration,
 }
 
 impl Default for SyncOptions {
@@ -93,6 +99,7 @@ impl Default for SyncOptions {
             retry_base: Duration::from_secs(30),
             retry_max: Duration::from_secs(3600),
             clock: system_now,
+            pull_budget: Duration::from_secs(60),
         }
     }
 }
@@ -137,6 +144,10 @@ pub struct PassReport {
     pub retry_error: Option<String>,
     /// Wall time of the pass (or step).
     pub duration: Duration,
+    /// The pull stopped at [`SyncOptions::pull_budget`] with pages still
+    /// to come; everything pulled is committed, and the next pass goes on
+    /// from there. Run another soon.
+    pub more: bool,
 }
 
 impl PassReport {
@@ -533,7 +544,27 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                 Err(e) => return Err(e.into()),
             };
 
-            let fetched = self.fetch(&changes.upserted).await?;
+            // Listed messages already held are current (the backend reports
+            // their changes as upserted), unless this is a relisting, which
+            // may hold copies older than the listing.
+            let to_fetch: Vec<RemoteId> = if changes.listed.is_empty() {
+                changes.upserted.clone()
+            } else {
+                let held = if account.relisting {
+                    HashSet::new()
+                } else {
+                    self.store.held_among(self.account, &changes.listed)?
+                };
+                let mut seen = HashSet::new();
+                changes
+                    .upserted
+                    .iter()
+                    .chain(changes.listed.iter().filter(|id| !held.contains(*id)))
+                    .filter(|id| seen.insert(id.as_str()))
+                    .cloned()
+                    .collect()
+            };
+            let fetched = self.fetch(&to_fetch).await?;
             let mut batch = self.store.begin_sync(self.account)?;
             if batch.cursor()? != cursor || batch.generation()? != generation {
                 drop(batch);
@@ -557,6 +588,7 @@ impl<'a, B: Backend> AccountSync<'a, B> {
             report.removed += batch.remove(&changes.removed)? as u64;
             if account.relisting {
                 batch.mark_listed(&changes.upserted)?;
+                batch.mark_listed(&changes.listed)?;
             }
             batch.set_cursor(Some(&changes.cursor))?;
             batch.commit()?;
@@ -565,7 +597,11 @@ impl<'a, B: Backend> AccountSync<'a, B> {
             if !changes.has_more {
                 break;
             }
-            let idle = changes.upserted.is_empty() && changes.removed.is_empty();
+            if started.elapsed() >= self.options.pull_budget {
+                report.more = true;
+                break;
+            }
+            let idle = changes.upserted.is_empty() && changes.listed.is_empty() && changes.removed.is_empty();
             if idle && cursor.as_ref() == Some(&changes.cursor) {
                 return Err(BackendError::Protocol(
                     "the server reports more changes but its cursor does not move".into(),
@@ -573,11 +609,8 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                 .into());
             }
         }
-        if self
-            .store
-            .account(self.account)?
-            .is_some_and(|a| a.relisting)
-        {
+        // A relisting is finished only once its listing is complete.
+        if !report.more && self.store.account(self.account)?.is_some_and(|a| a.relisting) {
             self.finish_relist(report).await?;
         }
         report.duration = started.elapsed();
@@ -743,6 +776,7 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                 server.remove(id);
             }
             server.extend(c.upserted);
+            server.extend(c.listed);
             if !c.has_more {
                 break;
             }

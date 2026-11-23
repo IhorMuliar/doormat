@@ -127,7 +127,7 @@ impl Backend for Fake {
         } else {
             self.0.messages.lock().unwrap().keys().cloned().collect()
         };
-        Ok(Changes { upserted, removed: Vec::new(), cursor: Cursor(now), has_more: false })
+        Ok(Changes { upserted, listed: Vec::new(), removed: Vec::new(), cursor: Cursor(now), has_more: false })
     }
 
     async fn fetch(&self, ids: &[RemoteId]) -> BackendResult<Vec<FetchedMessage>> {

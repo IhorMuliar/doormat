@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use doormat_core::google::SignInMode;
 use doormat_core::{
     AccountKind, AccountSetup, Doormat, KeychainSecrets, MailList, PassReport, Secret,
     SecretSource, SyncOutcome, UserAction,
@@ -27,8 +28,20 @@ Accounts
                         add a JMAP account; the password is read from stdin
                         (or asked for without echo) and saved in the Keychain,
                         or taken from the Keychain item that already exists
+  account add --gmail [--login-hint A] [--no-browser | --paste]
+                        sign in to Google and add that Gmail or Workspace
+                        account under the address Google names. The sign-in
+                        page opens in the browser; --no-browser prints its
+                        address instead; --paste also reads back the address
+                        the browser ended on (for a browser on another machine)
+  account reauth <id> [--no-browser | --paste]
+                        sign in to a Gmail account again (when the window
+                        says to), keeping its mail
   account list          accounts, sync state and queued actions
   account remove <id> [--forget-password]
+  google-client import <file>
+                        save the Google OAuth client (the JSON the Cloud console
+                        downloads for a Desktop app client) in the Keychain
 
 Mail
   sync [--verify]       send queued actions, then fetch what changed; with
@@ -62,9 +75,10 @@ Measurement
 Actions apply at once locally and reach the server at the next sync or
 flush. Sync, flush, reconvert and account changes wait while another sync
 runs on the database (Ctrl-C or --no-wait to give up). The database is ~/Library/Application Support/Doormat/doormat.db
-unless --db or DOORMAT_DB says otherwise. Passwords live in the default
-keychain (service \"doormat\", account = the address); DOORMAT_KEYCHAIN
-names another keychain file.";
+unless --db or DOORMAT_DB says otherwise. Passwords and Google sign-ins
+live in the default keychain (service \"doormat\", account = the address;
+the Google client under \"google-oauth-client\"); DOORMAT_KEYCHAIN names
+another keychain file.";
 
 /// A command-line error: the message, and whether to show the usage.
 struct Fail {
@@ -212,6 +226,22 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
         "account" => {
             let wait = !args.flag("--no-wait");
             account(args, &open()?, wait)
+        }
+        "google-client" => {
+            match args.next().as_deref() {
+                Some("import") => {}
+                _ => return Err(usage("google-client import <file>")),
+            }
+            let file = args.next().ok_or_else(|| usage("google-client import needs the client file"))?;
+            args.done()?;
+            let json = std::fs::read_to_string(&file).map_err(|e| Fail::from(format!("cannot read {file}: {e}")))?;
+            let id = doormat_core::google::import_client(&keychain(), &json)?;
+            println!(
+                "saved the Google OAuth client {} in the keychain (item \"{}\"); its secret is not shown",
+                out::line(&id),
+                doormat_core::google::GOOGLE_CLIENT_ITEM
+            );
+            Ok(())
         }
         "sync" => {
             let verify = args.flag("--verify");
@@ -385,8 +415,77 @@ fn read_password(address: &str) -> Res<Secret> {
     Ok(Secret::new(password))
 }
 
+/// How the Google sign-in page is shown and the code comes back, from
+/// `--no-browser` and `--paste`.
+fn sign_in_mode(args: &mut Args) -> Res<SignInMode> {
+    let print = args.flag("--no-browser");
+    let paste = args.flag("--paste");
+    Ok(match (print, paste) {
+        (true, true) => return Err(usage("--no-browser and --paste are alternatives")),
+        (false, true) => SignInMode::Paste(Box::new(std::io::BufReader::new(std::io::stdin()))),
+        (true, false) => SignInMode::Print,
+        (false, false) => SignInMode::Browser(Box::new(|url: &str| {
+            let status = std::process::Command::new("/usr/bin/open").arg(url).status()?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("open failed"))
+            }
+        })),
+    })
+}
+
+/// Signs in to Google with the client in the keychain. What the owner must
+/// see goes to standard error; codes and tokens never do.
+fn google_sign_in(login_hint: Option<&str>, mode: SignInMode) -> Res<Secret> {
+    let show = Box::new(|text: &str| eprintln!("{text}"));
+    let token = doormat_core::google::sign_in(&keychain(), login_hint, mode, show)?;
+    eprintln!("signed in to Google");
+    Ok(token)
+}
+
 fn account(args: &mut Args, core: &Doormat, wait: bool) -> Res {
     match args.next().as_deref() {
+        Some("add") if args.flag("--gmail") => {
+            let hint = args.value("--login-hint")?;
+            let url = args.value("--url")?.unwrap_or_default();
+            let mode = sign_in_mode(args)?;
+            args.done()?;
+            let token = google_sign_in(hint.as_deref(), mode)?;
+            let setup = AccountSetup {
+                kind: AccountKind::Gmail,
+                address: hint.clone().unwrap_or_default(),
+                server_url: url,
+            };
+            let info = waiting(wait, || core.add_account(setup.clone(), SecretSource::New(token.clone())))?;
+            if let Some(h) = hint.filter(|h| !h.eq_ignore_ascii_case(&info.address)) {
+                eprintln!("note: you signed in as {}, not {}", out::line(&info.address), out::line(&h));
+            }
+            println!(
+                "added Gmail account {} ({}); run `doormat sync` to fetch its mail",
+                info.id,
+                out::line(&info.address)
+            );
+            Ok(())
+        }
+        Some("reauth") => {
+            let mode = sign_in_mode(args)?;
+            let id: i64 = args
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| usage("account reauth needs an account id"))?;
+            args.done()?;
+            let address = core
+                .accounts()?
+                .into_iter()
+                .find(|a| a.id == id)
+                .map(|a| a.address)
+                .ok_or_else(|| Fail::from(format!("no account with id {id}")))?;
+            let token = google_sign_in(Some(&address), mode)?;
+            let info = waiting(wait, || core.sign_in_again(id, token.clone()))?;
+            println!("signed in again to {}; its mail is kept", out::line(&info.address));
+            Ok(())
+        }
         Some("add") => {
             let address = args.value("--address")?.ok_or_else(|| usage("account add needs --address"))?;
             let url = args.value("--url")?.ok_or_else(|| usage("account add needs --url"))?;
@@ -413,7 +512,7 @@ fn account(args: &mut Args, core: &Doormat, wait: bool) -> Res {
             args.done()?;
             let accounts = core.accounts()?;
             if accounts.is_empty() {
-                println!("no accounts; add one with `doormat account add --address A --url U`");
+                println!("no accounts; add one with `doormat account add --address A --url U` (JMAP) or `doormat account add --gmail`");
             }
             for a in accounts {
                 let mut notes = Vec::new();
@@ -484,6 +583,9 @@ fn pass_line(r: &PassReport) -> String {
     if let Some(e) = &r.retry_error {
         line.push_str(&format!("; retrying earlier unfetched mail failed: {e}"));
     }
+    if r.more {
+        line.push_str("; more to come, continuing");
+    }
     line
 }
 
@@ -497,7 +599,13 @@ fn report_outcomes(outcomes: &[SyncOutcome], what: &str) -> Res {
             Ok(r) => println!("{}: {}", out::line(&o.address), out::line(&pass_line(r))),
             Err(e) => {
                 failed = true;
-                let hint = if e.needs_attention { " (needs your attention: check the password or the URL)" } else { "" };
+                let hint = match (e.kind, e.needs_attention) {
+                    (doormat_core::ErrorKind::SignInAgain, _) => {
+                        format!(" (sign in again: `doormat account reauth {}`)", o.account_id)
+                    }
+                    (_, true) => " (needs your attention: check the password or the URL)".to_owned(),
+                    _ => String::new(),
+                };
                 eprintln!("{}: {what} failed: {}{hint}", out::line(&o.address), out::line(&e.message));
             }
         }
@@ -516,7 +624,17 @@ fn sync(core: &Doormat, verify: bool, wait: bool) -> Res {
     if core.accounts()?.is_empty() {
         return Err(usage("no accounts yet; add one with `doormat account add`"));
     }
-    let outcome = report_outcomes(&waiting(wait, || core.sync())?, "sync");
+    // A pass stops at its pull budget when there is much to fetch (a first
+    // sync of a large Gmail mailbox, paced by Google's quota); go on until
+    // no account has more.
+    let outcome = loop {
+        let outcomes = waiting(wait, || core.sync())?;
+        let more = outcomes.iter().any(|o| o.result.as_ref().is_ok_and(|r| r.more));
+        let outcome = report_outcomes(&outcomes, "sync");
+        if !more || outcome.is_err() {
+            break outcome;
+        }
+    };
     if verify {
         for v in waiting(wait, || core.verify())? {
             match v.result {

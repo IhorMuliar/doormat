@@ -52,6 +52,10 @@ struct Server {
     /// Applying an action to these never gets an answer.
     timeouts: HashSet<RemoteId>,
     next_id: u64,
+    /// Listings name their messages as `listed` (as the Gmail backend
+    /// does) and each page repeats the one before it, as a listing that
+    /// steps back after a deletion would.
+    listed_mode: bool,
 }
 
 #[derive(Default)]
@@ -239,6 +243,7 @@ impl Backend for Fake {
         }
         Ok(Changes {
             upserted,
+            listed: Vec::new(),
             removed,
             cursor: Cursor(format!("log:{}:{to}", s.generation)),
             has_more: to < s.log.len(),
@@ -295,9 +300,26 @@ fn list_page(s: &Server, offset: usize, at: usize, page: usize) -> Changes {
     let mut all: Vec<&FetchedMessage> = s.messages.values().filter(|m| !s.hidden.contains(&m.remote_id)).collect();
     all.sort_by(|a, b| b.received_at.cmp(&a.received_at).then(b.remote_id.cmp(&a.remote_id)));
     let ids: Vec<RemoteId> = all.iter().skip(offset).take(page).map(|m| m.remote_id.clone()).collect();
+    if s.listed_mode {
+        let again = all.iter().skip(offset.saturating_sub(page)).take(offset.min(page)).map(|m| m.remote_id.clone());
+        let listed: Vec<RemoteId> = again.chain(ids.iter().cloned()).collect();
+        let (cursor, has_more) = if ids.len() < page {
+            (Cursor(format!("log:{}:{at}", s.generation)), at < s.log.len())
+        } else {
+            (Cursor(format!("list:{}:{at}", offset + page)), true)
+        };
+        return Changes {
+            upserted: Vec::new(),
+            listed,
+            removed: Vec::new(),
+            cursor,
+            has_more,
+        };
+    }
     if ids.len() < page {
         Changes {
             upserted: ids,
+            listed: Vec::new(),
             removed: Vec::new(),
             cursor: Cursor(format!("log:{}:{at}", s.generation)),
             has_more: at < s.log.len(),
@@ -305,6 +327,7 @@ fn list_page(s: &Server, offset: usize, at: usize, page: usize) -> Changes {
     } else {
         Changes {
             upserted: ids,
+            listed: Vec::new(),
             removed: Vec::new(),
             cursor: Cursor(format!("list:{}:{at}", offset + page)),
             has_more: true,
@@ -585,6 +608,55 @@ async fn a_deferred_action_holds_back_the_later_ones_for_its_message() {
     assert_eq!(fake.mailbox_of(&ids[1]), [ARCHIVE]);
     let queued: Vec<Action> = store.pending_operations().unwrap().into_iter().map(|o| o.action).collect();
     assert_eq!(queued, [Action::Junk, Action::Trash]);
+}
+
+#[tokio::test]
+async fn listed_messages_already_held_are_not_fetched_again_except_in_a_relisting() {
+    let fake = Fake::new(4);
+    fake.lock().listed_mode = true;
+    let ids = fake.deliver(10);
+    let (mut store, a) = setup();
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!(local_ids(&store, a), fake.ids());
+    assert_eq!(r.added, 10);
+    // Every page but the first repeated the one before: still one fetch each.
+    let fetched = fake.fetched.lock().unwrap().clone();
+    assert_eq!(fetched.len(), 10, "{fetched:?}");
+
+    // A change the feed never reported, then an expired cursor: the
+    // relisting fetches everything it lists again, so the stale copy is
+    // replaced, and marks it all as listed.
+    fake.lock().messages.get_mut(&ids[3]).unwrap().seen = true;
+    fake.expire_cursors();
+    fake.fetched.lock().unwrap().clear();
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert!(r.relisted);
+    assert_eq!(r.removed, 0);
+    let refetched: BTreeSet<RemoteId> = fake.fetched.lock().unwrap().iter().cloned().collect();
+    assert_eq!(refetched, fake.ids());
+    assert!(store.message(local(&store, a, &ids[3])).unwrap().unwrap().seen);
+}
+
+#[tokio::test]
+async fn a_pull_stops_at_its_budget_and_the_next_pass_goes_on() {
+    let fake = Fake::new(3);
+    fake.deliver(10);
+    let (mut store, a) = setup();
+    let opts = SyncOptions {
+        pull_budget: Duration::ZERO,
+        ..options()
+    };
+    let mut passes = 0;
+    loop {
+        passes += 1;
+        let r = AccountSync::new(&mut store, a, &fake, &opts).pass().await.unwrap();
+        assert!(r.pages <= 1);
+        if !r.more {
+            break;
+        }
+    }
+    assert_eq!(passes, 4);
+    assert_eq!(local_ids(&store, a), fake.ids());
 }
 
 #[tokio::test]

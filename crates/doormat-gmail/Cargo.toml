@@ -1,0 +1,37 @@
+[package]
+name = "doormat-gmail"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Doormat's Gmail backend: the Gmail REST API (v1) and Google's OAuth for installed apps, hand-written on the workspace's HTTP stack"
+
+[dependencies]
+doormat-model.workspace = true
+# The HTTP settings, error mapping and helpers shared with the JMAP backend.
+doormat-net.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Timers and locks for the token cache and the quota bucket; `net` and
+# `io-util` for the loopback listener that receives the sign-in redirect.
+tokio = { workspace = true, features = ["sync", "time", "net", "io-util"] }
+# Already in the tree (reqwest -> hyper-util): Gmail delivers every body
+# and attachment as base64url, and PKCE values are base64url.
+base64 = "0.23.1"
+# Already in the tree (rustls's crypto provider, same features): SHA-256 for
+# the PKCE challenge and the system's random generator for the verifier and
+# the state. No second crypto library.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+# Already in the tree (reqwest): query strings and form bodies.
+url = "2.5.9"
+# New: mail bodies and encoded words in any charset the WHATWG Encoding
+# Standard names (windows-1251, KOI8-R, ISO-8859-x, Shift_JIS, GB18030...).
+# Gmail returns body bytes in the sender's charset; JMAP servers decode
+# them, Gmail does not. Firefox's decoder; it brings three small crates
+# (core_detect, scopeguard, and the multiversion_no_op proc macro).
+encoding_rs = "0.8.44"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "io-util", "time", "test-util"] }

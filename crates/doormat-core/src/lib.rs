@@ -13,6 +13,8 @@
 //!   its module docs say how a pass stays crash-safe.
 //! - [`secrets`] keeps passwords out of the store: in the macOS Keychain, or
 //!   in memory for tests.
+//! - [`google`] keeps the Google OAuth client and each Gmail account's
+//!   refresh token there too, and runs the sign-in.
 //! - [`measure`] answers the spec's technical questions on a real store.
 //! - [`reconvert`] rebuilds stored readable text after a converter upgrade.
 //!
@@ -27,6 +29,7 @@
 pub mod api;
 pub mod engine;
 mod facade;
+pub mod google;
 mod local;
 pub mod measure;
 mod netwatch;
@@ -49,4 +52,7 @@ pub use reconvert::ReconvertReport;
 pub use secrets::{KeychainSecrets, MemorySecrets, Secret, SecretError, SecretStore};
 pub use sync_loop::{LoopOptions, NO_ACCOUNT, SyncLoop, SyncObserver, SyncState, SyncWaker, caption, unsent};
 pub use push::{NETWORK_CHANGE, PushNotice, PushNoticeKind, PushStatus};
-pub use syncer::{ANNOUNCE_WINDOW, ARRIVAL_MEMORY, Cancel, Connector, JmapConnector, Syncer, error_kind, sync_lock_path};
+pub use syncer::{
+    ANNOUNCE_WINDOW, ARRIVAL_MEMORY, AccountTarget, AnyBackend, Cancel, Connector, JmapConnector, MailConnector, Syncer,
+    error_kind, sync_lock_path,
+};

@@ -4,7 +4,7 @@ title: One syncer per database, one page per transaction, and no listed mail or 
 description: Every operation that writes server state (sync, flush, verify, reconvert, account changes) holds an exclusive lock file beside the database, so the app and the CLI never sync at once; a pass sends queued actions, refreshes mailboxes, pulls the change feed one page per SQLite transaction (committed only if the stored cursor and the account's write generation are unchanged), then retries unfetched mail; local mail is removed only after the server, asked by id, does not return it.
 tags: [sync, store, crash-safety, sqlite, tokio, locking, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T19:20:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T20:45:00+02:00" }
 sources:
   - id: spec
     resource: docs/spec.md
@@ -31,10 +31,11 @@ sources:
 | Question | Choice |
 |---|---|
 | Who may sync | One syncer per database file: an exclusive advisory lock on `<db>.sync-lock`, held for the whole of a sync, flush, verify, reconvert or account change, in whichever process runs it. A second caller gets "busy" at once (the CLI and the app's sync loop wait and retry). Reads and local actions never take it.[^facade] |
-| Order of a pass | Send queued actions, refresh mailboxes, pull changes until the server has no more, then retry earlier unfetched messages[^owner] |
+| Order of a pass | Send queued actions, refresh mailboxes, pull changes until the server has no more or the pull has run 60 s (`SyncOptions::pull_budget`; the report says `more` and the sync loop and the CLI start the next pass at once), then retry earlier unfetched messages[^owner] |
 | Unit of commit | One store transaction per page of changes: its upserts, its removals and the cursor after it, committed only if the stored cursor and the account's write generation are what they were when the page was pulled[^engine] |
 | Where the store lives | The engine borrows its own SQLite connection for the pass; the window reads and writes through another one on the same file (WAL) |
 | Runtime | One current-thread tokio runtime, started on the first network call |
+| Listed, not changed | A backend may name a listing's messages as `Changes::listed` rather than `upserted` (Gmail does, so it can read a page twice without fetching twice). The engine fetches those it does not hold; in a relisting it fetches them all, since a held copy may be older than the listing[^engine] |
 | A listed message that cannot be fetched | Recorded with its page and retried at the end of every pass until stored or gone; its failure never fails the pass |
 | An action the server refuses or does not answer | Retried with backoff (30 s doubling to 1 h, counted from the failure), never given up; its effect stays on screen. Other messages' actions still go; two unanswered in a row end the push |
 | `NotFound` for an action | The message is fetched by id; if nothing comes back it is removed locally with its queued actions |
@@ -78,9 +79,11 @@ sources:
 
 While one process syncs, another's sync waits or is refused instead of
 running at once. A page's bodies are held in memory until its commit,
-bounded by the JMAP page size the core sets (25, chosen so that a page's
-commit holds the write lock about 30 ms; see
-[the FFI decision](/decisions/ffi-and-sync-loop.md)).
+bounded by the page size the core sets for JMAP and Gmail (25, chosen so
+that a page's commit holds the write lock about 30 ms; see
+[the FFI decision](/decisions/ffi-and-sync-loop.md)). A first sync that
+outlasts the pull budget is spread over several passes (see
+[the Gmail backend](/decisions/gmail-backend.md)).
 
 [^spec]: Doormat spec, stated item 11
 [^engine]: The sync engine and its module docs

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use doormat_model::{BackendError, BackendResult};
+use doormat_net::transport_error;
 use reqwest::{StatusCode, Url, redirect};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -176,10 +177,7 @@ impl Client {
                 attempt.stop()
             }
         });
-        let builder = reqwest::Client::builder()
-            .redirect(policy)
-            .connect_timeout(Duration::from_secs(15))
-            .user_agent(concat!("doormat/", env!("CARGO_PKG_VERSION")));
+        let builder = doormat_net::client_builder().redirect(policy);
         let builder = match usage {
             Use::Api { timeout } => builder.timeout(timeout),
             Use::Stream => builder
@@ -379,16 +377,6 @@ pub(crate) fn resolve_session_url(raw: &str, base: &Url, trust: bool) -> Backend
     rewrite(&mut url)
         .map_err(|()| BackendError::Protocol(format!("cannot move {raw:?} onto {base}")))?;
     Ok(url)
-}
-
-/// Maps a reqwest failure: anything before a usable response is a network
-/// problem the caller may retry.
-fn transport_error(e: reqwest::Error) -> BackendError {
-    if e.is_decode() {
-        BackendError::Protocol(e.to_string())
-    } else {
-        BackendError::Network(e.to_string())
-    }
 }
 
 /// Maps a non-success HTTP status, reading the problem document if any.

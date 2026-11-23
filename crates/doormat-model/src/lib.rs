@@ -163,6 +163,14 @@ pub struct Changes {
     /// New messages, and messages whose mailboxes or markers changed. The
     /// caller fetches them again.
     pub upserted: Vec<RemoteId>,
+    /// Messages a full listing names that the backend does not report as
+    /// changed. The caller fetches those it does not hold yet; one it holds
+    /// is current, because the backend reports in `upserted` every change
+    /// made since its listing began. Only when the caller relists after an
+    /// expired cursor (and so may hold copies older than the listing) does
+    /// it fetch them all. Lets a backend list some pages twice, to close a
+    /// gap its paging may have, without fetching any message twice.
+    pub listed: Vec<RemoteId>,
     /// Messages that no longer exist on the server.
     pub removed: Vec<RemoteId>,
     /// Store this once the changes above are applied.
@@ -173,6 +181,11 @@ pub struct Changes {
 
 /// A change Doormat makes to a message. Each is applied to the local store
 /// first and sent to the provider afterwards, so it must be safe to send twice.
+///
+/// The four moves set where the message is (inbox, archive, Trash, Junk).
+/// On a provider with folders (JMAP) the message's mailboxes become exactly
+/// the target. On one with labels (Gmail) only the labels that say where it
+/// is change; the owner's own labels, and Sent or Draft, stay.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     /// Out of the inbox, kept forever: move to the archive mailbox.
@@ -181,9 +194,9 @@ pub enum Action {
     Trash,
     /// Back to the inbox, from the archive, Trash or Junk.
     Restore,
-    /// Into Junk: the message's only mailbox becomes the junk mailbox, and
-    /// the provider is told it is junk. Undoes a [`Restore`](Action::Restore)
-    /// out of Junk, or an erase of a junk message.
+    /// Into Junk, and the provider is told it is junk. Undoes a
+    /// [`Restore`](Action::Restore) out of Junk, or an erase of a junk
+    /// message.
     Junk,
     SetSeen(bool),
     SetFlagged(bool),
@@ -276,7 +289,7 @@ pub trait Backend: Send + Sync {
     fn mailboxes(&self) -> impl Future<Output = BackendResult<Vec<Mailbox>>> + Send;
 
     /// Changes since `since`. With `None`, lists every message in the account
-    /// as `upserted`, in pages, newest first.
+    /// (as `upserted` or `listed`), in pages, newest first.
     fn changes(
         &self,
         since: Option<&Cursor>,
@@ -296,6 +309,14 @@ pub trait Backend: Send + Sync {
         id: &RemoteId,
         action: &Action,
     ) -> impl Future<Output = BackendResult<()>> + Send;
+
+    /// The address the provider knows this account by, when it can say
+    /// (Gmail's profile names it); `None` when it cannot. Account setup
+    /// uses it where the owner signs in without typing an address, so the
+    /// account is stored under the address the provider actually serves.
+    fn account_address(&self) -> impl Future<Output = BackendResult<Option<String>>> + Send {
+        std::future::ready(Ok(None))
+    }
 
     /// A push connection for this account, or `None` when the backend
     /// cannot push and the sync must rely on its timer. Makes no network

@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 doormat-model.workspace = true
+# The HTTP settings, error mapping and helpers shared with the Gmail backend.
+doormat-net.workspace = true
 # HTTP/1.1 + HTTP/2 over rustls with the platform verifier (macOS keychain
 # trust). No native-tls, no system proxy lookup, no charset sniffing: JMAP is
 # always UTF-8 JSON. The same client will serve the Gmail API and Graph.

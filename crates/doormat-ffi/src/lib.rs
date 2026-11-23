@@ -230,7 +230,9 @@ pub struct SyncState {
     /// local action left unsent.
     pub last_success: Option<SystemTime>,
     /// What is wrong, in a few words for a caption: "Offline", "Password
-    /// refused for <address>", "No password saved for <address>", "Keychain
+    /// refused for <address>", "Sign in again for <address>" (a Google
+    /// account whose sign-in was revoked or expired), "No password saved
+    /// for <address>", "Keychain
     /// not available", "Server busy, retrying later", "Server problem",
     /// "Check the account settings for <address>", "Local storage problem",
     /// "Sync problem", "No account yet" (the store has no account: show how

@@ -49,6 +49,10 @@
 //! - **Unfetched mail**: a pass that leaves messages it could not fetch is
 //!   followed by a full pass 5 s later, doubling to 5 min while it keeps
 //!   happening.
+//! - **A long first sync** (a big Gmail mailbox at Google's quota pace):
+//!   each pass pulls for at most `SyncOptions::pull_budget` and the next
+//!   starts at once, so new mail is announced and put-aways are sent
+//!   between passes instead of after hours.
 //! - **The network**: the push thread starts with the loop, so the
 //!   system's network-change notification is heard from the start; after a
 //!   failed pass, a change syncs at once instead of waiting out the
@@ -492,6 +496,7 @@ pub fn caption(kind: ErrorKind, address: &str) -> String {
     match kind {
         ErrorKind::Offline => "Offline".into(),
         ErrorKind::PasswordRefused => who("Password refused"),
+        ErrorKind::SignInAgain => who("Sign in again"),
         ErrorKind::NoPassword => who("No password saved"),
         ErrorKind::Keychain => "Keychain not available".into(),
         ErrorKind::ServerBusy => "Server busy, retrying later".into(),
@@ -702,6 +707,9 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
         }
         let now = Instant::now();
         let mut ok: Vec<i64> = Vec::new();
+        // A pass that stopped at its pull budget with pages to come: the
+        // next one follows at once, after this one's news is out.
+        let more = matches!(&result, Ok(outcomes) if outcomes.iter().any(|o| o.result.as_ref().is_ok_and(|r| r.more)));
         // How many messages the pass left unfetched or unconfirmed.
         let result_unfetched: Result<u64, ()> = match &result {
             Ok(outcomes) => Ok(outcomes
@@ -791,6 +799,9 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
                     }
                 }
             }
+        }
+        if job.is_pass() && more {
+            retry_soon = Some(now);
         }
         if job.is_pass() {
             // Messages left unfetched are tried again soon, backing off.

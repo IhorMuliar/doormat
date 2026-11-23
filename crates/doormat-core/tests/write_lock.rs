@@ -41,6 +41,7 @@ impl Backend for Fake {
         let to = (from + PAGE).min(self.0.0.len());
         Ok(Changes {
             upserted: self.0.0[from..to].iter().map(|m| m.remote_id.clone()).collect(),
+            listed: Vec::new(),
             removed: Vec::new(),
             cursor: Cursor(to.to_string()),
             has_more: to < self.0.0.len(),

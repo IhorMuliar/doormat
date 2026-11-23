@@ -1,0 +1,557 @@
+//! A fake Gmail API and Google token endpoint, in process, for tests: an
+//! HTTP/1.1 server on a loopback port with scripted state. It answers the
+//! endpoints the backend uses the way the reference documents them, with
+//! the least convenient choices where the documentation leaves room:
+//! listing page tokens are plain offsets (so a deletion shifts later
+//! pages), and history ids have gaps.
+//!
+//! Shared by path with doormat-core's tests.
+
+#![allow(dead_code)]
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// One message in the fake mailbox.
+#[derive(Debug, Clone)]
+pub struct Msg {
+    pub id: String,
+    pub thread_id: String,
+    pub labels: BTreeSet<String>,
+    /// Epoch milliseconds.
+    pub internal_date: i64,
+    pub payload: Value,
+    pub size: u64,
+    /// Attachment id to its bytes.
+    pub attachments: HashMap<String, Vec<u8>>,
+}
+
+/// One history record.
+#[derive(Debug, Clone)]
+pub enum Record {
+    Added(String),
+    Deleted(String),
+    LabelsAdded(String, Vec<String>),
+    LabelsRemoved(String, Vec<String>),
+}
+
+/// An answer to give once, instead of the real one, to the next request
+/// whose path contains `path`.
+#[derive(Debug, Clone)]
+pub struct Scripted {
+    pub path: String,
+    pub status: u16,
+    pub retry_after: Option<u64>,
+    pub body: Value,
+}
+
+/// Everything the fake knows; tests read and change it between calls.
+#[derive(Debug)]
+pub struct State {
+    pub email: String,
+    pub messages: Vec<Msg>,
+    pub labels: Vec<(String, String, String)>,
+    pub history: Vec<(u64, Record)>,
+    pub next_history: u64,
+    /// `startHistoryId` below this is answered with 404.
+    pub oldest_history: u64,
+    pub client_id: String,
+    pub client_secret: String,
+    pub access_tokens: HashSet<String>,
+    pub refresh_tokens: HashSet<String>,
+    /// Issued codes: code -> (challenge, redirect_uri).
+    pub codes: HashMap<String, (String, String)>,
+    pub token_lifetime: u64,
+    /// Every request, as `METHOD path?query`.
+    pub calls: Vec<String>,
+    pub scripted: VecDeque<Scripted>,
+    /// Scope the token endpoint reports as granted.
+    pub granted_scope: String,
+    /// Accept any bearer token: for a second mailbox whose tokens another
+    /// fake's token endpoint issues.
+    pub open: bool,
+    counter: u64,
+}
+
+impl State {
+    fn fresh(&mut self, prefix: &str) -> String {
+        self.counter += 1;
+        format!("{prefix}{}", self.counter)
+    }
+
+    fn record(&mut self, r: Record) {
+        // Gaps between history ids, as Gmail has.
+        self.next_history += 3;
+        let id = self.next_history;
+        self.history.push((id, r));
+    }
+
+    pub fn current_history(&self) -> u64 {
+        self.next_history
+    }
+
+    pub fn message(&self, id: &str) -> Option<&Msg> {
+        self.messages.iter().find(|m| m.id == id)
+    }
+
+    pub fn labels_of(&self, id: &str) -> Vec<String> {
+        self.message(id).map(|m| m.labels.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    /// Adds a message as delivery would, recording it in the history.
+    pub fn add(&mut self, m: Msg) {
+        let id = m.id.clone();
+        self.messages.push(m);
+        self.record(Record::Added(id));
+    }
+
+    /// Deletes a message for good (not to Trash), recording it.
+    pub fn delete(&mut self, id: &str) {
+        self.messages.retain(|m| m.id != id);
+        self.record(Record::Deleted(id.to_owned()));
+    }
+
+    /// Adds and removes labels as `messages.modify` does, recording what
+    /// actually changed. False when there is no such message.
+    pub fn modify(&mut self, id: &str, add: &[&str], remove: &[&str]) -> bool {
+        let Some(m) = self.messages.iter_mut().find(|m| m.id == id) else {
+            return false;
+        };
+        let added: Vec<String> = add.iter().filter(|l| m.labels.insert(l.to_string())).map(|l| l.to_string()).collect();
+        let removed: Vec<String> = remove.iter().filter(|l| m.labels.remove(**l)).map(|l| l.to_string()).collect();
+        if !added.is_empty() {
+            self.record(Record::LabelsAdded(id.to_owned(), added));
+        }
+        if !removed.is_empty() {
+            self.record(Record::LabelsRemoved(id.to_owned(), removed));
+        }
+        true
+    }
+
+    /// An access token the API accepts, as if just issued.
+    pub fn issue_access(&mut self) -> String {
+        let t = self.fresh("at-");
+        self.access_tokens.insert(t.clone());
+        t
+    }
+
+    /// Makes every access token issued so far invalid (they expired).
+    pub fn expire_access_tokens(&mut self) {
+        self.access_tokens.clear();
+    }
+
+    /// The listing order: newest first, by internal date, then id.
+    fn listed(&self, include_spam_trash: bool) -> Vec<&Msg> {
+        let mut v: Vec<&Msg> = self
+            .messages
+            .iter()
+            .filter(|m| include_spam_trash || !(m.labels.contains("SPAM") || m.labels.contains("TRASH")))
+            .collect();
+        v.sort_by(|a, b| b.internal_date.cmp(&a.internal_date).then(b.id.cmp(&a.id)));
+        v
+    }
+
+    /// What Google's authorization page would do once the owner allows
+    /// access: checks the request and returns the address the browser is
+    /// sent to (the loopback redirect with a fresh code).
+    pub fn authorize(&mut self, auth_url: &str) -> String {
+        let url = url::Url::parse(auth_url).expect("authorization URL");
+        let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(q["client_id"], self.client_id);
+        assert_eq!(q["response_type"], "code");
+        assert_eq!(q["code_challenge_method"], "S256");
+        assert_eq!(q["access_type"], "offline");
+        assert_eq!(q["prompt"], "consent");
+        assert_eq!(q["scope"], "https://www.googleapis.com/auth/gmail.modify");
+        let redirect = q["redirect_uri"].clone();
+        assert!(redirect.starts_with("http://127.0.0.1:"), "{redirect}");
+        let code = self.fresh("4/code-");
+        self.codes.insert(code.clone(), (q["code_challenge"].clone(), redirect.clone()));
+        format!("{redirect}/?state={}&code={}&scope={}", q["state"], code, q["scope"])
+    }
+}
+
+/// A running fake. The server lives as long as the test process.
+#[derive(Clone)]
+pub struct Fake {
+    /// `http://127.0.0.1:<port>/`: the API base and the token endpoint's host.
+    pub url: String,
+    state: Arc<Mutex<State>>,
+}
+
+impl Fake {
+    /// A fake mailbox for `email`, with Gmail's system labels and one user
+    /// label (`Label_1`, "Receipts"), a client `test-client`/`test-secret`
+    /// and one valid refresh token, `rt-initial`.
+    pub fn start(email: &str) -> Fake {
+        let state = Arc::new(Mutex::new(State {
+            email: email.to_owned(),
+            messages: Vec::new(),
+            labels: [
+                "INBOX", "SPAM", "TRASH", "SENT", "DRAFT", "UNREAD", "STARRED", "IMPORTANT", "CHAT",
+                "CATEGORY_UPDATES",
+            ]
+            .iter()
+            .map(|l| (l.to_string(), l.to_string(), "system".to_string()))
+            .chain([("Label_1".to_string(), "Receipts".to_string(), "user".to_string())])
+            .collect(),
+            history: Vec::new(),
+            next_history: 1000,
+            oldest_history: 0,
+            client_id: "test-client".into(),
+            client_secret: "test-secret".into(),
+            access_tokens: HashSet::new(),
+            refresh_tokens: ["rt-initial".to_string()].into_iter().collect(),
+            codes: HashMap::new(),
+            token_lifetime: 3600,
+            calls: Vec::new(),
+            scripted: VecDeque::new(),
+            granted_scope: "https://www.googleapis.com/auth/gmail.modify".into(),
+            open: false,
+            counter: 0,
+        }));
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std_listener.set_nonblocking(true).unwrap();
+        let port = std_listener.local_addr().unwrap().port();
+        let shared = state.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                let listener = TcpListener::from_std(std_listener).unwrap();
+                loop {
+                    let Ok((sock, _)) = listener.accept().await else { continue };
+                    let state = shared.clone();
+                    tokio::spawn(async move { serve(sock, state).await });
+                }
+            });
+        });
+        Fake {
+            url: format!("http://127.0.0.1:{port}/"),
+            state,
+        }
+    }
+
+    pub fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The client JSON as Google's console downloads it, pointing at this fake.
+    pub fn client_json(&self) -> String {
+        let s = self.state();
+        json!({"installed": {
+            "client_id": s.client_id, "project_id": "doormat-test",
+            "auth_uri": format!("{}o/oauth2/auth", self.url),
+            "token_uri": format!("{}token", self.url),
+            "client_secret": s.client_secret,
+            "redirect_uris": ["http://localhost"],
+        }})
+        .to_string()
+    }
+
+    /// Requests made so far whose description contains `needle`.
+    pub fn count(&self, needle: &str) -> usize {
+        self.state().calls.iter().filter(|c| c.contains(needle)).count()
+    }
+}
+
+/// A plain message: a `text/plain` body, in the given labels.
+pub fn simple(id: &str, date_ms: i64, labels: &[&str], subject: &str) -> Msg {
+    let body = URL_SAFE_NO_PAD.encode(format!("Body of {subject}"));
+    Msg {
+        id: id.to_owned(),
+        thread_id: format!("t{id}"),
+        labels: labels.iter().map(|l| l.to_string()).collect(),
+        internal_date: date_ms,
+        payload: json!({
+            "partId": "", "mimeType": "text/plain", "filename": "",
+            "headers": [
+                {"name": "From", "value": "Shop <shop@example.com>"},
+                {"name": "To", "value": "me@example.com"},
+                {"name": "Subject", "value": subject},
+                {"name": "Message-ID", "value": format!("<{id}@example.com>")},
+                {"name": "Content-Type", "value": "text/plain; charset=UTF-8"}
+            ],
+            "body": {"size": 10, "data": body}
+        }),
+        size: 1200,
+        attachments: HashMap::new(),
+    }
+}
+
+async fn serve(mut sock: tokio::net::TcpStream, state: Arc<Mutex<State>>) {
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        // Headers.
+        let head_end = loop {
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p + 4;
+            }
+            let mut chunk = [0u8; 8192];
+            match sock.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let mut lines = head.split("\r\n");
+        let request_line = lines.next().unwrap_or_default().to_owned();
+        let mut headers = HashMap::new();
+        for l in lines {
+            if let Some((k, v)) = l.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+        while buf.len() < head_end + len {
+            let mut chunk = [0u8; 8192];
+            match sock.read(&mut chunk).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let body = buf[head_end..head_end + len].to_vec();
+        buf.drain(..head_end + len);
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_owned();
+        let target = parts.next().unwrap_or_default().to_owned();
+        let (status, extra, payload) = {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            handle(&mut s, &method, &target, &headers, &body)
+        };
+        let text = payload.to_string();
+        let reason = match status {
+            200 => "OK",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            429 => "Too Many Requests",
+            _ => "Error",
+        };
+        let mut out = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=UTF-8\r\nContent-Length: {}\r\n",
+            text.len()
+        );
+        for (k, v) in extra {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        out.push_str("\r\n");
+        out.push_str(&text);
+        if sock.write_all(out.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+}
+
+fn error(status: u16, reason: &str, message: &str) -> (u16, Vec<(String, String)>, Value) {
+    (
+        status,
+        Vec::new(),
+        json!({"error": {"code": status, "message": message, "errors": [{"reason": reason, "message": message}]}}),
+    )
+}
+
+fn handle(
+    s: &mut State,
+    method: &str,
+    target: &str,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Value) {
+    let url = url::Url::parse(&format!("http://fake{target}")).unwrap();
+    let path = url.path().to_owned();
+    let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
+    s.calls.push(format!("{method} {path}{}", url.query().map(|q| format!("?{q}")).unwrap_or_default()));
+    if let Some(i) = s.scripted.iter().position(|f| path.contains(&f.path)) {
+        let f = s.scripted.remove(i).unwrap();
+        let extra = f.retry_after.map(|r| vec![("Retry-After".to_string(), r.to_string())]).unwrap_or_default();
+        return (f.status, extra, f.body);
+    }
+    if path == "/token" {
+        return token(s, body);
+    }
+    let Some(rest) = path.strip_prefix("/gmail/v1/users/me/") else {
+        return error(404, "notFound", "no such endpoint");
+    };
+    let bearer = headers.get("authorization").and_then(|a| a.strip_prefix("Bearer ")).unwrap_or_default();
+    if !s.open && !s.access_tokens.contains(bearer) {
+        return error(401, "authError", "Invalid Credentials");
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    match (method, segments.as_slice()) {
+        ("GET", ["profile"]) => (
+            200,
+            vec![],
+            json!({"emailAddress": s.email, "messagesTotal": s.messages.len(), "threadsTotal": s.messages.len(),
+                   "historyId": s.current_history().to_string()}),
+        ),
+        ("GET", ["labels"]) => (
+            200,
+            vec![],
+            json!({"labels": s.labels.iter().map(|(id, name, kind)| json!({"id": id, "name": name, "type": kind})).collect::<Vec<_>>()}),
+        ),
+        ("GET", ["messages"]) => {
+            let max: usize = q.get("maxResults").and_then(|m| m.parse().ok()).unwrap_or(100);
+            let offset: usize = q.get("pageToken").and_then(|t| t.strip_prefix('p')).and_then(|t| t.parse().ok()).unwrap_or(0);
+            let listed = s.listed(q.get("includeSpamTrash").is_some_and(|v| v == "true"));
+            let page: Vec<Value> = listed
+                .iter()
+                .skip(offset)
+                .take(max)
+                .map(|m| json!({"id": m.id, "threadId": m.thread_id}))
+                .collect();
+            let mut out = json!({"messages": page, "resultSizeEstimate": listed.len()});
+            if offset + max < listed.len() {
+                out["nextPageToken"] = json!(format!("p{}", offset + max));
+            }
+            if page.is_empty() {
+                out.as_object_mut().unwrap().remove("messages");
+            }
+            (200, vec![], out)
+        }
+        ("GET", ["messages", id]) => match s.message(id) {
+            None => error(404, "notFound", "Requested entity was not found."),
+            Some(m) => (
+                200,
+                vec![],
+                json!({"id": m.id, "threadId": m.thread_id, "labelIds": m.labels.iter().collect::<Vec<_>>(),
+                       "snippet": "", "historyId": "1", "internalDate": m.internal_date.to_string(),
+                       "sizeEstimate": m.size, "payload": m.payload}),
+            ),
+        },
+        ("GET", ["messages", id, "attachments", aid]) => match s.message(id).and_then(|m| m.attachments.get(*aid)) {
+            None => error(404, "notFound", "Requested entity was not found."),
+            Some(bytes) => (200, vec![], json!({"size": bytes.len(), "data": URL_SAFE_NO_PAD.encode(bytes)})),
+        },
+        ("POST", ["messages", id, verb]) => {
+            let id = id.to_string();
+            if s.message(&id).is_none() {
+                return error(404, "notFound", "Requested entity was not found.");
+            }
+            match *verb {
+                "modify" => {
+                    let v: Value = serde_json::from_slice(body).unwrap_or_default();
+                    let list = |k: &str| -> Vec<String> {
+                        v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+                    };
+                    let (add, remove) = (list("addLabelIds"), list("removeLabelIds"));
+                    if s.labels_of(&id).iter().any(|l| l == "DRAFT") {
+                        return error(400, "failedPrecondition", "You can't apply labels to draft messages.");
+                    }
+                    let add: Vec<&str> = add.iter().map(String::as_str).collect();
+                    let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
+                    s.modify(&id, &add, &remove);
+                }
+                "trash" => {
+                    s.modify(&id, &["TRASH"], &[]);
+                }
+                "untrash" => {
+                    s.modify(&id, &[], &["TRASH"]);
+                }
+                _ => return error(404, "notFound", "no such method"),
+            }
+            let m = s.message(&id).unwrap();
+            (200, vec![], json!({"id": m.id, "threadId": m.thread_id, "labelIds": m.labels.iter().collect::<Vec<_>>()}))
+        }
+        ("GET", ["history"]) => {
+            let Some(start) = q.get("startHistoryId").and_then(|h| h.parse::<u64>().ok()) else {
+                return error(400, "invalidArgument", "Invalid startHistoryId");
+            };
+            if start < s.oldest_history {
+                return error(404, "notFound", "Requested entity was not found.");
+            }
+            let max: usize = q.get("maxResults").and_then(|m| m.parse().ok()).unwrap_or(100);
+            let offset: usize = q.get("pageToken").and_then(|t| t.strip_prefix('h')).and_then(|t| t.parse().ok()).unwrap_or(0);
+            let after: Vec<&(u64, Record)> = s.history.iter().filter(|(id, _)| *id > start).collect();
+            let page: Vec<Value> = after
+                .iter()
+                .skip(offset)
+                .take(max)
+                .map(|(id, r)| {
+                    let m = |x: &str| json!({"id": x, "threadId": format!("t{x}")});
+                    let mut rec = json!({"id": id.to_string()});
+                    match r {
+                        Record::Added(x) => {
+                            rec["messages"] = json!([m(x)]);
+                            rec["messagesAdded"] = json!([{"message": m(x)}]);
+                        }
+                        Record::Deleted(x) => {
+                            rec["messages"] = json!([m(x)]);
+                            rec["messagesDeleted"] = json!([{"message": m(x)}]);
+                        }
+                        Record::LabelsAdded(x, l) => {
+                            rec["messages"] = json!([m(x)]);
+                            rec["labelsAdded"] = json!([{"message": m(x), "labelIds": l}]);
+                        }
+                        Record::LabelsRemoved(x, l) => {
+                            rec["messages"] = json!([m(x)]);
+                            rec["labelsRemoved"] = json!([{"message": m(x), "labelIds": l}]);
+                        }
+                    }
+                    rec
+                })
+                .collect();
+            let mut out = json!({"historyId": s.current_history().to_string()});
+            if !page.is_empty() {
+                out["history"] = json!(page);
+            }
+            if offset + max < after.len() {
+                out["nextPageToken"] = json!(format!("h{}", offset + max));
+            }
+            (200, vec![], out)
+        }
+        _ => error(404, "notFound", "no such endpoint"),
+    }
+}
+
+fn token(s: &mut State, body: &[u8]) -> (u16, Vec<(String, String)>, Value) {
+    let form: HashMap<String, String> = url::form_urlencoded::parse(body).into_owned().collect();
+    let bad = |e: &str| (400, Vec::new(), json!({"error": e, "error_description": "fake"}));
+    if form.get("client_id") != Some(&s.client_id) || form.get("client_secret") != Some(&s.client_secret) {
+        return (401, Vec::new(), json!({"error": "invalid_client", "error_description": "The OAuth client was not found."}));
+    }
+    match form.get("grant_type").map(String::as_str) {
+        Some("refresh_token") => {
+            let rt = form.get("refresh_token").cloned().unwrap_or_default();
+            if !s.refresh_tokens.contains(&rt) {
+                return bad("invalid_grant");
+            }
+            let at = s.issue_access();
+            (
+                200,
+                Vec::new(),
+                json!({"access_token": at, "expires_in": s.token_lifetime, "token_type": "Bearer", "scope": s.granted_scope}),
+            )
+        }
+        Some("authorization_code") => {
+            let code = form.get("code").cloned().unwrap_or_default();
+            let Some((challenge, redirect)) = s.codes.remove(&code) else {
+                return bad("invalid_grant");
+            };
+            let verifier = form.get("code_verifier").cloned().unwrap_or_default();
+            let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, verifier.as_bytes());
+            if URL_SAFE_NO_PAD.encode(digest.as_ref()) != challenge {
+                return bad("invalid_grant");
+            }
+            if form.get("redirect_uri") != Some(&redirect) {
+                return bad("redirect_uri_mismatch");
+            }
+            let rt = s.fresh("rt-");
+            s.refresh_tokens.insert(rt.clone());
+            let at = s.issue_access();
+            (
+                200,
+                Vec::new(),
+                json!({"access_token": at, "expires_in": s.token_lifetime, "refresh_token": rt,
+                       "token_type": "Bearer", "scope": s.granted_scope}),
+            )
+        }
+        _ => bad("unsupported_grant_type"),
+    }
+}

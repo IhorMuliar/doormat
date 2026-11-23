@@ -1,0 +1,267 @@
+{
+ "id": "18c9a0f2b3d4e5f6",
+ "threadId": "18c9a0f2b3d4e5f0",
+ "labelIds": [
+  "INBOX",
+  "UNREAD",
+  "STARRED",
+  "Label_1",
+  "CATEGORY_UPDATES",
+  "IMPORTANT"
+ ],
+ "snippet": "Order 42 shipped",
+ "historyId": "4242",
+ "internalDate": "1795427226123",
+ "sizeEstimate": 48213,
+ "payload": {
+  "partId": "",
+  "mimeType": "multipart/mixed",
+  "filename": "",
+  "headers": [
+   {
+    "name": "Delivered-To",
+    "value": "me@gmail.com"
+   },
+   {
+    "name": "Received",
+    "value": "by 2002:a05:6400:1234 with SMTP id x; Mon, 23 Nov 2026 01:47:06 -0800 (PST)"
+   },
+   {
+    "name": "Authentication-Results",
+    "value": "mx.google.com; dkim=pass header.i=@shop.example; spf=pass smtp.mailfrom=shop.example; dmarc=pass (p=REJECT) header.from=shop.example"
+   },
+   {
+    "name": "Delivered-To",
+    "value": "site-a@owner.example"
+   },
+   {
+    "name": "Authentication-Results",
+    "value": "mail.owner.example; dkim=pass"
+   },
+   {
+    "name": "From",
+    "value": "=?UTF-8?B?0JzQsNCz0LDQt9C40L0=?= <orders@shop.example>"
+   },
+   {
+    "name": "To",
+    "value": "\"Owner\" <site-a@owner.example>"
+   },
+   {
+    "name": "Cc",
+    "value": "carol@other.example (Carol)"
+   },
+   {
+    "name": "Reply-To",
+    "value": "support@shop.example"
+   },
+   {
+    "name": "Subject",
+    "value": "=?UTF-8?Q?Your_order_=E2=9C=93?= shipped"
+   },
+   {
+    "name": "Date",
+    "value": "Mon, 23 Nov 2026 01:30:00 +0200"
+   },
+   {
+    "name": "Message-ID",
+    "value": "<order-42@shop.example>"
+   },
+   {
+    "name": "In-Reply-To",
+    "value": "<q-1@owner.example>"
+   },
+   {
+    "name": "References",
+    "value": "<q-0@owner.example>\r\n <q-1@owner.example>"
+   },
+   {
+    "name": "List-Unsubscribe",
+    "value": "<https://shop.example/u/1>, <mailto:u@shop.example>"
+   },
+   {
+    "name": "List-Unsubscribe-Post",
+    "value": "List-Unsubscribe=One-Click"
+   },
+   {
+    "name": "MIME-Version",
+    "value": "1.0"
+   },
+   {
+    "name": "Content-Type",
+    "value": "multipart/mixed; boundary=\"outer\""
+   }
+  ],
+  "body": {
+   "size": 0
+  },
+  "parts": [
+   {
+    "partId": "0",
+    "mimeType": "multipart/alternative",
+    "filename": "",
+    "headers": [
+     {
+      "name": "Content-Type",
+      "value": "multipart/alternative; boundary=\"alt\""
+     }
+    ],
+    "body": {
+     "size": 0
+    },
+    "parts": [
+     {
+      "partId": "0.0",
+      "mimeType": "text/plain",
+      "filename": "",
+      "headers": [
+       {
+        "name": "Content-Type",
+        "value": "text/plain; charset=\"windows-1251\""
+       },
+       {
+        "name": "Content-Transfer-Encoding",
+        "value": "quoted-printable"
+       }
+      ],
+      "body": {
+       "size": 78,
+       "data": "x-Ds7uLr5e3t_yA0MiDis-Tv8ODi6-Xt7i4g0vDl6jogaHR0cHM6Ly90cmFjay5leGFtcGxlLzQyP2E9MSZiPTIglyDk_-rzuuzuIQ0K"
+      }
+     },
+     {
+      "partId": "0.1",
+      "mimeType": "multipart/related",
+      "filename": "",
+      "headers": [
+       {
+        "name": "Content-Type",
+        "value": "multipart/related; boundary=\"rel\""
+       }
+      ],
+      "body": {
+       "size": 0
+      },
+      "parts": [
+       {
+        "partId": "0.1.0",
+        "mimeType": "text/html",
+        "filename": "",
+        "headers": [
+         {
+          "name": "Content-Type",
+          "value": "text/html; charset=UTF-8"
+         },
+         {
+          "name": "Content-Transfer-Encoding",
+          "value": "base64"
+         }
+        ],
+        "body": {
+         "attachmentId": "ANGjdJ8html",
+         "size": 1570
+        }
+       },
+       {
+        "partId": "0.1.1",
+        "mimeType": "image/png",
+        "filename": "logo.png",
+        "headers": [
+         {
+          "name": "Content-Type",
+          "value": "image/png; name=\"logo.png\""
+         },
+         {
+          "name": "Content-Disposition",
+          "value": "inline; filename=\"logo.png\""
+         },
+         {
+          "name": "Content-ID",
+          "value": "<logo@shop.example>"
+         },
+         {
+          "name": "Content-Transfer-Encoding",
+          "value": "base64"
+         }
+        ],
+        "body": {
+         "attachmentId": "ANGjdJ8logo",
+         "size": 2048
+        }
+       }
+      ]
+     }
+    ]
+   },
+   {
+    "partId": "1",
+    "mimeType": "application/pdf",
+    "filename": "invoice-42.pdf",
+    "headers": [
+     {
+      "name": "Content-Type",
+      "value": "application/pdf; name=\"invoice-42.pdf\""
+     },
+     {
+      "name": "Content-Disposition",
+      "value": "attachment; filename=\"invoice-42.pdf\""
+     }
+    ],
+    "body": {
+     "attachmentId": "ANGjdJ8pdf",
+     "size": 15000
+    }
+   },
+   {
+    "partId": "2",
+    "mimeType": "text/plain",
+    "filename": "notes.txt",
+    "headers": [
+     {
+      "name": "Content-Type",
+      "value": "text/plain; charset=utf-8; name=notes.txt"
+     },
+     {
+      "name": "Content-Disposition",
+      "value": "attachment; filename=notes.txt"
+     }
+    ],
+    "body": {
+     "size": 16,
+     "data": "bm90ZXMg4pyTID8_Pz4-Pg"
+    }
+   },
+   {
+    "partId": "3",
+    "mimeType": "message/rfc822",
+    "filename": "",
+    "headers": [
+     {
+      "name": "Content-Type",
+      "value": "message/rfc822"
+     }
+    ],
+    "body": {
+     "attachmentId": "ANGjdJ8eml",
+     "size": 900
+    },
+    "parts": [
+     {
+      "partId": "3.0",
+      "mimeType": "text/plain",
+      "filename": "",
+      "headers": [
+       {
+        "name": "Content-Type",
+        "value": "text/plain; charset=utf-8"
+       }
+      ],
+      "body": {
+       "size": 5,
+       "data": "aW5uZXI"
+      }
+     }
+    ]
+   }
+  ]
+ }
+}

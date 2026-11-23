@@ -10,8 +10,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
+use doormat_gmail::GmailBackend;
 use doormat_jmap::{Credentials, JmapBackend};
-use doormat_model::{AccountKind, Backend, BackendError, PushStream};
+use doormat_model::{
+    AccountKind, Action, Backend, BackendError, BackendResult, Changes, Cursor, FetchedMessage, Mailbox, PushStream,
+    RemoteId,
+};
 use doormat_store::{Account, AccountId, Store};
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
@@ -45,20 +49,66 @@ pub const ARRIVAL_MEMORY: std::time::Duration = std::time::Duration::from_secs(2
 /// a page holds in memory before its commit.
 const JMAP_PAGE: usize = 25;
 
+/// Gmail listing and history page size, for the same reason as
+/// [`JMAP_PAGE`]: a page is fetched, then committed in one transaction.
+const GMAIL_PAGE: usize = 25;
+
+/// The account a backend is wanted for.
+#[derive(Debug, Clone, Copy)]
+pub struct AccountTarget<'a> {
+    pub kind: AccountKind,
+    /// Empty while a Google account is being added: the provider names it.
+    pub address: &'a str,
+    pub server_url: Option<&'a str>,
+}
+
 /// Makes the backend for an account. The sync side is generic over it so
 /// that tests can put a backend of their own (one that blocks, say) behind
-/// the real sync loop; the app uses [`JmapConnector`].
+/// the real sync loop; the app uses [`MailConnector`].
 pub trait Connector: Send + 'static {
     /// The backend this connector makes.
     type Backend: Backend + Send + 'static;
 
-    /// A backend for the account at `server_url` signing in as `address`
-    /// with `secret`. Building it must not touch the network; the first
-    /// call on it does.
+    /// A backend for the JMAP account at `server_url` signing in as
+    /// `address` with `secret`. Building it must not touch the network;
+    /// the first call on it does.
     fn connect(&self, server_url: &str, address: &str, secret: &Secret) -> Result<Self::Backend, BackendError>;
+
+    /// A backend for an account of any kind. `secret` is the account's
+    /// stored item (a password, or a wrapped refresh token); `secrets` is
+    /// where other credentials live (the Google client) and where a renewed
+    /// token goes. Without network. By default only JMAP accounts are
+    /// supported, through [`connect`](Connector::connect).
+    fn connect_account(
+        &self,
+        target: &AccountTarget<'_>,
+        secret: &Secret,
+        _secrets: &Arc<dyn SecretStore>,
+    ) -> CoreResult<Self::Backend> {
+        if target.kind != AccountKind::Jmap {
+            return Err(CoreError::Invalid(format!(
+                "{}: {} accounts are not supported here",
+                target.address,
+                target.kind.as_str()
+            )));
+        }
+        let url = target
+            .server_url
+            .ok_or_else(|| CoreError::Invalid(format!("{}: no server URL", target.address)))?;
+        self.connect(url, target.address, secret).map_err(|source| CoreError::Backend {
+            address: target.address.to_owned(),
+            source,
+        })
+    }
+
+    /// The account's secret as it should be stored now, if the backend has
+    /// a newer one than it was made with (a refresh token Google renewed).
+    fn current_secret(&self, _backend: &Self::Backend) -> Option<Secret> {
+        None
+    }
 }
 
-/// JMAP servers (Stalwart, Fastmail), the only kind supported so far.
+/// JMAP servers (Stalwart, Fastmail) only.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct JmapConnector;
 
@@ -69,6 +119,112 @@ impl Connector for JmapConnector {
         JmapBackend::builder(server_url.trim(), Credentials::basic(address, secret.expose()))
             .page_size(JMAP_PAGE)
             .build()
+    }
+}
+
+/// Every kind Doormat supports: JMAP servers and Gmail. What the app and
+/// the CLI use.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MailConnector;
+
+/// A backend of any supported kind.
+pub enum AnyBackend {
+    Jmap(JmapBackend),
+    Gmail(GmailBackend),
+}
+
+impl Backend for AnyBackend {
+    async fn mailboxes(&self) -> BackendResult<Vec<Mailbox>> {
+        match self {
+            AnyBackend::Jmap(b) => b.mailboxes().await,
+            AnyBackend::Gmail(b) => b.mailboxes().await,
+        }
+    }
+
+    async fn changes(&self, since: Option<&Cursor>) -> BackendResult<Changes> {
+        match self {
+            AnyBackend::Jmap(b) => b.changes(since).await,
+            AnyBackend::Gmail(b) => b.changes(since).await,
+        }
+    }
+
+    async fn fetch(&self, ids: &[RemoteId]) -> BackendResult<Vec<FetchedMessage>> {
+        match self {
+            AnyBackend::Jmap(b) => b.fetch(ids).await,
+            AnyBackend::Gmail(b) => b.fetch(ids).await,
+        }
+    }
+
+    async fn apply(&self, id: &RemoteId, action: &Action) -> BackendResult<()> {
+        match self {
+            AnyBackend::Jmap(b) => b.apply(id, action).await,
+            AnyBackend::Gmail(b) => b.apply(id, action).await,
+        }
+    }
+
+    async fn account_address(&self) -> BackendResult<Option<String>> {
+        match self {
+            AnyBackend::Jmap(b) => b.account_address().await,
+            AnyBackend::Gmail(b) => b.account_address().await,
+        }
+    }
+
+    fn push(&self) -> Option<Box<dyn PushStream>> {
+        match self {
+            AnyBackend::Jmap(b) => b.push(),
+            // Gmail's push needs Cloud Pub/Sub and a relay: polled for now.
+            AnyBackend::Gmail(b) => b.push(),
+        }
+    }
+}
+
+impl Connector for MailConnector {
+    type Backend = AnyBackend;
+
+    fn connect(&self, server_url: &str, address: &str, secret: &Secret) -> Result<AnyBackend, BackendError> {
+        JmapConnector.connect(server_url, address, secret).map(AnyBackend::Jmap)
+    }
+
+    fn connect_account(
+        &self,
+        target: &AccountTarget<'_>,
+        secret: &Secret,
+        secrets: &Arc<dyn SecretStore>,
+    ) -> CoreResult<AnyBackend> {
+        match target.kind {
+            AccountKind::Jmap => JmapConnector
+                .connect_account(target, secret, secrets)
+                .map(AnyBackend::Jmap),
+            AccountKind::Gmail => {
+                let client = crate::google::client(secrets.as_ref())?;
+                let token = crate::google::unwrap_refresh_token(secret).ok_or_else(|| CoreError::SignIn {
+                    address: target.address.to_owned(),
+                    reason: "the saved item is not a Google sign-in".into(),
+                })?;
+                let mut builder = GmailBackend::builder(client, token)
+                    .api_base(target.server_url.unwrap_or(doormat_gmail::API_BASE).trim())
+                    .page_size(GMAIL_PAGE);
+                if !target.address.is_empty() {
+                    builder = builder
+                        .on_new_refresh_token(crate::google::rotation_hook(secrets.clone(), target.address.to_owned()));
+                }
+                builder.build().map(AnyBackend::Gmail).map_err(|source| CoreError::Backend {
+                    address: target.address.to_owned(),
+                    source,
+                })
+            }
+            AccountKind::Graph => Err(CoreError::Invalid(format!(
+                "{}: Microsoft accounts are not supported yet",
+                target.address
+            ))),
+        }
+    }
+
+    fn current_secret(&self, backend: &AnyBackend) -> Option<Secret> {
+        match backend {
+            AnyBackend::Gmail(b) => Some(crate::google::wrap_refresh_token(&b.refresh_token())),
+            AnyBackend::Jmap(_) => None,
+        }
     }
 }
 
@@ -190,7 +346,7 @@ type StepFuture<'s, R> = Pin<Box<dyn Future<Output = Result<R, SyncError>> + 's>
 /// Its connection tracks list changes (`Store::track_list_changes`), so
 /// [`take_list_changes`](Syncer::take_list_changes) tells whether what it
 /// wrote changed anything a list shows.
-pub struct Syncer<C: Connector = JmapConnector> {
+pub struct Syncer<C: Connector = MailConnector> {
     path: PathBuf,
     lock_path: PathBuf,
     store: Option<Store>,
@@ -231,6 +387,7 @@ pub fn error_kind(e: &CoreError) -> ErrorKind {
             | BackendError::NotFound(_)
             | BackendError::CursorExpired => ErrorKind::Server,
         },
+        CoreError::SignIn { .. } => ErrorKind::SignInAgain,
         CoreError::NoSecret(_) => ErrorKind::NoPassword,
         CoreError::Secret(_) => ErrorKind::Keychain,
         CoreError::Invalid(_) | CoreError::UnknownAccount(_) => ErrorKind::Settings,
@@ -248,7 +405,7 @@ pub(crate) fn outcome_error(e: &CoreError) -> OutcomeError {
         CoreError::Backend { source, .. } => {
             matches!(source, BackendError::Auth(_) | BackendError::Config(_))
         }
-        CoreError::NoSecret(_) | CoreError::Secret(_) | CoreError::Invalid(_) => true,
+        CoreError::NoSecret(_) | CoreError::Secret(_) | CoreError::Invalid(_) | CoreError::SignIn { .. } => true,
         _ => false,
     };
     // The outcome already names the account.
@@ -263,14 +420,26 @@ pub(crate) fn outcome_error(e: &CoreError) -> OutcomeError {
     }
 }
 
-fn sync_error(e: SyncError, address: &str) -> CoreError {
+fn sync_error(e: SyncError, kind: AccountKind, address: &str) -> CoreError {
     match e {
         SyncError::Store(e) => CoreError::Store(e),
-        SyncError::Backend(source) => CoreError::Backend {
+        SyncError::Backend(source) => backend_error(kind, address, source),
+        SyncError::Concurrent => CoreError::Busy,
+    }
+}
+
+/// A backend failure for the account. For a Google account a refused
+/// credential is a sign-in to redo, not a password to retype.
+fn backend_error(kind: AccountKind, address: &str, source: BackendError) -> CoreError {
+    match (kind, source) {
+        (AccountKind::Gmail, BackendError::Auth(reason)) => CoreError::SignIn {
+            address: address.to_owned(),
+            reason,
+        },
+        (_, source) => CoreError::Backend {
             address: address.to_owned(),
             source,
         },
-        SyncError::Concurrent => CoreError::Busy,
     }
 }
 
@@ -284,11 +453,11 @@ fn new_runtime() -> CoreResult<Runtime> {
         .map_err(CoreError::Runtime)
 }
 
-impl Syncer<JmapConnector> {
-    /// The sync side for the database `local` has open, with passwords
-    /// from `secrets`.
+impl Syncer<MailConnector> {
+    /// The sync side for the database `local` has open, with passwords and
+    /// sign-ins from `secrets`, for every supported kind of account.
     pub fn new(local: &Local, secrets: Arc<dyn SecretStore>, options: SyncOptions) -> Self {
-        Self::with_connector(local, secrets, options, JmapConnector)
+        Self::with_connector(local, secrets, options, MailConnector)
     }
 }
 
@@ -395,51 +564,77 @@ impl<C: Connector> Syncer<C> {
 
     /// Adds an account after checking that the server accepts the
     /// credentials (reading its mailboxes, which also creates the archive
-    /// mailbox if the account has none). Only then is a new password saved
+    /// mailbox if a JMAP account has none). Only then is a new secret saved
     /// and the account stored, so a typo leaves nothing behind.
+    ///
+    /// A Gmail account is added with the refresh token of a fresh sign-in
+    /// (`SecretSource::New`, from [`crate::google::sign_in`]); its address
+    /// is the one Google's profile names, whatever `setup.address` says,
+    /// and `setup.server_url` may be empty for Google's own API address.
+    /// A second account for an address already set up is refused.
     pub fn add_account(&mut self, setup: AccountSetup, secret: SecretSource) -> CoreResult<AccountInfo> {
-        let address = setup.address.trim().to_owned();
-        if address.is_empty() || !address.contains('@') {
+        let oauth = setup.kind == AccountKind::Gmail;
+        let mut address = setup.address.trim().to_owned();
+        if !oauth && (address.is_empty() || !address.contains('@')) {
             return Err(CoreError::Invalid(format!("{address:?} is not a mail address")));
         }
-        if setup.kind != AccountKind::Jmap {
-            return Err(CoreError::Invalid(format!(
-                "{} accounts are not supported yet",
-                setup.kind.as_str()
-            )));
+        if setup.kind == AccountKind::Graph {
+            return Err(CoreError::Invalid("Microsoft accounts are not supported yet".into()));
         }
+        let server_url = match setup.server_url.trim() {
+            "" if oauth => doormat_gmail::API_BASE.to_owned(),
+            url => url.to_owned(),
+        };
         let _held = self.lock()?;
-        if self
-            .store()?
-            .accounts()?
-            .iter()
-            .any(|a| a.address.eq_ignore_ascii_case(&address))
-        {
-            return Err(CoreError::Invalid(format!("{address} is already set up")));
+        let taken = |store: &mut Store, address: &str| -> CoreResult<()> {
+            if store.accounts()?.iter().any(|a| a.address.eq_ignore_ascii_case(address)) {
+                return Err(CoreError::Invalid(format!("{address} is already set up")));
+            }
+            Ok(())
+        };
+        if !oauth {
+            taken(self.store()?, &address)?;
         }
-        let password = match &secret {
-            SecretSource::New(s) => s.clone(),
-            SecretSource::Existing => self
+        let stored = match (&secret, oauth) {
+            (SecretSource::New(s), false) => s.clone(),
+            (SecretSource::New(token), true) => crate::google::wrap_refresh_token(token.expose()),
+            (SecretSource::Existing, _) if address.is_empty() => {
+                return Err(CoreError::Invalid("an existing sign-in needs the account's address".into()));
+            }
+            (SecretSource::Existing, _) => self
                 .secrets
                 .get(&address)?
                 .ok_or_else(|| CoreError::NoSecret(address.clone()))?,
         };
-        let backend_error = |source| CoreError::Backend {
-            address: address.clone(),
-            source,
+        let target = AccountTarget {
+            kind: setup.kind,
+            address: &address,
+            server_url: Some(&server_url),
         };
-        let backend = self
-            .connector
-            .connect(&setup.server_url, &address, &password)
-            .map_err(backend_error)?;
+        let backend = self.connector.connect_account(&target, &stored, &self.secrets)?;
+        let kind = setup.kind;
+        let failed = |address: &str| {
+            let address = if address.is_empty() { "the new account".to_owned() } else { address.to_owned() };
+            move |source| backend_error(kind, &address, source)
+        };
+        if oauth {
+            let named = self
+                .runtime()?
+                .block_on(backend.account_address())
+                .map_err(failed(&address))?
+                .ok_or_else(|| CoreError::Invalid("the provider did not say which address signed in".into()))?;
+            address = named.trim().to_owned();
+            taken(self.store()?, &address)?;
+        }
         let mailboxes = self
             .runtime()?
             .block_on(backend.mailboxes())
-            .map_err(backend_error)?;
-        if let SecretSource::New(s) = &secret {
-            self.secrets.set(&address, s)?;
+            .map_err(failed(&address))?;
+        match (&secret, self.connector.current_secret(&backend)) {
+            (_, Some(newer)) => self.secrets.set(&address, &newer)?,
+            (SecretSource::New(_), None) => self.secrets.set(&address, &stored)?,
+            (SecretSource::Existing, None) => {}
         }
-        let server_url = setup.server_url.trim().to_owned();
         let store = self.store()?;
         let id = store.add_account(setup.kind, &address, Some(&server_url))?;
         store.set_mailboxes(id, &mailboxes)?;
@@ -455,6 +650,53 @@ impl<C: Connector> Syncer<C> {
             .into_iter()
             .find(|a| a.id == id.0)
             .ok_or(CoreError::UnknownAccount(id.0))
+    }
+
+    /// Replaces a Gmail account's sign-in with the refresh token of a new
+    /// one (what "Sign in again" asks for), after checking with Google that
+    /// it signs in to this account's address and not another. Local mail
+    /// and queued actions are kept.
+    pub fn sign_in_again(&mut self, id: i64, refresh_token: Secret) -> CoreResult<AccountInfo> {
+        let _held = self.lock()?;
+        let account = self.store()?.account(AccountId(id))?.ok_or(CoreError::UnknownAccount(id))?;
+        if account.kind != AccountKind::Gmail {
+            return Err(CoreError::Invalid(format!(
+                "{} is not a Google account; it signs in with a password",
+                account.address
+            )));
+        }
+        let stored = crate::google::wrap_refresh_token(refresh_token.expose());
+        let target = AccountTarget {
+            kind: account.kind,
+            address: &account.address,
+            server_url: account.server_url.as_deref(),
+        };
+        let backend = self.connector.connect_account(&target, &stored, &self.secrets)?;
+        let named = self
+            .runtime()?
+            .block_on(backend.account_address())
+            .map_err(|source| backend_error(account.kind, &account.address, source))?
+            .unwrap_or_default();
+        if !named.eq_ignore_ascii_case(&account.address) {
+            return Err(CoreError::Invalid(format!(
+                "that sign-in is for {named}, not {}; sign in with {} instead",
+                account.address, account.address
+            )));
+        }
+        let newest = self.connector.current_secret(&backend).unwrap_or(stored);
+        self.secrets.set(&account.address, &newest)?;
+        self.backends.insert(
+            account.id,
+            CachedBackend {
+                address: account.address.clone(),
+                server_url: account.server_url.clone(),
+                backend,
+            },
+        );
+        self.accounts()?
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or(CoreError::UnknownAccount(id))
     }
 
     /// Removes an account and all its local mail and queued actions. The
@@ -680,7 +922,7 @@ impl<C: Connector> Syncer<C> {
                 Entry::Vacant(e) => e.insert(CachedBackend {
                     address: account.address.clone(),
                     server_url: account.server_url.clone(),
-                    backend: backend_for(connector, secrets.as_ref(), &account)?,
+                    backend: backend_for(connector, secrets, &account)?,
                 }),
             };
             let mut sync = AccountSync::new(store, id, &cached.backend, options);
@@ -695,33 +937,23 @@ impl<C: Connector> Syncer<C> {
         };
         result.map_err(|e| {
             backends.remove(&id);
-            sync_error(e, &account.address)
+            sync_error(e, account.kind, &account.address)
         })
     }
 }
 
-fn backend_for<C: Connector>(connector: &C, secrets: &dyn SecretStore, account: &Account) -> CoreResult<C::Backend> {
-    match account.kind {
-        AccountKind::Jmap => {}
-        other => {
-            return Err(CoreError::Invalid(format!(
-                "{}: {} accounts are not supported yet",
-                account.address,
-                other.as_str()
-            )));
-        }
-    }
-    let url = account
-        .server_url
-        .as_deref()
-        .ok_or_else(|| CoreError::Invalid(format!("{}: no server URL", account.address)))?;
-    let secret = secrets
-        .get(&account.address)?
-        .ok_or_else(|| CoreError::NoSecret(account.address.clone()))?;
-    connector
-        .connect(url, &account.address, &secret)
-        .map_err(|source| CoreError::Backend {
+fn backend_for<C: Connector>(connector: &C, secrets: &Arc<dyn SecretStore>, account: &Account) -> CoreResult<C::Backend> {
+    let secret = secrets.get(&account.address)?.ok_or_else(|| match account.kind {
+        AccountKind::Gmail => CoreError::SignIn {
             address: account.address.clone(),
-            source,
-        })
+            reason: "no Google sign-in is saved for it".into(),
+        },
+        _ => CoreError::NoSecret(account.address.clone()),
+    })?;
+    let target = AccountTarget {
+        kind: account.kind,
+        address: &account.address,
+        server_url: account.server_url.as_deref(),
+    };
+    connector.connect_account(&target, &secret, secrets)
 }

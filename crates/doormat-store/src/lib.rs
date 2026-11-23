@@ -505,6 +505,21 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Which of `ids` the account holds a stored copy of. One indexed
+    /// lookup per id, for a page of a listing.
+    pub fn held_among(&self, account: AccountId, ids: &[RemoteId]) -> Result<HashSet<RemoteId>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT 1 FROM messages WHERE account_id = ?1 AND remote_id = ?2")?;
+        let mut held = HashSet::new();
+        for id in ids {
+            if stmt.exists(params![account.0, id])? {
+                held.insert(id.clone());
+            }
+        }
+        Ok(held)
+    }
+
     /// Remote ids of the account's messages that have a queued action.
     pub fn pending_remote_ids(&self, account: AccountId) -> Result<HashSet<RemoteId>> {
         let mut stmt = self

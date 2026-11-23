@@ -4,7 +4,7 @@ title: The JMAP backend is a thin hand-written client, not the jmap-client crate
 description: doormat-jmap talks JMAP through its own small layer over reqwest and serde_json, because Stalwart's jmap-client 0.4.4 builds a new HTTP client for every request, reduces HTTP failures to a status string, posts credentials to whatever apiUrl the session names, and brings chrono, ahash, parking_lot, maybe-async and a WebSocket stack; the cost is writing push, submission and blob transfer ourselves.
 tags: [jmap, stalwart, rust, dependencies, http, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T11:20:22Z" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T18:45:00Z" }
 stale_after: "2027-11-23T00:00:00Z"
 sources:
   - id: crate
@@ -33,9 +33,11 @@ sources:
 `doormat-jmap` sends JMAP method calls as `serde_json` values over one
 shared `reqwest` client (rustls, HTTP/2) and decodes only the fields it
 uses. Its only dependencies besides the model are reqwest, serde,
-serde_json and tokio's sync and time parts.[^ours] The owner leaned this way
-because the Gmail API and Microsoft Graph backends will use the same HTTP
-stack.[^owner]
+serde_json, tokio's sync and time parts, and `doormat-net`, the few
+helpers it shares with the Gmail backend (client settings, transport-error
+mapping, concurrency, calendar arithmetic).[^ours] The owner leaned this way
+because the Gmail API and Microsoft Graph backends use the same HTTP stack;
+the Gmail backend now does (see [the Gmail backend](/decisions/gmail-backend.md)).[^owner]
 
 ## Why not jmap-client
 
