@@ -267,8 +267,11 @@ Query Cost'" with no `Retry-After`.[^live]
   exchanged at the client's `token_uri`. A sign-in without the Gmail scope
   granted, or without a refresh token, fails.[^native][^access]
 - **Google only.** The API address, and a client file's `auth_uri` and
-  `token_uri`, must be `https` on `accounts.google.com` or a
-  `*.googleapis.com` host; a client file naming anything else is refused
+  `token_uri`, must be `https` on exactly `accounts.google.com`,
+  `oauth2.googleapis.com`, `www.googleapis.com` or `gmail.googleapis.com`
+  (not any `googleapis.com` subdomain: that domain also serves content its
+  customers control, such as storage buckets, which must never receive a
+  refresh token); a client file naming anything else is refused
   at import and when read, and a backend for another API address is not
   built, so tokens never go elsewhere. The CLI has no `--url` for Gmail.
   Tests point at the in-process fake after

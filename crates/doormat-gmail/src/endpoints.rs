@@ -2,8 +2,11 @@
 //! refresh token: Google, over HTTPS, and nowhere else.
 //!
 //! The Gmail API address, and a client file's authorization and token
-//! endpoints, must be `https` URLs on `accounts.google.com` or a
-//! `*.googleapis.com` host, with no user name or password in them. A client
+//! endpoints, must be `https` URLs on one of the four hosts Google serves
+//! sign-in and Gmail from ([`GOOGLE_HOSTS`]), with no user name or password
+//! in them. The list is exact rather than "any `googleapis.com` subdomain",
+//! because that domain also serves content its customers control (storage
+//! buckets, for one), which must never receive a refresh token. A client
 //! file that names anything else is refused when it is read, and a backend
 //! for another API address is refused when it is built, so a tampered
 //! client file or account row cannot send the owner's tokens elsewhere.
@@ -35,9 +38,13 @@ pub fn loopback_allowed() -> bool {
     cfg!(debug_assertions) && LOOPBACK.load(Ordering::SeqCst)
 }
 
+/// The hosts a Gmail account talks to: the consent page, the two token
+/// endpoints Google has issued in client files, and the Gmail API.
+const GOOGLE_HOSTS: [&str; 4] =
+    ["accounts.google.com", "oauth2.googleapis.com", "www.googleapis.com", "gmail.googleapis.com"];
+
 fn google_host(host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    host == "accounts.google.com" || (host.ends_with(".googleapis.com") && host.len() > ".googleapis.com".len())
+    GOOGLE_HOSTS.iter().any(|h| host.eq_ignore_ascii_case(h))
 }
 
 fn loopback_host(url: &Url) -> bool {
@@ -64,8 +71,8 @@ pub(crate) fn check(url: &str, what: &str) -> Result<Url, String> {
         return Ok(parsed);
     }
     Err(format!(
-        "{what} {url:?} is not Google's: a Google account only talks to https://accounts.google.com \
-         and https://*.googleapis.com"
+        "{what} {url:?} is not Google's: a Google account only talks to https://accounts.google.com, \
+         oauth2.googleapis.com, www.googleapis.com and gmail.googleapis.com"
     ))
 }
 
@@ -88,6 +95,9 @@ mod tests {
             "http://gmail.googleapis.com/",
             "http://accounts.google.com/o/oauth2/auth",
             "https://googleapis.com/",
+            "https://storage.googleapis.com/bucket/token",
+            "https://bucket.storage.googleapis.com/token",
+            "https://anything.googleapis.com/",
             "https://evil.example/token",
             "https://oauth2.googleapis.com.evil.example/token",
             "https://accounts.google.com.evil.example/",
