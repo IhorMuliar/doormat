@@ -52,6 +52,12 @@ struct ConvertTests {
         #expect(LinkRanges.nsRange(of: letter.links[0], in: letter.text).map { (letter.text as NSString).substring(with: $0) } == "Track parcel")
     }
 
+    @Test func snapshotsKeepRowsAndCountsTogether() {
+        let snapshot = Convert.catchUp(DoormatCore.CatchUp(rows: [coreRow()], counts: DoormatCore.Counts(inbox: 1, junkUnseen: 0)))
+        #expect(snapshot.rows == [Convert.row(coreRow())])
+        #expect(snapshot.counts == .make(inbox: 1, junkUnseen: 0))
+    }
+
     @Test func countsAndStates() {
         #expect(Convert.counts(DoormatCore.Counts(inbox: 3, junkUnseen: 2)) == .make(inbox: 3, junkUnseen: 2))
         #expect(Convert.state(DoormatCore.SyncState(busy: true, lastSuccess: when, error: "Offline"))
@@ -84,6 +90,7 @@ struct CoreAdapterTests {
     @Test func anEmptyStoreListsNothing() throws {
         let core = adapter()
         #expect(try core.catchUp(limit: 50).isEmpty)
+        #expect(try core.catchUpSnapshot(limit: 50) == .make(rows: [], counts: .make(inbox: 0, junkUnseen: 0)))
         #expect(try core.counts() == .make(inbox: 0, junkUnseen: 0))
     }
 

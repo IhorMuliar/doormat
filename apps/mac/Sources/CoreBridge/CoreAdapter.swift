@@ -51,6 +51,10 @@ public final class CoreAdapter: DoormatKit.MailCore {
         try call { Convert.counts(try $0.counts()) }
     }
 
+    public func catchUpSnapshot(limit: Int) throws -> DoormatKit.CatchUp {
+        try call { Convert.catchUp(try $0.catchUpSnapshot(limit: limit)) }
+    }
+
     public func letter(id: Int64) throws -> DoormatKit.Letter {
         try call { Convert.letter(try $0.letter(id: id)) }
     }
@@ -167,6 +171,10 @@ public enum Convert {
               links: l.links.map { .make(start: $0.start, end: $0.end, url: $0.url) },
               files: l.files.map { .make(name: $0.name, mimeType: $0.mimeType, size: $0.size) },
               needsOriginal: l.needsOriginal)
+    }
+
+    public static func catchUp(_ c: DoormatCore.CatchUp) -> DoormatKit.CatchUp {
+        .make(rows: c.rows.map(row), counts: counts(c.counts))
     }
 
     public static func counts(_ c: DoormatCore.Counts) -> DoormatKit.Counts {

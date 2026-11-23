@@ -260,6 +260,48 @@ async fn junk_and_restore_undo_each_other_and_are_idempotent() {
     server.remove(a).await;
 }
 
+/// The junk mark is part of every move, so coalesced moves end as the
+/// moves one by one: rescue then put-away equals the put-away alone; junk
+/// then erase keeps the mark (Trash leaves it).
+#[tokio::test]
+async fn moves_set_the_junk_mark_the_same_however_they_are_queued() {
+    let server = server_or_skip!();
+    let a = server.account("junkmark").await;
+    let b = a.backend(50);
+    let boxes = b.mailboxes().await.unwrap();
+    let by_role: HashMap<Role, String> = boxes
+        .iter()
+        .filter(|m| m.role != Role::Other)
+        .map(|m| (m.role, m.remote_id.clone()))
+        .collect();
+    let spam = |n: u32| rfc822("spam@sender.example", &a.address, &format!("spam {n}"), "", "x\n");
+    let ids = a.import(&by_role[&Role::Junk], &[(spam(1), NOW), (spam(2), NOW), (spam(3), NOW)]).await;
+    for id in &ids {
+        a.set(json!({ "update": { id.clone(): { "keywords": { "$junk": true } } } })).await;
+    }
+    let state = |id: &String| {
+        let id = id.clone();
+        let (a, b) = (&a, &b);
+        async move {
+            let v = a.jmap(json!([["Email/get", { "accountId": a.account_id, "ids": [id], "properties": ["keywords"] }, "g"]])).await;
+            let junk = resp(&v, "g")["list"][0]["keywords"].get("$junk").is_some();
+            (one(b, &id).await.mailbox_ids, junk)
+        }
+    };
+    // One by one, and as coalesced (the put-away alone).
+    b.apply(&ids[0], &Action::Restore).await.unwrap();
+    b.apply(&ids[0], &Action::Dismiss).await.unwrap();
+    b.apply(&ids[1], &Action::Dismiss).await.unwrap();
+    assert_eq!(state(&ids[0]).await, state(&ids[1]).await);
+    assert_eq!(state(&ids[0]).await, (vec![by_role[&Role::Archive].clone()], false));
+    // Junk then erase: in Trash, still marked junk.
+    b.apply(&ids[2], &Action::Restore).await.unwrap();
+    b.apply(&ids[2], &Action::Junk).await.unwrap();
+    b.apply(&ids[2], &Action::Trash).await.unwrap();
+    assert_eq!(state(&ids[2]).await, (vec![by_role[&Role::Trash].clone()], true));
+    server.remove(a).await;
+}
+
 #[tokio::test]
 async fn missing_messages_are_not_found_and_left_out_of_fetch() {
     let server = server_or_skip!();

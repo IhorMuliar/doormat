@@ -40,6 +40,8 @@ public final class FakeMailCore: MailCore {
         var messages: [Int64: Message] = [:]
         var refuseNext = false
         var failReads = false
+        var applied: [MailAction] = []
+        var snapshots = 0
         var nextID: Int64 = 1
         var arrivals = 0
         var onChange: (@Sendable () -> Void)?
@@ -66,24 +68,36 @@ public final class FakeMailCore: MailCore {
     // MARK: MailCore
 
     public func catchUp(limit: Int) throws -> [MailRow] {
+        try catchUpSnapshot(limit: limit).rows
+    }
+
+    public func catchUpSnapshot(limit: Int) throws -> CatchUp {
+        // One lock for both, as the core reads both in one transaction.
         try state.withLock { s in
             if s.failReads { throw FakeError.unreadable }
-            let all = s.messages.values.map(\.row)
-            let inbox = all.filter { $0.place == .inbox }.sorted(by: Self.newestFirst)
-            let junk = all.filter { $0.place == .junk && !$0.seen }.sorted(by: Self.newestFirst)
-            return Array((inbox + junk).prefix(limit))
+            s.snapshots += 1
+            return CatchUp(rows: Self.list(s, limit: limit), counts: Self.count(s))
         }
     }
 
     public func counts() throws -> Counts {
-        state.withLock { s in
-            var c = Counts(inbox: 0, junkUnseen: 0)
-            for m in s.messages.values {
-                if m.row.place == .inbox { c.inbox += 1 }
-                if m.row.place == .junk && !m.row.seen { c.junkUnseen += 1 }
-            }
-            return c
+        state.withLock { Self.count($0) }
+    }
+
+    private static func list(_ s: State, limit: Int) -> [MailRow] {
+        let all = s.messages.values.map(\.row)
+        let inbox = all.filter { $0.place == .inbox }.sorted(by: newestFirst)
+        let junk = all.filter { $0.place == .junk && !$0.seen }.sorted(by: newestFirst)
+        return Array(inbox.prefix(limit)) + Array(junk.prefix(limit))
+    }
+
+    private static func count(_ s: State) -> Counts {
+        var c = Counts(inbox: 0, junkUnseen: 0)
+        for m in s.messages.values {
+            if m.row.place == .inbox { c.inbox += 1 }
+            if m.row.place == .junk && !m.row.seen { c.junkUnseen += 1 }
         }
+        return c
     }
 
     public func letter(id: Int64) throws -> Letter {
@@ -113,6 +127,7 @@ public final class FakeMailCore: MailCore {
                 case .setFlagged(let flagged): s.messages[id]?.row.flagged = flagged
                 }
             }
+            s.applied.append(action)
         }
     }
 
@@ -164,6 +179,17 @@ public final class FakeMailCore: MailCore {
     var refuseNext: Bool {
         get { state.withLock { $0.refuseNext } }
         set { state.withLock { $0.refuseNext = newValue } }
+    }
+
+    /// Every action applied so far, in order (refused ones left out).
+    var applied: [MailAction] { state.withLock { $0.applied } }
+
+    /// How many list snapshots have been read.
+    var snapshots: Int { state.withLock { $0.snapshots } }
+
+    /// Changes a message's text, as a reconvert would.
+    func rewrite(_ id: Int64, text: String) {
+        state.withLock { $0.messages[id]?.text = text }
     }
 
     /// `catchUp` fails while set.

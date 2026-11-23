@@ -541,6 +541,52 @@ async fn an_action_the_server_refuses_is_deferred_and_the_others_still_go() {
     assert_eq!(store.count(ListKind::Inbox).unwrap(), 1, "its effect stays on screen");
 }
 
+/// An action the backend cannot carry out for this message (here: the
+/// account has no junk mailbox on the server) is deferred like any refused
+/// action; it does not stop the account: mailboxes are refreshed, the pull
+/// runs, the actions behind it are sent.
+#[tokio::test]
+async fn an_action_that_cannot_be_carried_out_does_not_stop_the_pass() {
+    let fake = Fake::new(10);
+    let ids = fake.deliver(2);
+    let (mut store, a) = setup();
+    pass(&mut store, a, &fake).await.unwrap();
+    store.apply_action(local(&store, a, &ids[0]), &Action::Junk).unwrap();
+    store.apply_action(local(&store, a, &ids[1]), &Action::Dismiss).unwrap();
+    fake.deliver(1);
+    let (mailboxes, changes) = (fake.calls(Method::Mailboxes), fake.calls(Method::Changes));
+    fake.fault(Method::Apply, 1, Fault::Fail(|| BackendError::Refused("the account has no junk mailbox".into())));
+
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!((r.actions_sent, r.actions_deferred, r.added), (1, 1, 1), "{r:?}");
+    assert!(fake.calls(Method::Mailboxes) > mailboxes && fake.calls(Method::Changes) > changes);
+    assert_eq!(fake.mailbox_of(&ids[1]), [ARCHIVE], "the action behind it went");
+    let ops = store.pending_operations().unwrap();
+    assert_eq!((ops.len(), ops[0].action.clone(), ops[0].attempts), (1, Action::Junk, 1));
+}
+
+/// A message's actions reach the server in the order they were taken: when
+/// one is deferred, the ones behind it for the same message wait too.
+#[tokio::test]
+async fn a_deferred_action_holds_back_the_later_ones_for_its_message() {
+    let fake = Fake::new(10);
+    let ids = fake.deliver(2);
+    let (mut store, a) = setup();
+    pass(&mut store, a, &fake).await.unwrap();
+    let m = local(&store, a, &ids[0]);
+    store.apply_action(m, &Action::Junk).unwrap();
+    store.apply_action(m, &Action::Trash).unwrap();
+    store.apply_action(local(&store, a, &ids[1]), &Action::Dismiss).unwrap();
+    fake.fault(Method::Apply, 1, Fault::Fail(|| BackendError::Refused("not now".into())));
+
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!((r.actions_sent, r.actions_deferred), (1, 1), "{r:?}");
+    assert_eq!(fake.mailbox_of(&ids[0]), [INBOX], "Trash did not overtake the deferred Junk");
+    assert_eq!(fake.mailbox_of(&ids[1]), [ARCHIVE]);
+    let queued: Vec<Action> = store.pending_operations().unwrap().into_iter().map(|o| o.action).collect();
+    assert_eq!(queued, [Action::Junk, Action::Trash]);
+}
+
 #[tokio::test]
 async fn expired_cursor_relists_and_removes_only_what_is_gone() {
     let fake = Fake::new(4);

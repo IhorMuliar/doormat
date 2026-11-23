@@ -45,6 +45,12 @@ extension Counts {
     }
 }
 
+extension CatchUp {
+    public static func make(rows: [MailRow], counts: Counts) -> CatchUp {
+        CatchUp(rows: rows, counts: counts)
+    }
+}
+
 extension SyncState {
     public static func make(busy: Bool, lastSuccess: Date?, error: String?) -> SyncState {
         SyncState(busy: busy, lastSuccess: lastSuccess, error: error)

@@ -41,6 +41,7 @@ final class Measure: NSObject {
     }
 
     private struct Pending {
+        let serial: Int
         let label: String
         let start: CFTimeInterval
         var values: [(String, Double)]
@@ -48,6 +49,7 @@ final class Measure: NSObject {
     }
     /// Committed samples waiting for the next refresh.
     private var waiting: [Pending] = []
+    private var serials = 0
     private var link: CADisplayLink?
 
     init(enabled: Bool) {
@@ -83,7 +85,9 @@ final class Measure: NSObject {
         let handled = CACurrentMediaTime()
         var values = [("handled", ms(handled - start))]
         if let entered { values.insert(("entered", ms(entered - start)), at: 0) }
-        var pending = Pending(label: label, start: start, values: values, done: done ?? sink)
+        serials += 1
+        let serial = serials
+        var pending = Pending(serial: serial, label: label, start: start, values: values, done: done ?? sink)
         // Core Animation commits in a before-waiting observer of order
         // 2,000,000; this one runs right after it in the same pass.
         let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, false, 2_100_000) { [weak self] _, _ in
@@ -94,6 +98,15 @@ final class Measure: NSObject {
                 pending.values.append(("committed", self.ms(committed - start)))
                 if let cpuAtEntry { pending.values.append(("cpu", Double(cpuNow - cpuAtEntry) / 1e6)) }
                 self.waiting.append(pending)
+                // A covered window's display link stops; the sample then
+                // comes without its refresh values rather than not at all.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, let i = self.waiting.firstIndex(where: { $0.serial == serial }) else { return }
+                        let late = self.waiting.remove(at: i)
+                        late.done(Sample(label: late.label, values: late.values))
+                    }
+                }
             }
         }
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)

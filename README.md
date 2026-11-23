@@ -16,6 +16,8 @@ always covers every account.
 - `apps/mac/build-core.sh` - builds the core as the Swift package
   `apps/mac/Generated/DoormatCore`; `--check` runs a Swift program against
   it on the local test server.
+- `apps/mac/` - the Mac menu-bar app (AppKit panel, Swift), over the core
+  through `crates/doormat-ffi`.
 - `dev/stalwart/` - a local test mail server; the end-to-end tests use it.
 
 ## The `doormat` command
@@ -36,3 +38,18 @@ doormat stats                             # store size; bench: timings on your m
 The password is kept in the macOS Keychain (service `doormat`). The
 database is `~/Library/Application Support/Doormat/doormat.db`; `--db`
 points it elsewhere. Tests: `dev/stalwart/up.sh`, then `cargo test --workspace`.
+
+## The Mac app
+
+A menu-bar app: a small panel on a global hotkey (⌃⌥M by default) with the
+catch-up list.
+
+```
+cd apps/mac && ./build-app.sh             # builds the core, then build/Doormat.app
+open build/Doormat.app                    # runs on the real store
+build/Doormat.app/Contents/MacOS/Doormat --fake-core   # invented mail, no core
+```
+
+Keys: ↓/↑ or j/k move, Enter opens in place, ⌫ puts away, ⇧⌫ erases, `i`
+rescues a junk row, Z takes back, Esc hides. Add the account first with
+`doormat account add`; the window picks it up by itself.

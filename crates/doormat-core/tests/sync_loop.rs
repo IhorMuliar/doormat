@@ -198,15 +198,19 @@ impl World {
     }
 
     fn start_with(interval: Duration, before: impl FnOnce(&Path)) -> World {
+        let secrets = MemorySecrets::new();
+        secrets.set(ADDRESS, &Secret::new("pw")).unwrap();
+        Self::start_with_secrets(interval, before, Arc::new(secrets))
+    }
+
+    fn start_with_secrets(interval: Duration, before: impl FnOnce(&Path), secrets: Arc<dyn SecretStore>) -> World {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("doormat.db");
         new_db(&db);
         before(&db);
         let local = Local::open(&db).unwrap();
         let server = Server::with_mail();
-        let secrets = MemorySecrets::new();
-        secrets.set(ADDRESS, &Secret::new("pw")).unwrap();
-        let syncer = Syncer::with_connector(&local, Arc::new(secrets), SyncOptions::default(), FakeConnector(server.clone()));
+        let syncer = Syncer::with_connector(&local, secrets, SyncOptions::default(), FakeConnector(server.clone()));
         let (tx, events) = channel();
         let options = LoopOptions { interval, busy_retry: Duration::from_millis(200), ..LoopOptions::default() };
         let sync = SyncLoop::start(syncer, Arc::new(Observer(Mutex::new(tx))), options).unwrap();
@@ -543,9 +547,12 @@ fn an_unsent_action_shows_in_the_state() {
     w.server.offline.store(false, Ordering::SeqCst);
     // The action waits out its retry backoff (30 s): a pass now leaves it
     // queued, and that is not a success.
+    // (The failed pass re-armed a flush, which may report first.)
     w.sync().sync_now();
-    let Some(Event::State(s)) = w.until_idle().pop() else { unreachable!() };
-    assert_eq!(s.error.as_deref(), Some("1 action not sent yet"));
+    let seen = w.until(Duration::from_secs(10), |e| {
+        matches!(e, Event::State(s) if !s.busy && s.error.as_deref() == Some("1 action not sent yet"))
+    });
+    let Some(Event::State(s)) = seen.last() else { unreachable!() };
     assert_eq!(s.last_success, first.last_success, "no clean success while it waits");
 }
 
@@ -650,4 +657,81 @@ fn stop_does_not_wait_for_blocking_tasks() {
     let t = Instant::now();
     w.sync.take().unwrap().stop();
     assert!(t.elapsed() < Duration::from_secs(1), "stop took {:?}", t.elapsed());
+}
+
+/// A local message "r0" in the inbox with a put-away queued for it.
+fn queued_put_away(db: &Path) {
+    let mut s = Store::open(db).unwrap();
+    let a = doormat_store::AccountId(1);
+    let mb = |id: &str, role| Mailbox { remote_id: id.into(), name: id.into(), role };
+    s.set_mailboxes(a, &[mb("in", Role::Inbox), mb("arch", Role::Archive)]).unwrap();
+    let m = FetchedMessage { remote_id: "r0".into(), mailbox_ids: vec!["in".into()], ..Default::default() };
+    let id = s.upsert_message(a, &m, "x", None).unwrap();
+    s.apply_action(id, &Action::Dismiss).unwrap();
+}
+
+/// The Keychain fails once: the pass fails for the account before its
+/// push, and the queued put-away is still sent right after, without
+/// waiting for the next timed pass.
+#[test]
+fn an_account_failing_before_its_push_keeps_the_send_pending() {
+    let _serial = serial();
+    struct Flaky(MemorySecrets, AtomicU32);
+    impl SecretStore for Flaky {
+        fn get(&self, account: &str) -> Result<Option<Secret>, doormat_core::SecretError> {
+            if self.1.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(doormat_core::SecretError::Keychain("locked".into()));
+            }
+            self.0.get(account)
+        }
+        fn set(&self, account: &str, secret: &Secret) -> Result<(), doormat_core::SecretError> {
+            self.0.set(account, secret)
+        }
+        fn delete(&self, account: &str) -> Result<(), doormat_core::SecretError> {
+            self.0.delete(account)
+        }
+    }
+    let secrets = Flaky(MemorySecrets::new(), AtomicU32::new(0));
+    secrets.0.set(ADDRESS, &Secret::new("pw")).unwrap();
+    let w = World::start_with_secrets(Duration::from_secs(3600), queued_put_away, Arc::new(secrets));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !w.server.applied.lock().unwrap().contains(&("r0".to_owned(), Action::Dismiss)) {
+        assert!(Instant::now() < deadline, "the put-away waited for the next pass");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Another process commits after the window's read: the next look sees
+/// it, whatever the loop did in between; a look that finds the window
+/// current takes the commit as seen.
+#[test]
+fn a_foreign_commit_after_the_windows_read_is_never_taken_as_seen() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("doormat.db");
+    new_db(&db);
+    queued_put_away(&db);
+    let local = Local::open(&db).unwrap();
+    let mut syncer = Syncer::with_connector(
+        &local,
+        Arc::new(MemorySecrets::new()),
+        SyncOptions::default(),
+        FakeConnector(Server::with_mail()),
+    );
+    assert!(!syncer.foreign_change().unwrap(), "the first look sets the baseline");
+    let mut cli = Store::open(&db).unwrap();
+    let id = doormat_store::MessageId(1);
+    local.catch_up(50).unwrap();
+    cli.apply_action(id, &Action::Restore).unwrap();
+    assert!(syncer.foreign_change().unwrap(), "committed after the window's read");
+    // The window reads again; another commit lands after that read.
+    local.catch_up(50).unwrap();
+    cli.apply_action(id, &Action::SetSeen(true)).unwrap();
+    assert!(syncer.foreign_change().unwrap());
+    local.catch_up(50).unwrap();
+    assert!(!syncer.foreign_change().unwrap(), "nothing new");
+    // The window's own write, once it has read the result, is not news.
+    local.apply(1, UserAction::Dismiss).unwrap();
+    local.catch_up(50).unwrap();
+    assert!(!syncer.foreign_change().unwrap());
 }

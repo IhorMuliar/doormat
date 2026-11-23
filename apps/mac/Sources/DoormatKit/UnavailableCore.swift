@@ -18,6 +18,7 @@ public final class UnavailableCore: MailCore {
 
     public func catchUp(limit: Int) throws -> [MailRow] { throw Unavailable(reason: reason) }
     public func counts() throws -> Counts { throw Unavailable(reason: reason) }
+    public func catchUpSnapshot(limit: Int) throws -> CatchUp { throw Unavailable(reason: reason) }
     public func letter(id: Int64) throws -> Letter { throw Unavailable(reason: reason) }
     public func apply(_ action: MailAction, to ids: [Int64]) throws { throw Unavailable(reason: reason) }
 

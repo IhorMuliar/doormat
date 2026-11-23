@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # Measures the built Doormat.app and prints the numbers. Build first: ./build-app.sh
 #
 #   ./measure.sh                 on the fake core: launch, memory, idle CPU,
@@ -16,7 +16,9 @@
 # Every run registers ⌃⌥⇧⌘F19 instead of the owner's hotkey, shows the panel
 # without taking key focus (except --with-focus), keeps only the app's
 # "bench"/"measure" lines (no mail data, sync errors with addresses
-# redacted), and is stopped if it outlives its time limit.
+# redacted), and is stopped if it outlives its time limit. Only the process
+# this script started is ever signalled (by its PID): the owner may be
+# running their own Doormat meanwhile.
 set -eu
 cd "$(dirname "$0")"
 bin=build/Doormat.app/Contents/MacOS/Doormat
@@ -39,8 +41,14 @@ else
 fi
 
 log=$(mktemp -t doormat-measure)
+started=()   # PIDs of the apps this script started
 work=""
-cleanup() { rm -f "$log"; [ -n "$work" ] && rm -f "$work" "$work-wal" "$work-shm" "$work.sync-lock"; }
+cleanup() {
+    for p in ${started[@]+"${started[@]}"}; do kill -0 "$p" 2>/dev/null && kill "$p"; done
+    rm -f "$log"
+    [ -n "$work" ] && rm -f "$work" "$work-wal" "$work-shm" "$work.sync-lock"
+    true
+}
 trap cleanup EXIT
 
 # fresh: a new copy of the store for the next run (real core only).
@@ -51,15 +59,17 @@ fresh() {
     sqlite3 "$store" ".backup '$work'"
 }
 
-# start ARGS... : starts the app in the background ($pid), its kept lines into $log.
+# start ARGS... : starts the app in the background, its PID in $pid and its
+# kept lines in $log (the filter reads through a process substitution, so $!
+# is the app itself).
 start() {
     if [ -n "$store" ]; then
-        DOORMAT_DB="$work" "$bin" "$@" 2>&1 | grep --line-buffered -E '^(bench|measure)' >"$log" &
+        DOORMAT_DB="$work" "$bin" "$@" > >(grep --line-buffered -E '^(bench|measure)' >"$log") 2>&1 &
     else
-        "$bin" --fake-core "$@" 2>&1 | grep --line-buffered -E '^(bench|measure)' >"$log" &
+        "$bin" --fake-core "$@" > >(grep --line-buffered -E '^(bench|measure)' >"$log") 2>&1 &
     fi
-    sleep 0.2
-    pid=$(pgrep -n -x Doormat || true)
+    pid=$!
+    started+=("$pid")
 }
 
 # run SECONDS ARGS... : runs the app to its end with a time limit.
@@ -69,7 +79,7 @@ run() {
     i=0
     while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$limit" ]; do sleep 1; i=$((i + 1)); done
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill "$pid"; echo "  (stopped after ${limit}s)"; fi
-    wait 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
 }
 
 echo "measuring on the $core"
@@ -91,7 +101,7 @@ cpu0=$(ps -o time= -p "$pid" | tr -d ' ')
 top -l 2 -s 30 -pid "$pid" -stats pid,cpu,idlew | grep -E "^ *$pid " | tr -d '+' \
     | awk 'NR == 1 {w = $3} NR == 2 {print "  over 30 s hidden: cpu " $2 "%, idle wakeups " $3 - w " (" ($3 - w) / 30 "/s)"}'
 echo "  cumulative CPU time: $cpu0 before, $(ps -o time= -p "$pid" | tr -d ' ') after"
-kill "$pid"; wait 2>/dev/null || true
+kill "$pid"; wait "$pid" 2>/dev/null || true
 
 if [ -n "$store" ]; then
     echo "== speed (panel shown without key focus); milliseconds from the input event"
@@ -115,4 +125,7 @@ fi
 
 echo "== size"
 echo "  bundle $(du -sh build/Doormat.app | cut -f1), executable $(du -h "$bin" | cut -f1)"
-pgrep -x Doormat >/dev/null && echo "WARNING: a Doormat process is still running" || true
+for p in ${started[@]+"${started[@]}"}; do
+    kill -0 "$p" 2>/dev/null && { echo "WARNING: process $p started here is still running; stopping it"; kill "$p"; }
+done
+true

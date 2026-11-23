@@ -29,9 +29,11 @@ public struct Letter: Equatable, Sendable {
 public enum MailAction: Equatable, Sendable { case putAway, erase, restore, junk, setSeen(Bool), setFlagged(Bool) }  // junk: back to Junk (takes back a rescue or a junk erase)
 public struct Counts: Equatable, Sendable { public var inbox: Int; public var junkUnseen: Int }
 public struct SyncState: Equatable, Sendable { public var busy: Bool; public var lastSuccess: Date?; public var error: String? }
+public struct CatchUp: Equatable, Sendable { public var rows: [MailRow]; public var counts: Counts }  // one consistent read
 public protocol MailCore: AnyObject, Sendable {
   func catchUp(limit: Int) throws -> [MailRow]   // inbox newest first, then UNSEEN junk newest first
   func counts() throws -> Counts
+  func catchUpSnapshot(limit: Int) throws -> CatchUp   // catchUp and counts from one read, so they always agree
   func letter(id: Int64) throws -> Letter
   func apply(_ action: MailAction, to ids: [Int64]) throws   // commits locally and returns at once; all or nothing
   func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void)   // callbacks arrive on a background thread

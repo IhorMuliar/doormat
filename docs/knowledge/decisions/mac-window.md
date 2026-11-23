@@ -4,7 +4,7 @@ title: The Mac window is a non-activating panel with a Carbon hotkey, an AppKit 
 description: Doormat's window is one NSPanel created at launch with .nonactivatingPanel in its init style mask and shown with makeKeyAndOrderFront without activating the app, toggled by a Carbon RegisterEventHotKey shortcut (default ⌃⌥M, no permission needed) and an NSStatusItem; the list is a view-based NSTableView driven straight from an @Observable model, with the caption, action bar, toast and empty state as separate small SwiftUI hosting views, because the same list in SwiftUI cost 4-6 ms of CPU per selection move and 10 ms per opened letter; the open letter is a TextKit 2 NSTextView, because TextKit 1 held about 60 MB of graphics memory after opening a tall letter; the Rust core is reached through a CoreBridge adapter that opens the store on the worker queue and turns every error into a sentence, and on a real 948-message store the app launches in about 120 ms, idles at 19 MB and 0% CPU with the sync loop running, and is a 7.6 MB ad-hoc-signed bundle.
 tags: [mac, appkit, swiftui, nspanel, hotkey, carbon, nstableview, swiftpm, measurement, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T15:45:00Z" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T16:40:00Z" }
 sources:
   - id: brief
     resource: "Owner's brief for the Mac window, 2026-11-23: menu-bar panel, global hotkey, the prototype's catch-up list, instant actions, measure everything; and the owner's note during testing that test runs must not take key focus or swallow their keys"
@@ -28,7 +28,7 @@ sources:
     title: The in-app measurements and the script that runs them
   - id: tests
     resource: apps/mac/Tests/DoormatKitTests/CatchUpModelTests.swift and apps/mac/Tests/CoreBridgeTests/CoreAdapterTests.swift
-    title: List model tests (34, against the fake core with a step-by-step worker) and adapter tests (10, mapping and error paths on a real throwaway store)
+    title: List model tests (49, against the fake core with a step-by-step worker and a hand-moved clock) and adapter tests (11, mapping and error paths on a real throwaway store)
   - id: philz
     resource: https://philz.blog/nspanel-nonactivating-style-mask-flag
     title: The curious case of NSPanel's nonactivating style mask flag
@@ -56,14 +56,16 @@ sources:
 | Focus recipe | `.nonactivatingPanel` in the style mask **passed to init**, `canBecomeKey` true, shown with `makeKeyAndOrderFront` and never `NSApp.activate`; `.titled` + `.fullSizeContentView` with the title bar hidden, for the system's corners, border and shadow; level `.statusBar`; all spaces, full-screen auxiliary, transient; `animationBehavior = .none`[^philz][^code] |
 | Hiding | Esc (when no letter is open), the hotkey or the status item again, and `windowDidResignKey` (a click elsewhere, a link opening the browser). A status-item click within 0.3 s of a focus-loss hide does not reopen it |
 | Keys | The panel's `sendEvent` offers every key-down to the list first; ⌘-shortcuts other than ⌘Z fall through to a hidden main menu, which is what makes ⌘C and ⌘A work in an agent app. Letters match by character on Latin layouts and by physical key otherwise, so j/k/i/z work on a Ukrainian layout |
-| Hotkey | Carbon `RegisterEventHotKey` on the application event target, default ⌃⌥M, read at launch from user defaults `HotKeyCode` (virtual key) and `HotKeyModifiers` (Carbon mask) of `local.doormat`[^carbon] |
+| Hotkey | Carbon `RegisterEventHotKey` on the application event target, default ⌃⌥M, read at launch from user defaults `HotKeyCode` (virtual key, 0-127) and `HotKeyModifiers` (Carbon mask of ⌘⇧⌥⌃, at least one) of `local.doormat`; any other value gives the default rather than stopping the launch[^carbon] |
 | Status item | `NSStatusItem` titled "Mail 3 + 2 junk"; a sync problem adds a warning symbol and a tooltip. Its title follows the model 30 ms later, coalesced, off the key press's path. Right-click: Check for Mail Now, Quit |
 | List | A view-based `NSTableView` (inset style, native selection, reused cells laid out by hand) driven straight from the model: each change is applied as the smallest table change (select one, remove one, insert the letter row) in the same run-loop pass, through `withObservationTracking` and a run-loop block |
 | Open letter | A row under the selected one holding a read-only TextKit 2 `NSTextView` (system selection and copy, links that open http, https and mailto only, text checking off). Opening an unseen mat letter marks it seen; junk is marked seen only by ⌫ |
 | SwiftUI | The caption, the action bar, the toast and the empty state, each its own `NSHostingView` that reads only what it draws, laid out by an AppKit container with Auto Layout |
-| Model | `CatchUpModel` in the `DoormatKit` library (no AppKit): rows, selection by message id, open row, take-back stack of 10, toast, counts. Every action changes the screen first, then queues the core call on one serial user-initiated queue; a reload read before a later local change is discarded and asked again. Take back reverses every action, including a junk rescue and a junk erase (the core's `junk` action) |
+| Model | `CatchUpModel` in the `DoormatKit` library (no AppKit): rows, selection by message id, open row, take-back stack of 10, toast, counts. Every action changes the screen first, then queues the core call on one serial user-initiated queue; a reload reads rows and counts as one snapshot (`catchUpSnapshot`), and one read before a later local change is discarded and asked again. Take back reverses every action, including a junk rescue and a junk erase (the core's `junk` action), puts the row back with its seen state, and its core call runs only if the action it undoes went through; a refused take-back goes back on the stack, and a new action pushes the oldest entry out only once it has gone through |
+| Selection moved by a sync | When a reload changes which letter is selected (the selected one was removed, or mail arrived in an empty list), ⌫, ⇧⌫ and i do nothing for 400 ms and until the table has shown the new selection; moving or clicking ends the wait at once. Every delete is a deliberate look at that row |
 | Core boundary | The `MailCore` protocol (its own file; `MailAction` gained `junk`). The real core is the default: `CoreBridge.CoreAdapter` over the UniFFI bindings, on `~/Library/Application Support/Doormat/doormat.db` (`DOORMAT_DB` overrides; `DOORMAT_KEYCHAIN` names a keychain file instead of the login keychain; `DOORMAT_SYNC_INTERVAL` the seconds between passes, 60 by default). `--fake-core` runs the in-memory fake with invented mail[^ffi] |
-| Core callbacks | `changed` and `state` arrive on the core's sync thread; `CoreEvents` hops to the main thread once per burst (a change already on its way absorbs the next; only the latest state is kept), and the reload keeps the selection on the same message |
+| Core callbacks | `changed` and `state` arrive on the core's sync thread; `CoreEvents` hops to the main thread once per burst (a change already on its way absorbs the next; only the latest state is kept), and the reload keeps the selection on the same message. A change also drops the cached letters and reads the open one again, since a reconvert can change text and links |
+| Quitting | Queued core calls get up to 1.5 s to reach the core, so an action shown as done is not lost; stopping the sync loop gets another 1.5 s on its own thread; then the app exits regardless (a stuck Keychain prompt or a store still opening never blocks quit) |
 | Core errors | The adapter turns every error into a sentence (`CoreError`), and nothing traps. A list that cannot be read the first time is said in place of the list; once a list was shown, a failed read leaves it on screen and the caption says why. An action the core refuses comes back on screen (the list is read again), loses its take-back entry, and the toast says "Not done: …". A store that cannot be opened fails every call with the reason. A Rust panic aborts the process (the core is built with panic=abort) and cannot be caught |
 | First run | With no account the core's sync state reads "No account yet"; the list then shows the `doormat account add` command, and the window picks the account up at the next pass (at most a minute) or at once when the panel is opened |
 | Build | A SwiftPM package (`DoormatKit`, `CoreBridge`, the `Doormat` executable, two test targets) depending on the generated local package `Generated/DoormatCore`; `build-app.sh` runs `build-core.sh` first, then wraps the release executable into `build/Doormat.app` with an `Info.plist`, strips it and signs it ad hoc. No Xcode project |
@@ -113,9 +115,13 @@ sources:
   cover selection, put away and move on, take back restoring row and place
   (a rescue and a junk erase included), junk seen and rescue, reloads
   keeping the selection, a stale reload discarded, a refused action coming
-  back without a take-back entry, a list read failing before and after it
-  was shown, a burst of core callbacks becoming one main-thread hop, and the
-  ten-action limit.[^tests][^proto]
+  back without a take-back entry, a take-back never running after its
+  action was refused, a refused take-back kept, a list read failing before
+  and after it was shown, a burst of core callbacks becoming one
+  main-thread hop, an open letter read again after a core change,
+  destructive keys held after a sync moved the selection, the hotkey
+  preference checks, the bounded wait for queued calls, and the ten-action
+  limit.[^tests][^proto]
   The serial queue guarantees an action reaches the core before any later
   reload reads the list.
 - **SwiftPM, not an Xcode project.** Agents and scripts build it with

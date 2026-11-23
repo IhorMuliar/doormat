@@ -713,7 +713,7 @@ fn the_queue_walk_skips_what_it_left_behind_and_sees_what_was_added() {
     assert_eq!(s.next_operation_for(a, 0, None).unwrap().unwrap().id, op1);
     assert_eq!(s.next_operation_for(a, 0, Some(op1)).unwrap().unwrap().id, op2);
     // Superseded while being walked: the old one is gone, the new one comes.
-    let op3 = s.apply_action(m2, &Action::Trash).unwrap();
+    let op3 = s.apply_action(m2, &Action::Junk).unwrap();
     assert_eq!(s.next_operation_for(a, 0, Some(op1)).unwrap().unwrap().id, op3);
     assert!(s.next_operation_for(a, 0, Some(op3)).unwrap().is_none());
     // Completing the sent one leaves a newer one for the same message.
@@ -929,4 +929,26 @@ fn a_snapshot_reads_one_state() {
     assert_eq!(c.fingerprint, same.fingerprint);
     other.apply_action(c.inbox[0].id, &Action::SetSeen(true)).unwrap();
     assert_ne!(s.catch_up(10).unwrap().fingerprint, c.fingerprint, "a visible change moves it");
+}
+
+/// Coalescing never changes the junk mark the server ends with: every move
+/// but Trash decides it (and replaces an earlier queued move); Trash queues
+/// behind an earlier move so that move's mark is still sent.
+#[test]
+fn coalesced_moves_end_as_the_moves_one_by_one() {
+    let (mut s, a) = setup();
+    let id = s.upsert_message(a, &msg("j1", 10, "junk", "spam"), "x", None).unwrap();
+    let queue = |s: &Store| -> Vec<Action> { s.pending_operations().unwrap().into_iter().map(|o| o.action).collect() };
+    // Rescue, then put away: the put-away alone says "not junk" too.
+    s.apply_action(id, &Action::Restore).unwrap();
+    s.apply_action(id, &Action::Dismiss).unwrap();
+    assert_eq!(queue(&s), [Action::Dismiss]);
+    // Back to Junk, then erase: both go, so the junk mark is sent.
+    s.apply_action(id, &Action::Junk).unwrap();
+    s.apply_action(id, &Action::Trash).unwrap();
+    assert_eq!(queue(&s), [Action::Junk, Action::Trash]);
+    assert_eq!(s.message(id).unwrap().unwrap().role, Some(Role::Trash));
+    // A later deciding move replaces both.
+    s.apply_action(id, &Action::Restore).unwrap();
+    assert_eq!(queue(&s), [Action::Restore]);
 }

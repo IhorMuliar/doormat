@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import DoormatKit
 
 /// The global shortcut that shows and hides the panel, through the Carbon
 /// Event Manager's `RegisterEventHotKey`.
@@ -22,10 +23,12 @@ final class HotKey {
 
         static let standard = Combo(keyCode: UInt32(kVK_ANSI_M), carbonModifiers: UInt32(controlKey | optionKey))
 
+        /// From user defaults, checked by `HotKeyPreference`: a bad value
+        /// gives ⌃⌥M instead of stopping the launch.
         static func from(_ defaults: UserDefaults) -> Combo {
-            let code = (defaults.object(forKey: "HotKeyCode") as? Int).map(UInt32.init) ?? standard.keyCode
-            let modifiers = (defaults.object(forKey: "HotKeyModifiers") as? Int).map(UInt32.init) ?? standard.carbonModifiers
-            return Combo(keyCode: code, carbonModifiers: modifiers)
+            let p = HotKeyPreference.from(keyCode: defaults.object(forKey: "HotKeyCode"),
+                                          modifiers: defaults.object(forKey: "HotKeyModifiers"))
+            return Combo(keyCode: p.keyCode, carbonModifiers: p.modifiers)
         }
     }
 

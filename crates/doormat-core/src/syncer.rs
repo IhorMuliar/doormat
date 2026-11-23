@@ -211,7 +211,10 @@ pub fn error_kind(e: &CoreError) -> ErrorKind {
             BackendError::Auth(_) => ErrorKind::PasswordRefused,
             BackendError::RateLimited => ErrorKind::ServerBusy,
             BackendError::Config(_) => ErrorKind::Settings,
-            BackendError::Protocol(_) | BackendError::NotFound(_) | BackendError::CursorExpired => ErrorKind::Server,
+            BackendError::Protocol(_)
+            | BackendError::Refused(_)
+            | BackendError::NotFound(_)
+            | BackendError::CursorExpired => ErrorKind::Server,
         },
         CoreError::NoSecret(_) => ErrorKind::NoPassword,
         CoreError::Secret(_) => ErrorKind::Keychain,
@@ -312,29 +315,32 @@ impl<C: Connector> Syncer<C> {
     }
 
     /// True when another connection (another process, such as the CLI)
-    /// committed since the last look and what the window last read of the
-    /// catch-up list is no longer what the file holds. The window's own
-    /// actions do not count once it has read the list again; before it has
-    /// read it at all, any commit by another connection counts.
+    /// committed since the last comparison and the catch-up list in the
+    /// file is no longer what the window last read.
+    ///
+    /// The version is sampled before the fingerprint is read and taken as
+    /// seen only once that comparison is done: a commit landing at any
+    /// moment either is in the fingerprint compared, or moves the version
+    /// again for the next call. A failed read takes nothing as seen. Before
+    /// the window has read the list at all, any such commit counts.
     pub fn foreign_change(&mut self) -> CoreResult<bool> {
         let window = self.window.clone();
         let now = self.store()?.data_version()?;
-        let before = self.data_version.replace(now);
-        if before.is_none_or(|v| v == now) {
+        let Some(before) = self.data_version else {
+            // The first look: what is committed now is what the window's
+            // first read will show.
+            self.data_version = Some(now);
+            return Ok(false);
+        };
+        if before == now {
             return Ok(false);
         }
-        Ok(match window.get() {
+        let stale = match window.get() {
             None => true,
             Some((limit, seen)) => self.store()?.catch_up(limit)?.fingerprint != seen,
-        })
-    }
-
-    /// Takes the other connections' commits so far as seen: call it after
-    /// telling the window to reload for a change of this side's own.
-    pub fn note_window_reloading(&mut self) -> CoreResult<()> {
-        let now = self.store()?.data_version()?;
+        };
         self.data_version = Some(now);
-        Ok(())
+        Ok(stale)
     }
 
     /// Local actions not yet confirmed by the server, every account.

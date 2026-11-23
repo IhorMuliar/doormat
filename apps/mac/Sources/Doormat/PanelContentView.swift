@@ -32,6 +32,7 @@ final class PanelContentView: NSView {
         let rule = NSBox()
         rule.boxType = .separator
         list.click = { [weak model] id in model?.click(id) }
+        list.shown = { [weak model] id in model?.selectionShown(id) }
 
         for view in [caption, rule, list.scrollView, empty, actions, toast] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false

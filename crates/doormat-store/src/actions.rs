@@ -43,12 +43,24 @@ fn op_from((id, account, remote_id, action, attempts, not_before, last_error): O
 
 /// Actions in one class overwrite each other's effect, so a newer one
 /// replaces an older one still queued; actions in different classes commute.
+/// The exception is Trash (see [`replaces`]).
 fn class(action: &Action) -> i64 {
     match action {
         Action::Dismiss | Action::Trash | Action::Restore | Action::Junk => 0,
         Action::SetSeen(_) => 1,
         Action::SetFlagged(_) => 2,
     }
+}
+
+/// Whether queuing `action` drops an older queued action of its class.
+/// Every move replaces the message's mailboxes, but the backends also set
+/// the junk mark with a move: a put-away and a restore clear it, Junk sets
+/// it, Trash leaves it. So every move except Trash decides the whole end
+/// state and may replace an older one; Trash queues after it instead, so
+/// that "junk, then erase" leaves the message marked as junk, as sending
+/// the two one by one would.
+fn replaces(action: &Action) -> bool {
+    !matches!(action, Action::Trash)
 }
 
 fn encode(action: &Action) -> &'static str {
@@ -136,8 +148,10 @@ fn apply_one(tx: &Connection, message: MessageId, action: &Action) -> Result<Ope
     let account = AccountId(account);
     apply_local(tx, account, message, action)?;
     sync::refresh_role(tx, message)?;
-    tx.prepare_cached("DELETE FROM pending_ops WHERE account_id = ?1 AND remote_id = ?2 AND class = ?3")?
-        .execute(params![account.0, remote_id, class(action)])?;
+    if replaces(action) {
+        tx.prepare_cached("DELETE FROM pending_ops WHERE account_id = ?1 AND remote_id = ?2 AND class = ?3")?
+            .execute(params![account.0, remote_id, class(action)])?;
+    }
     tx.prepare_cached(
         "INSERT INTO pending_ops (account_id, remote_id, action, class, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -159,7 +173,8 @@ impl Store {
     ///
     /// A queued action of the same kind for the same message (a move, the
     /// seen marker, or the flag) that the server has not confirmed yet is
-    /// dropped, because the new one decides the end state. That also stops
+    /// dropped, because the new one decides the end state; except that a
+    /// move to Trash queues behind an earlier move (see `replaces`). That also stops
     /// an old action, retried late, from overtaking a newer one.
     ///
     /// While another connection holds the write lock (a sync page

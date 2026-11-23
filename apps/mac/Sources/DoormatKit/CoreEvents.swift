@@ -34,7 +34,7 @@ final class CoreEvents: Sendable {
         guard first else { return }
         worker.toMain { [self] in
             pending.withLock { $0.change = false }
-            model?.reload()
+            model?.coreChanged()
         }
     }
 

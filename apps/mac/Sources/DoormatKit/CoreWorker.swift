@@ -19,6 +19,10 @@ public protocol CoreWorker: Sendable {
     /// Runs `body` on the main actor soon, from any thread, without waiting
     /// behind core jobs (for the core's own callbacks).
     func toMain(_ body: @escaping @MainActor @Sendable () -> Void)
+
+    /// Blocks until every job submitted so far has run, at most `timeout`
+    /// (for quitting); returns false if the time ran out.
+    func waitUntilIdle(timeout: Duration) -> Bool
 }
 
 /// The worker the app uses: one serial dispatch queue at user-initiated
@@ -39,6 +43,13 @@ public final class SerialCoreWorker: CoreWorker {
                 MainActor.assumeIsolated { deliver(value) }
             }
         }
+    }
+
+    public func waitUntilIdle(timeout: Duration) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        queue.async { done.signal() }
+        let seconds = Double(timeout.components.seconds) + Double(timeout.components.attoseconds) / 1e18
+        return done.wait(timeout: .now() + seconds) == .success
     }
 
     public func toMain(_ body: @escaping @MainActor @Sendable () -> Void) {

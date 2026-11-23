@@ -100,8 +100,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Quitting never loses an action already shown as done, and never
+    /// hangs: queued core calls get up to 1.5 s to finish, stopping the sync
+    /// loop another 1.5 s (on its own thread); after that the app exits
+    /// anyway (a stuck Keychain prompt or a store still opening).
     func applicationWillTerminate(_ notification: Notification) {
-        core?.stop()
+        _ = model?.finishPendingWork(timeout: .milliseconds(1500))
+        guard let core else { return }
+        let stopped = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            core.stop()
+            stopped.signal()
+        }
+        _ = stopped.wait(timeout: .now() + 1.5)
     }
 
     /// Prints the launch time once the first list is on the panel.

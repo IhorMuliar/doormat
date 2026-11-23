@@ -207,6 +207,15 @@ pub struct Counts {
     pub junk_unseen: NativeInt,
 }
 
+/// The window's reload in one read: the catch-up rows and the counts from
+/// the same snapshot, so a count can never disagree with the rows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct CatchUp {
+    /// The inbox newest first, then the unseen junk newest first.
+    pub rows: Vec<MailRow>,
+    pub counts: Counts,
+}
+
 /// How the sync is doing.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct SyncState {
@@ -339,6 +348,13 @@ impl MailCore {
     /// yet, newest first, both read from one snapshot. `limit` caps each of
     /// the two parts, so junk always shows however full the inbox is.
     pub fn catch_up(&self, limit: NativeInt) -> Result<Vec<MailRow>, MailError> {
+        Ok(self.catch_up_snapshot(limit)?.rows)
+    }
+
+    /// [`catch_up`](MailCore::catch_up) and [`counts`](MailCore::counts)
+    /// read in one transaction: what the window should call to reload, so
+    /// a commit between two calls cannot show a row beside a count of zero.
+    pub fn catch_up_snapshot(&self, limit: NativeInt) -> Result<CatchUp, MailError> {
         let limit = u32::try_from(limit.0.max(0)).unwrap_or(u32::MAX);
         let list = self.local.catch_up(limit)?;
         let address = |id: i64| {
@@ -348,12 +364,19 @@ impl MailCore {
                 .map(|(_, address)| address.clone())
                 .unwrap_or_default()
         };
-        Ok(list
+        let rows = list
             .inbox
             .iter()
             .chain(&list.unseen_junk)
             .map(|m| row(m.clone(), address(m.account_id)))
-            .collect())
+            .collect();
+        Ok(CatchUp {
+            rows,
+            counts: Counts {
+                inbox: NativeInt::of(list.inbox_count),
+                junk_unseen: NativeInt::of(list.unseen_junk_count),
+            },
+        })
     }
 
     /// How many messages are in the inbox, and how much junk is unseen,

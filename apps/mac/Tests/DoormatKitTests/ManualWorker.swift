@@ -25,6 +25,9 @@ final class ManualWorker: CoreWorker {
         }
     }
 
+    /// Idle when no job is held (this worker runs jobs only when told).
+    func waitUntilIdle(timeout: Duration) -> Bool { pending == 0 }
+
     /// Runs the oldest job and delivers its result. Returns false when idle.
     @MainActor @discardableResult
     func step() -> Bool {

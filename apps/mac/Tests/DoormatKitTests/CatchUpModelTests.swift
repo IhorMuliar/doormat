@@ -1,6 +1,14 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import DoormatKit
+
+/// A clock the tests move by hand.
+final class TestClock: Sendable {
+    private let seconds = Mutex<TimeInterval>(1000)
+    var now: TimeInterval { seconds.withLock { $0 } }
+    func advance(_ by: TimeInterval) { seconds.withLock { $0 += by } }
+}
 
 /// The list model against the fake core, with every core call run by hand.
 ///
@@ -13,11 +21,13 @@ struct CatchUpModelTests {
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     let core: FakeMailCore
     let worker = ManualWorker()
+    let clock = TestClock()
     let model: CatchUpModel
 
     init() {
         core = FakeMailCore(sample: .standard, now: now)
-        model = CatchUpModel(core: core, worker: worker, toastDuration: .seconds(3600))
+        let clock = self.clock
+        model = CatchUpModel(core: core, worker: worker, toastDuration: .seconds(3600), now: { clock.now })
         model.start()
         worker.drain()
     }
@@ -249,6 +259,7 @@ struct CatchUpModelTests {
 
     @Test func takeBackRemembersTenActionsAtMost() {
         for _ in 0..<12 { model.handle(.putAway) }
+        worker.drain()
         #expect(model.undoDepth == 10)
         for _ in 0..<10 { #expect(model.handle(.takeBack)) }
         #expect(!model.handle(.takeBack))
@@ -291,6 +302,144 @@ struct CatchUpModelTests {
         model.reload()
         worker.drain()
         #expect(model.selectedID == 4)
+    }
+
+    // MARK: Review fixes (f0bdd5e)
+
+    @Test func destructiveKeysWaitAfterASyncMovedTheSelection() {
+        select(3)
+        core.vanish(3)
+        model.reload()
+        worker.drain()
+        #expect(model.selectedID == 4)
+        // The owner never saw 4 highlighted: ⌫, ⇧⌫ and i do nothing yet.
+        #expect(model.destructiveKeysHeld)
+        #expect(!model.handle(.putAway))
+        #expect(!model.handle(.erase))
+        #expect(ids.contains(4))
+        // Shown, but not for long enough.
+        model.selectionShown(4)
+        clock.advance(0.2)
+        #expect(!model.handle(.putAway))
+        clock.advance(0.3)
+        #expect(model.handle(.putAway))
+        #expect(!ids.contains(4))
+    }
+
+    @Test func destructiveKeysWaitUntilTheListHasShownTheSelection() {
+        select(3)
+        core.vanish(3)
+        model.reload()
+        worker.drain()
+        clock.advance(5)
+        #expect(!model.handle(.putAway), "the table has not shown 4 yet")
+        model.selectionShown(4)
+        #expect(model.handle(.putAway))
+    }
+
+    @Test func movingTheSelectionYourselfEndsTheWait() {
+        select(3)
+        core.vanish(3)
+        model.reload()
+        worker.drain()
+        #expect(model.handle(.next))
+        #expect(model.handle(.escape) == false)
+        #expect(model.handle(.putAway))
+    }
+
+    @Test func newMailInAnEmptyListIsNotDeletedBlind() {
+        for _ in 0..<14 { model.handle(.putAway) }
+        worker.drain()
+        #expect(model.rows.isEmpty)
+        core.deliver(Sample.incoming[0], receivedAt: now)
+        model.reload()
+        worker.drain()
+        #expect(model.rows.count == 1)
+        #expect(!model.handle(.putAway))
+    }
+
+    @Test func theFirstListIsNotHeld() {
+        #expect(!model.destructiveKeysHeld)
+        #expect(model.handle(.putAway))
+    }
+
+    @Test func aTakeBackOfARefusedActionNeverRuns() {
+        select(10)
+        core.refuseNext = true
+        model.handle(.rescue)            // refused by the core when it runs
+        model.handle(.takeBack)          // queued before the refusal is known
+        worker.drain()
+        // The inverse (.junk) must not have run after the failed restore.
+        #expect(!core.applied.contains(.junk))
+        #expect(core.snapshot(of: 10)?.place == .junk)
+        #expect(model.row(id: 10)?.place == .junk)
+    }
+
+    @Test func takingBackARescueThatWasReadRestoresItUnseen() {
+        select(10)
+        model.handle(.rescue)
+        model.handle(.toggleOpen)        // read on the mat: marked seen
+        worker.drain()
+        #expect(core.snapshot(of: 10)?.seen == true)
+        model.handle(.takeBack)
+        worker.drain()
+        #expect(core.snapshot(of: 10)?.place == .junk)
+        #expect(core.snapshot(of: 10)?.seen == false)
+        model.reload()
+        worker.drain()
+        #expect(ids.contains(10), "unseen junk stays in the list")
+    }
+
+    @Test func aRefusedTakeBackPutsItsEntryBack() {
+        model.handle(.putAway)
+        worker.drain()
+        #expect(model.undoDepth == 1)
+        core.refuseNext = true
+        model.handle(.takeBack)
+        #expect(model.undoDepth == 0)
+        worker.drain()
+        #expect(model.undoDepth == 1)
+        #expect(model.toast?.text.hasPrefix("Not taken back") == true)
+        #expect(!ids.contains(1), "the reload shows it is still put away")
+        model.handle(.takeBack)
+        worker.drain()
+        #expect(core.snapshot(of: 1)?.place == .inbox)
+    }
+
+    @Test func aNewActionDoesNotPushOutTheOldestUntilItWentThrough() {
+        for _ in 0..<10 { model.handle(.putAway) }
+        worker.drain()
+        #expect(model.undoDepth == 10)
+        core.refuseNext = true
+        model.handle(.putAway)           // row 11, refused
+        worker.drain()
+        #expect(model.undoDepth == 10)
+        for _ in 0..<10 { model.handle(.takeBack) }
+        worker.drain()
+        // The oldest action (row 1 put away) was still there to take back.
+        #expect(core.snapshot(of: 1)?.place == .inbox)
+    }
+
+    @Test func aCoreChangeRefreshesTheOpenLetter() {
+        model.handle(.toggleOpen)
+        worker.drain()
+        core.rewrite(1, text: "Rewritten by a newer converter.")
+        CoreEvents(model: model, worker: worker).changed()
+        worker.drain()
+        guard case .loaded(let letter) = model.letter else {
+            Issue.record("no letter: \(String(describing: model.letter))")
+            return
+        }
+        #expect(letter.text == "Rewritten by a newer converter.")
+        #expect(model.openID == 1)
+    }
+
+    @Test func reloadsReadOneSnapshot() {
+        let before = core.snapshots
+        model.reload()
+        worker.drain()
+        #expect(core.snapshots == before + 1)
+        #expect(model.counts == Counts(inbox: 9, junkUnseen: 5))
     }
 
     @Test func aReloadReadBeforeALocalActionIsDiscarded() {
@@ -376,6 +525,40 @@ struct CatchUpModelTests {
         model.handle(.takeBack)
         #expect(model.rows.count == 1)
         #expect(model.selectedID == model.rows.first?.id)
+    }
+}
+
+/// The quit-time wait for queued core calls.
+struct SerialCoreWorkerTests {
+    @Test func waitsForQueuedWorkAndGivesUpAtTheDeadline() {
+        let worker = SerialCoreWorker()
+        let done = Mutex(false)
+        worker.submit({ Thread.sleep(forTimeInterval: 0.2); done.withLock { $0 = true } }, deliver: { _ in })
+        #expect(worker.waitUntilIdle(timeout: .seconds(2)))
+        #expect(done.withLock { $0 })
+        worker.submit({ Thread.sleep(forTimeInterval: 2) }, deliver: { _ in })
+        let started = Date()
+        #expect(!worker.waitUntilIdle(timeout: .milliseconds(100)))
+        #expect(Date().timeIntervalSince(started) < 1)
+    }
+}
+
+/// The hotkey preference checks.
+struct HotKeyPreferenceTests {
+    @Test func missingValuesGiveTheDefault() {
+        #expect(HotKeyPreference.from(keyCode: nil, modifiers: nil) == .standard)
+    }
+
+    @Test func badValuesGiveTheDefaultInsteadOfTrapping() {
+        for (code, mods) in [(-1, 0x1800), (46, -4096), (500, 0x1800), (46, 0), (46, 0x10_0000), (Int.max, Int.min)] as [(Int, Int)] {
+            #expect(HotKeyPreference.from(keyCode: code, modifiers: mods) == .standard, "\(code) \(mods)")
+        }
+        #expect(HotKeyPreference.from(keyCode: "M", modifiers: 0x1800) == .standard)
+    }
+
+    @Test func goodValuesAreKept() {
+        #expect(HotKeyPreference.from(keyCode: 49, modifiers: 0x100 | 0x200) == HotKeyPreference(keyCode: 49, modifiers: 0x300))
+        #expect(HotKeyPreference.from(keyCode: NSNumber(value: 0), modifiers: nil) == HotKeyPreference(keyCode: 0, modifiers: 0x1800))
     }
 }
 

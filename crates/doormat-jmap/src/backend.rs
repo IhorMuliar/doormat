@@ -528,16 +528,17 @@ impl JmapBackend {
                 Role::Junk => ids
                     .junk
                     .as_ref()
-                    .ok_or_else(|| BackendError::Config("the account has no junk mailbox".into()))?,
+                    .ok_or_else(|| BackendError::Refused("the account has no junk mailbox".into()))?,
                 _ => &ids.inbox,
             };
             let mut p = json!({ "mailboxIds": { mailbox.clone(): true } });
+            // The junk mark, defined once for every move so that a queue
+            // whose moves were coalesced ends exactly as the moves sent one
+            // by one: a put-away or a restore says "not junk" (dropping the
+            // marker Stalwart set on delivery), Junk says "junk" (with no
+            // contrary verdict left beside it), Trash leaves it as it is.
             match role {
-                // Back from Junk: drop the junk marker Stalwart set on
-                // delivery, so other clients stop showing it as spam.
-                Role::Inbox => p["keywords/$junk"] = Value::Null,
-                // Into Junk: the marker a client sets to report spam, and
-                // no contrary verdict left beside it.
+                Role::Inbox | Role::Archive => p["keywords/$junk"] = Value::Null,
                 Role::Junk => {
                     p["keywords/$junk"] = json!(true);
                     p["keywords/$notjunk"] = Value::Null;

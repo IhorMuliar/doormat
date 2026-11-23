@@ -404,10 +404,16 @@ fn log(detail: &str) {
     eprintln!("doormat-sync: {detail}");
 }
 
-/// The state's error: every part that is set, joined with " · ".
+/// The state's error: every distinct caption among the parts, joined with
+/// " · ".
 fn join(parts: [&Option<String>; 3]) -> Option<String> {
-    let parts: Vec<&str> = parts.iter().filter_map(|p| p.as_deref()).collect();
-    (!parts.is_empty()).then(|| parts.join(" · "))
+    let mut out: Vec<&str> = Vec::new();
+    for c in parts.iter().filter_map(|p| p.as_deref()).flat_map(|p| p.split(" · ")) {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    (!out.is_empty()).then(|| out.join(" · "))
 }
 
 /// The loop's thread.
@@ -424,9 +430,9 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
     // What the last pass, and the last flush since it, said was wrong.
     let mut pass_error: Option<String> = None;
     let mut flush_error: Option<String> = None;
-    // Commits by other connections up to now are already in what the
-    // window will read first.
-    let _ = syncer.note_window_reloading();
+    // Commits by other connections up to now are in what the window's
+    // first read will show.
+    let _ = syncer.foreign_change();
     while let Some(job) = next_job(shared, next_pass, blocked_until) {
         blocked_until = None;
         report.busy(true);
@@ -460,8 +466,9 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
         // and another process may have written meanwhile.
         changed |= syncer.take_list_changes().unwrap_or(false);
         if changed {
+            // The window reloads; other processes' commits stay unexamined
+            // until the next job compares them with what it then read.
             report.changed();
-            let _ = syncer.note_window_reloading();
         } else if syncer.foreign_change().unwrap_or(false) {
             report.changed();
         }
@@ -508,6 +515,12 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
                     if pass_error.is_some() {
                         failed_passes += 1;
                         next_pass = after(now, options.backoff(failed_passes));
+                        // An account may have failed before its push (a
+                        // Keychain hiccup): the send request stays, tried
+                        // once more as a flush.
+                        if syncer.pending_actions().unwrap_or(1) > 0 {
+                            lock(&shared.wake).flush = true;
+                        }
                     } else {
                         failed_passes = 0;
                         flush_error = None;
@@ -519,14 +532,25 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
         }
         // Actions the server has not taken yet are part of the state, and a
         // pass that leaves any is not a clean success.
-        let pending = syncer.pending_actions().unwrap_or(0);
-        let notice = (pending > 0).then(|| unsent(pending));
+        // A count that cannot be read is not zero: no success claimed.
+        let pending = match syncer.pending_actions() {
+            Ok(n) => Some(n),
+            Err(e) => {
+                log(&format!("reading the queued actions: {e}"));
+                None
+            }
+        };
+        let notice = match pending {
+            Some(0) => None,
+            Some(n) => Some(unsent(n)),
+            None => Some(caption(ErrorKind::Storage, "")),
+        };
         let mut state = SyncState {
             busy: false,
             error: join([&pass_error, &flush_error, &notice]),
             ..report.state.clone()
         };
-        if job == Job::Pass && pass_error.is_none() && pending == 0 {
+        if job == Job::Pass && pass_error.is_none() && pending == Some(0) {
             state.last_success = Some(SystemTime::now());
         }
         report.set(state);
@@ -580,5 +604,7 @@ mod tests {
         let n = Some(unsent(2));
         assert_eq!(join([&off, &None, &n]).as_deref(), Some("Offline · 2 actions not sent yet"));
         assert_eq!(join([&None, &None, &None]), None);
+        let store = Some("Local storage problem".to_owned());
+        assert_eq!(join([&store, &off, &store]).as_deref(), Some("Local storage problem · Offline"));
     }
 }

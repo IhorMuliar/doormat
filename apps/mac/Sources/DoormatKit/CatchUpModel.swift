@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import Synchronization
 
 /// The catch-up list: mail on the mat newest first, then unseen junk, with one
 /// selected row, at most one row opened in place, the take-back stack and the
@@ -14,6 +15,9 @@ import Observation
 ///
 /// Selection is held by message id, never by position, so a background reload
 /// that inserts new mail above keeps the same letter under the next key press.
+/// When a reload does change which letter is selected (the selected one was
+/// removed by a sync), destructive keys are held for a moment and until the
+/// list has shown the new selection: every delete is a look at that row.
 @MainActor
 @Observable
 public final class CatchUpModel {
@@ -41,6 +45,8 @@ public final class CatchUpModel {
 
     /// How many actions Z can take back, oldest dropped first.
     public static let undoLimit = 10
+    /// How long ⌫, ⇧⌫ and i are held after a reload moved the selection.
+    public static let selectionGrace: TimeInterval = 0.4
 
     // MARK: State the views draw
 
@@ -76,14 +82,18 @@ public final class CatchUpModel {
     // MARK: Private
 
     /// What an entry on the take-back stack undoes; the entry keeps the row
-    /// as it was before, place included.
+    /// as it was before, place and seen state included, and the outcome of
+    /// the action it undoes, which its inverse waits for.
     private enum UndoKind { case putAway, erase, junkSeen, rescue }
-    private struct UndoEntry { let token: Int; let row: MailRow; let kind: UndoKind }
+    private struct UndoEntry { let token: Int; let row: MailRow; let kind: UndoKind; let outcome: ActionOutcome }
+    /// How a queued core call ended, as the model hears of it.
+    private enum Sent: Sendable { case done, failed(String), skipped }
 
     private let core: any MailCore
     private let worker: any CoreWorker
     private let limit: Int
     private let toastDuration: Duration
+    private let now: @Sendable () -> TimeInterval
     @ObservationIgnored private var undoStack: [UndoEntry] = []
     @ObservationIgnored private var undoTokens = 0
     /// True once a list has come from the core.
@@ -97,18 +107,28 @@ public final class CatchUpModel {
     @ObservationIgnored private var lettersLoading: Set<Int64> = []
     @ObservationIgnored private var toastSerial = 0
     @ObservationIgnored private var toastTask: Task<Void, Never>?
+    /// Destructive keys are held until this time (see `selectionGrace`).
+    @ObservationIgnored private var heldUntil: TimeInterval = 0
+    /// A selection a reload chose that the list has not shown yet.
+    @ObservationIgnored private var selectionAwaitingDisplay: Int64?
+    /// Bumped when the core says letters may have changed; a letter read
+    /// under an older epoch is not cached.
+    @ObservationIgnored private var letterEpoch = 0
 
     /// - Parameters:
     ///   - limit: the most rows asked of the core.
     ///   - toastDuration: how long the toast and its "Take back" stay.
+    ///   - now: a monotonic clock in seconds (tests pass their own).
     public init(
         core: any MailCore, worker: any CoreWorker = SerialCoreWorker(),
-        limit: Int = 500, toastDuration: Duration = .seconds(10)
+        limit: Int = 500, toastDuration: Duration = .seconds(10),
+        now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.core = core
         self.worker = worker
         self.limit = limit
         self.toastDuration = toastDuration
+        self.now = now
     }
 
     // MARK: Derived
@@ -118,6 +138,33 @@ public final class CatchUpModel {
     public var selectedRow: MailRow? { selectedID.flatMap(row(id:)) }
     /// How many actions Z would take back now.
     public var undoDepth: Int { undoStack.count }
+    /// ⌫, ⇧⌫ and i do nothing now: a reload just moved the selection.
+    public var destructiveKeysHeld: Bool { selectionAwaitingDisplay != nil || now() < heldUntil }
+
+    /// The list has shown `id` as the selection (called by the table after
+    /// applying it, in the same pass that commits the frame).
+    public func selectionShown(_ id: Int64?) {
+        if selectionAwaitingDisplay == id { selectionAwaitingDisplay = nil }
+    }
+
+    /// Waits, at most `timeout`, until every queued core call has run, so an
+    /// action already shown as done reaches the core before the app quits.
+    /// Returns false if the time ran out.
+    public func finishPendingWork(timeout: Duration) -> Bool {
+        worker.waitUntilIdle(timeout: timeout)
+    }
+
+    /// The core changed something the window shows: a reconvert can change
+    /// a letter's text or links, so cached letters are dropped and the open
+    /// one is read again (it stays on screen until the new one arrives).
+    func coreChanged() {
+        letters = LetterCache(capacity: 32)
+        lettersLoading = []
+        letterEpoch += 1
+        if let id = openID { loadLetter(id) }
+        if let id = selectedID, id != openID { loadLetter(id) }
+        reload()
+    }
 
     public func row(id: Int64) -> MailRow? {
         rows.first { $0.id == id }
@@ -150,8 +197,8 @@ public final class CatchUpModel {
         let asked = version
         let core = self.core
         let limit = self.limit
-        worker.submit({ () -> Result<([MailRow], Counts), any Error> in
-            Result { (try core.catchUp(limit: limit), try core.counts()) }
+        worker.submit({ () -> Result<CatchUp, any Error> in
+            Result { try core.catchUpSnapshot(limit: limit) }
         }) { [weak self] result in
             guard let self else { return }
             self.reloading = false
@@ -160,10 +207,10 @@ public final class CatchUpModel {
                 return
             }
             switch result {
-            case .success(let (rows, counts)):
+            case .success(let snapshot):
                 self.listedOnce = true
                 if self.listProblem != nil { self.listProblem = nil }
-                self.applyList(rows, counts: counts)
+                self.applyList(snapshot.rows, counts: snapshot.counts)
             case .failure(let error):
                 let problem = Self.describe(error)
                 if self.listedOnce {
@@ -187,9 +234,9 @@ public final class CatchUpModel {
         case .next: return moveSelection(by: 1)
         case .previous: return moveSelection(by: -1)
         case .toggleOpen: return toggleOpen()
-        case .putAway: return putAwaySelected()
-        case .erase: return eraseSelected()
-        case .rescue: return rescueSelected()
+        case .putAway: return !destructiveKeysHeld && putAwaySelected()
+        case .erase: return !destructiveKeysHeld && eraseSelected()
+        case .rescue: return !destructiveKeysHeld && rescueSelected()
         case .takeBack: return takeBack()
         case .escape:
             guard openID != nil else { return false }
@@ -202,6 +249,7 @@ public final class CatchUpModel {
     /// open one (the prototype's behaviour).
     public func click(_ id: Int64) {
         guard row(id: id) != nil else { return }
+        releaseHold()
         if openID == id {
             close()
         } else {
@@ -223,8 +271,15 @@ public final class CatchUpModel {
         let target = current.map { min(max($0 + step, 0), rows.count - 1) } ?? 0
         close()
         guard target != current else { return false }
+        releaseHold()
         select(rows[target].id)
         return true
+    }
+
+    /// The owner chose the selection themselves: nothing to hold.
+    private func releaseHold() {
+        heldUntil = 0
+        selectionAwaitingDisplay = nil
     }
 
     private func toggleOpen() -> Bool {
@@ -267,13 +322,14 @@ public final class CatchUpModel {
     private func loadLetter(_ id: Int64) {
         guard lettersLoading.insert(id).inserted else { return }
         let core = self.core
+        let epoch = letterEpoch
         worker.submit({ Result { try core.letter(id: id) } }) { [weak self] result in
-            guard let self else { return }
+            guard let self, epoch == self.letterEpoch else { return }
             self.lettersLoading.remove(id)
             switch result {
             case .success(let letter):
                 self.letters[id] = letter
-                if self.openID == id { self.letter = .loaded(letter) }
+                if self.openID == id, self.letter != .loaded(letter) { self.letter = .loaded(letter) }
             case .failure(let error):
                 if self.openID == id { self.letter = .failed(Self.describe(error)) }
             }
@@ -287,14 +343,12 @@ public final class CatchUpModel {
         if row.place == .junk {
             remove(row)
             counts.junkUnseen = max(0, counts.junkUnseen - 1)
-            let token = push(row, .junkSeen)
-            send(.setSeen(true), row.ids, undo: token)
+            perform(.setSeen(true), on: row, undo: .junkSeen)
             showToast("Junk left to go by itself.", canTakeBack: true)
         } else {
             remove(row)
             counts.inbox = max(0, counts.inbox - 1)
-            let token = push(row, .putAway)
-            send(.putAway, row.ids, undo: token)
+            perform(.putAway, on: row, undo: .putAway)
             showToast("Put away. Search finds it.", canTakeBack: true)
         }
         statusChanged()
@@ -311,8 +365,7 @@ public final class CatchUpModel {
         } else {
             counts.inbox = max(0, counts.inbox - 1)
         }
-        let token = push(row, .erase)
-        send(.erase, row.ids, undo: token)
+        perform(.erase, on: row, undo: .erase)
         showToast("Erased for good.", canTakeBack: true)
         statusChanged()
         return true
@@ -332,20 +385,24 @@ public final class CatchUpModel {
         counts.inbox += 1
         close()
         select(row.id)
-        let token = push(junk, .rescue)
-        send(.restore, row.ids, undo: token)
+        perform(.restore, on: junk, undo: .rescue)
         showToast("Back on the mat.", canTakeBack: true)
         statusChanged()
         return true
     }
 
-    /// Puts the row back as it was before the last action, in its section,
-    /// and tells the core the reverse action.
+    /// Puts the row back as it was before the last action, in its section
+    /// and with its seen state, and tells the core the reverse. The reverse
+    /// runs only if the action itself went through (the worker is serial, so
+    /// it knows by then); if the reverse is refused, the entry goes back on
+    /// the stack.
     private func takeBack() -> Bool {
         guard let entry = undoStack.popLast() else { return false }
         let row = entry.row
+        var seenNow = row.seen
         if let current = self.row(id: row.id) {
             // Still listed (a rescue on the mat): take it out of where it is now.
+            seenNow = current.seen
             rows.removeAll { $0.id == row.id }
             if current.place == .junk { counts.junkUnseen = max(0, counts.junkUnseen - 1) } else { counts.inbox = max(0, counts.inbox - 1) }
         }
@@ -354,11 +411,22 @@ public final class CatchUpModel {
         if row.place == .junk { counts.junkUnseen += 1 } else { counts.inbox += 1 }
         close()
         select(row.id)
-        switch entry.kind {
-        case .putAway: send(.restore, row.ids)
-        case .erase: send(row.place == .junk ? .junk : .restore, row.ids)
-        case .junkSeen: send(.setSeen(false), row.ids)
-        case .rescue: send(.junk, row.ids)
+        let inverse: MailAction = switch entry.kind {
+        case .putAway: .restore
+        case .erase: row.place == .junk ? .junk : .restore
+        case .junkSeen: .setSeen(false)
+        case .rescue: .junk
+        }
+        send(inverse, row.ids, onlyIf: entry.outcome) { [weak self] sent in
+            guard let self, case .failed(let why) = sent else { return }
+            self.undoStack.append(entry)
+            self.showToast("Not taken back: \(why)", canTakeBack: false)
+            self.reload()
+        }
+        // Opened while it was away (a rescued letter read on the mat): it
+        // goes back unseen too, or unseen junk would leave the list.
+        if seenNow != row.seen, entry.kind != .junkSeen {
+            send(.setSeen(row.seen), row.ids, onlyIf: entry.outcome) { _ in }
         }
         showToast("Taken back.", canTakeBack: false)
         statusChanged()
@@ -399,16 +467,35 @@ public final class CatchUpModel {
         rows.insert(row, at: at)
     }
 
-    /// Remembers how to take an action back; returns the entry's token, so
-    /// a refused action can drop its entry again.
-    private func push(_ row: MailRow, _ kind: UndoKind) -> Int {
+    /// Queues an undoable action: remembers how to take it back, and once
+    /// the core has taken it, trims the stack to its limit (a new action
+    /// never pushes out an older one before it has gone through). If the
+    /// core refuses it, its entry is dropped, the list is read again (which
+    /// puts the row back where it really is) and the toast says why.
+    private func perform(_ action: MailAction, on row: MailRow, undo kind: UndoKind) {
         undoTokens += 1
-        undoStack.append(UndoEntry(token: undoTokens, row: row, kind: kind))
-        if undoStack.count > Self.undoLimit { undoStack.removeFirst(undoStack.count - Self.undoLimit) }
-        return undoTokens
+        let entry = UndoEntry(token: undoTokens, row: row, kind: kind, outcome: ActionOutcome())
+        undoStack.append(entry)
+        send(action, row.ids, records: entry.outcome) { [weak self] sent in
+            guard let self else { return }
+            switch sent {
+            case .done:
+                if self.undoStack.count > Self.undoLimit {
+                    self.undoStack.removeFirst(self.undoStack.count - Self.undoLimit)
+                }
+            case .failed(let why):
+                self.undoStack.removeAll { $0.token == entry.token }
+                self.showToast("Not done: \(why)", canTakeBack: false)
+                self.reload()
+            case .skipped:
+                break
+            }
+        }
     }
 
     private func applyList(_ newRows: [MailRow], counts newCounts: Counts) {
+        let before = selectedID
+        let shownBefore = hasLoaded
         let oldIndex = selectedID.flatMap(index(of:))
         if newRows != rows { rows = newRows }
         if loadProblem != nil { loadProblem = nil }
@@ -419,6 +506,13 @@ public final class CatchUpModel {
             select(rows.isEmpty ? nil : rows[min(oldIndex ?? 0, rows.count - 1)].id)
         }
         if let id = openID, index(of: id) == nil { close() }
+        if selectedID != before, selectedID != nil, shownBefore {
+            // The sync moved the selection, not the owner (or put one into a
+            // list that was empty): hold the keys that act on it until it has
+            // been on screen for a moment. Not on the very first list.
+            heldUntil = now() + Self.selectionGrace
+            selectionAwaitingDisplay = selectedID
+        }
         if newCounts != counts {
             counts = newCounts
             statusChanged()
@@ -436,25 +530,33 @@ public final class CatchUpModel {
         onStatusChange?(counts, syncState)
     }
 
-    /// Queues an action for the core. If the core refuses it, the screen
-    /// must not go on showing it as done: its take-back entry is dropped, the
-    /// list is read again (which puts the row back where it really is), and
-    /// the toast says what went wrong.
-    private func send(_ action: MailAction, _ ids: [Int64], undo token: Int? = nil) {
+    /// Queues a core call. `records` is told how it ended; with `onlyIf`
+    /// it runs only if that earlier action went through. Without a
+    /// `completion`, a refusal reads the list again and says so.
+    private func send(
+        _ action: MailAction, _ ids: [Int64], records outcome: ActionOutcome? = nil,
+        onlyIf prior: ActionOutcome? = nil, completion: (@MainActor @Sendable (Sent) -> Void)? = nil
+    ) {
         let core = self.core
-        worker.submit({ () -> String? in
-            do {
-                try core.apply(action, to: ids)
-                return nil
-            } catch {
-                return Self.describe(error)
-            }
-        }) { [weak self] failure in
-            guard let self, let failure else { return }
-            if let token { self.undoStack.removeAll { $0.token == token } }
-            self.showToast("Not done: \(failure)", canTakeBack: false)
+        let defaultCompletion: @MainActor @Sendable (Sent) -> Void = { [weak self] sent in
+            guard let self, case .failed(let why) = sent else { return }
+            self.showToast("Not done: \(why)", canTakeBack: false)
             self.reload()
         }
+        worker.submit({ () -> Sent in
+            if let prior, prior.succeeded != true {
+                outcome?.record(false)
+                return .skipped
+            }
+            do {
+                try core.apply(action, to: ids)
+                outcome?.record(true)
+                return .done
+            } catch {
+                outcome?.record(false)
+                return .failed(Self.describe(error))
+            }
+        }, deliver: completion ?? defaultCompletion)
     }
 
     private func showToast(_ text: String, canTakeBack: Bool) {
@@ -474,6 +576,17 @@ public final class CatchUpModel {
         if let error = error as? LocalizedError, let text = error.errorDescription { return text }
         return String(describing: error)
     }
+}
+
+/// Whether a queued action went through, written on the worker thread when
+/// it has run, so the inverse queued behind it can tell.
+final class ActionOutcome: Sendable {
+    private let result = Mutex<Bool?>(nil)
+
+    func record(_ succeeded: Bool) { result.withLock { $0 = succeeded } }
+
+    /// Nil until the action has run.
+    var succeeded: Bool? { result.withLock { $0 } }
 }
 
 /// The last few letters read from the core, so opening the selected row

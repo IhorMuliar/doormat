@@ -349,15 +349,18 @@ impl<'a, B: Backend> AccountSync<'a, B> {
     ///   nothing it is gone, and the message is removed locally with its
     ///   queued actions. If the server still returns it, the action is
     ///   retried later.
-    /// - `Network`: that action is rescheduled with backoff and the rest of
-    ///   its message's actions wait for the next push; other messages'
-    ///   actions are still sent. Two unanswered in a row (with no answer of
-    ///   any kind, a refusal included, in between) stop the push with the
-    ///   error: the server is out of reach.
+    /// - Whenever an action is rescheduled, the rest of its message's actions
+    ///   wait for the next push, so a message's actions reach the server in
+    ///   the order they were taken; other messages' actions are still sent.
+    /// - `Network`: that action is rescheduled with backoff. Two unanswered
+    ///   in a row (with no answer of any kind, a refusal included, in
+    ///   between) stop the push with the error: the server is out of reach.
     /// - `RateLimited`: rescheduled, and the push stops at once.
-    /// - `Auth` or `Config`: the push stops and the action stays as it was;
-    ///   only the owner can fix that.
-    /// - Anything else (the server refused this one action): rescheduled.
+    /// - `Auth` or `Config` (the account's credentials or set-up): the push
+    ///   stops and the action stays as it was; only the owner can fix that.
+    /// - Anything else (`Refused`, `Protocol`: this one action could not be
+    ///   carried out): rescheduled, and the rest of the queue and the pass
+    ///   go on.
     ///
     /// An action is never given up on: its effect stays on screen and it is
     /// retried until the server takes it, with the last error kept for
@@ -394,6 +397,7 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                 Ok(Sent::Refused(why)) => {
                     self.defer(&op, &why)?;
                     report.actions_deferred += 1;
+                    waiting.insert(op.remote_id.clone());
                     unanswered = 0;
                 }
                 Err(e @ BackendError::Network(_)) => {
@@ -415,6 +419,7 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                 Err(e) => {
                     self.defer(&op, &e.to_string())?;
                     report.actions_deferred += 1;
+                    waiting.insert(op.remote_id.clone());
                     unanswered = 0;
                 }
             }

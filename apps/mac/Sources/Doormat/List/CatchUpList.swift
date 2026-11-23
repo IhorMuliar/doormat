@@ -39,6 +39,9 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     let scrollView = NSScrollView()
     let table = ClickTable()
     var click: (Int64) -> Void = { _ in }
+    /// Told the selection it has just put on screen (the model holds
+    /// destructive keys until a selection a reload chose has been shown).
+    var shown: (Int64?) -> Void = { _ in }
     private var items: [Item] = []
     /// The open letter's cell, kept: there is at most one, and its height
     /// is measured on the same text system that draws it.
@@ -103,6 +106,10 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
             let changed = IndexSet(next.indices.filter { kept.contains(next[$0].key) && oldByKey[next[$0].key] != next[$0] })
             if !changed.isEmpty { table.reloadData(forRowIndexes: changed, columnIndexes: [0]) }
             table.endUpdates()
+            // A letter whose text arrived in this same update would keep its
+            // loading height unless told.
+            let letters = IndexSet(changed.filter { if case .letter = next[$0] { true } else { false } })
+            if !letters.isEmpty { table.noteHeightOfRows(withIndexesChanged: letters) }
         }
         select(selectedID, open: openID)
     }
@@ -110,6 +117,7 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     private func select(_ id: Int64?, open: Int64?) {
         guard let id, let index = items.firstIndex(where: { $0.key == .row(id) }) else {
             if !table.selectedRowIndexes.isEmpty { table.deselectAll(nil) }
+            shown(nil)
             return
         }
         if table.selectedRowIndexes != [index] {
@@ -117,6 +125,7 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         }
         if open == id, index + 1 < items.count { table.scrollRowToVisible(index + 1) }
         table.scrollRowToVisible(index)
+        shown(id)
     }
 
     private func clicked(_ index: Int) {

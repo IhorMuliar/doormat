@@ -77,6 +77,9 @@ fn catch_up_counts_letter_and_actions() {
 
     let counts = core.counts().unwrap();
     assert_eq!((counts.inbox, counts.junk_unseen), (NativeInt(3), NativeInt(2)));
+    let snap = core.catch_up_snapshot(NativeInt(1)).unwrap();
+    assert_eq!(snap.rows.len(), 2, "the limit caps each part");
+    assert_eq!(snap.counts, counts, "the counts are of the whole lists, from the same read");
 
     let letter = core.letter(rows[0].id).unwrap();
     assert_eq!(letter.text, "Track your parcel");

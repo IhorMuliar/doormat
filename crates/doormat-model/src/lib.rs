@@ -206,9 +206,15 @@ pub enum BackendError {
     #[error("protocol: {0}")]
     Protocol(String),
     /// The account is set up wrongly on our side, e.g. a server address that
-    /// is not a URL. Retrying will not help.
+    /// is not a URL. Retrying will not help. For the whole account only: a
+    /// problem with one action is [`Refused`](BackendError::Refused).
     #[error("configuration: {0}")]
     Config(String),
+    /// This one action cannot be carried out for this message (the account
+    /// has no mailbox it needs, the server refused the change). The rest of
+    /// the account is fine: the action is retried later and the others go.
+    #[error("refused: {0}")]
+    Refused(String),
 }
 
 pub type BackendResult<T> = Result<T, BackendError>;
