@@ -136,6 +136,15 @@ message was sent to; a new email requires choosing the sender first, with
 any address on the owner's domain typed on the spot. The one useful thing in
 a machine-sent email (code, tracking link, file) is shown on its row.
 
+## Visual design (not done yet)
+
+Only the interaction model has been designed. The prototype is a wireframe
+on purpose: its fonts, colours and spacing are placeholders, not the look.
+The visual design (type, spacing, colour, motion, the app icon) is a
+separate pass, done on the real Mac window with real mail once the list
+works, and before the client becomes the daily driver. The requirement for
+it is "clean".
+
 ## Design questions (answered by testing prototypes)
 
 1. **Layout for inbox, the two kept lists and spam.** Columns side by side,
