@@ -154,8 +154,13 @@ it is "clean".
 2. **Threads:** one row per conversation, or one row per message.
 3. **Spam outcomes on screen:** unsubscribe (known sender), not spam with the
    reason, or real spam left to expire.
-4. **The notification view:** what the single-message window looks like and
-   which buttons the banner itself carries (delete, dismiss, copy code).
+4. **The notification view:** built, not yet judged by the owner on screen.
+   A banner carries one button, because macOS folds two or more under an
+   "Options" menu: "Copy <code> and put away" when the mail has a one-time
+   code, "Put away" otherwise. A click opens just that letter, which closes
+   after acting. More than three arrivals in one pass show one summary
+   banner that opens the list. See
+   `docs/knowledge/decisions/mac-notifications.md`.
 5. **Reader rendering:** answered on real mail. Plain text is the reader.
    A "show original" fallback is needed only for mail made of images with no
    text, under 1% of the owner's mailbox, and the converter detects that
