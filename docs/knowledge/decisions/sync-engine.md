@@ -72,7 +72,9 @@ sources:
 
 While one process syncs, another's sync waits or is refused instead of
 running at once. A page's bodies are held in memory until its commit,
-bounded by the JMAP page size the core sets (200).
+bounded by the JMAP page size the core sets (25, chosen so that a page's
+commit holds the write lock about 30 ms; see
+[the FFI decision](/decisions/ffi-and-sync-loop.md)).
 
 [^spec]: Doormat spec, stated item 11
 [^engine]: The sync engine and its module docs

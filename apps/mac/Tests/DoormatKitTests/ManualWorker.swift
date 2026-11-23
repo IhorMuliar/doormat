@@ -19,6 +19,12 @@ final class ManualWorker: CoreWorker {
         }
     }
 
+    func toMain(_ body: @escaping @MainActor @Sendable () -> Void) {
+        jobs.withLock {
+            $0.append { MainActor.assumeIsolated { body() } }
+        }
+    }
+
     /// Runs the oldest job and delivers its result. Returns false when idle.
     @MainActor @discardableResult
     func step() -> Bool {

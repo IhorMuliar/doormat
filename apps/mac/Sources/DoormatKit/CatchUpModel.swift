@@ -58,8 +58,11 @@ public final class CatchUpModel {
     /// syncing works. Kept apart from `syncState` so busy/idle changes, which
     /// happen on every sync, do not redraw anything.
     public private(set) var syncProblem: String?
-    /// The last list read from the core failed; shown in place of the list.
+    /// The list has never been read: why; shown in place of the list.
     public private(set) var loadProblem: String?
+    /// Reading the list failed after it had been shown: the list stays as it
+    /// was (nothing is yanked away) and the caption says why.
+    public private(set) var listProblem: String?
     /// False until the first list has arrived; the empty state waits for it.
     public private(set) var hasLoaded = false
 
@@ -72,14 +75,19 @@ public final class CatchUpModel {
 
     // MARK: Private
 
-    private enum UndoKind { case putAway, erase, junkSeen }
-    private struct UndoEntry { let row: MailRow; let kind: UndoKind }
+    /// What an entry on the take-back stack undoes; the entry keeps the row
+    /// as it was before, place included.
+    private enum UndoKind { case putAway, erase, junkSeen, rescue }
+    private struct UndoEntry { let token: Int; let row: MailRow; let kind: UndoKind }
 
     private let core: any MailCore
     private let worker: any CoreWorker
     private let limit: Int
     private let toastDuration: Duration
     @ObservationIgnored private var undoStack: [UndoEntry] = []
+    @ObservationIgnored private var undoTokens = 0
+    /// True once a list has come from the core.
+    @ObservationIgnored private var listedOnce = false
     /// Bumped by every local change to `rows`; a reload read under an older
     /// version is stale.
     @ObservationIgnored private var version = 0
@@ -117,19 +125,18 @@ public final class CatchUpModel {
 
     // MARK: Life cycle
 
-    /// Starts the core's background sync and reads the first list.
+    /// Starts the core's background sync and reads the first list. Both run
+    /// on the worker, so opening the store never costs the main thread.
     public func start() {
-        let worker = self.worker
-        core.start(
-            onChange: { [weak self] in
-                worker.submit({}) { _ in self?.reload() }
-            },
-            onState: { [weak self] state in
-                worker.submit({}) { _ in self?.setSyncState(state) }
-            }
-        )
+        let core = self.core
+        let events = CoreEvents(model: self, worker: worker)
+        worker.submit({ core.start(onChange: events.changed, onState: events.state) }) { _ in }
         reload()
     }
+
+    /// True when the core says it has no account to sync: the empty list
+    /// then explains how to add one instead of saying the mat is clear.
+    public var needsAccount: Bool { syncProblem == SyncState.noAccount }
 
     /// Reads the list again, keeping the selection on the same message.
     /// Calls made while one is in flight collapse into one more read.
@@ -154,10 +161,17 @@ public final class CatchUpModel {
             }
             switch result {
             case .success(let (rows, counts)):
+                self.listedOnce = true
+                if self.listProblem != nil { self.listProblem = nil }
                 self.applyList(rows, counts: counts)
             case .failure(let error):
-                self.loadProblem = Self.describe(error)
-                self.hasLoaded = true
+                let problem = Self.describe(error)
+                if self.listedOnce {
+                    if self.listProblem != problem { self.listProblem = problem }
+                } else {
+                    if self.loadProblem != problem { self.loadProblem = problem }
+                }
+                if !self.hasLoaded { self.hasLoaded = true }
             }
             self.onReloaded?()
         }
@@ -273,43 +287,43 @@ public final class CatchUpModel {
         if row.place == .junk {
             remove(row)
             counts.junkUnseen = max(0, counts.junkUnseen - 1)
-            push(UndoEntry(row: row, kind: .junkSeen))
-            send(.setSeen(true), row.ids)
+            let token = push(row, .junkSeen)
+            send(.setSeen(true), row.ids, undo: token)
             showToast("Junk left to go by itself.", canTakeBack: true)
         } else {
             remove(row)
             counts.inbox = max(0, counts.inbox - 1)
-            push(UndoEntry(row: row, kind: .putAway))
-            send(.putAway, row.ids)
+            let token = push(row, .putAway)
+            send(.putAway, row.ids, undo: token)
             showToast("Put away. Search finds it.", canTakeBack: true)
         }
         statusChanged()
         return true
     }
 
-    /// Erase moves the mail to Trash. From the mat it can be taken back
-    /// (restore). From junk it cannot: the core has no action that returns a
-    /// message to Junk, and restore would put it on the mat instead.
+    /// Erase moves the mail to Trash. Taking it back returns it where it
+    /// was: the mat (restore) or Junk (`.junk`).
     private func eraseSelected() -> Bool {
         guard let row = selectedRow else { return false }
         remove(row)
         if row.place == .junk {
             counts.junkUnseen = max(0, counts.junkUnseen - 1)
-            showToast("Erased for good.", canTakeBack: false)
         } else {
             counts.inbox = max(0, counts.inbox - 1)
-            push(UndoEntry(row: row, kind: .erase))
-            showToast("Erased for good.", canTakeBack: true)
         }
-        send(.erase, row.ids)
+        let token = push(row, .erase)
+        send(.erase, row.ids, undo: token)
+        showToast("Erased for good.", canTakeBack: true)
         statusChanged()
         return true
     }
 
     /// Junk that is not junk goes onto the mat at its place by date, and the
-    /// selection follows it. Not undoable, for the reason given at `erase`.
+    /// selection follows it. The core's restore also tells the server it is
+    /// not junk; taking it back moves it to Junk again.
     private func rescueSelected() -> Bool {
-        guard var row = selectedRow, row.place == .junk else { return false }
+        guard let junk = selectedRow, junk.place == .junk else { return false }
+        var row = junk
         rows.removeAll { $0.id == row.id }
         row.place = .inbox
         insertSorted(row)
@@ -318,25 +332,33 @@ public final class CatchUpModel {
         counts.inbox += 1
         close()
         select(row.id)
-        send(.restore, row.ids)
-        showToast("Back on the mat.", canTakeBack: false)
+        let token = push(junk, .rescue)
+        send(.restore, row.ids, undo: token)
+        showToast("Back on the mat.", canTakeBack: true)
         statusChanged()
         return true
     }
 
+    /// Puts the row back as it was before the last action, in its section,
+    /// and tells the core the reverse action.
     private func takeBack() -> Bool {
         guard let entry = undoStack.popLast() else { return false }
         let row = entry.row
-        if self.row(id: row.id) == nil {
-            insertSorted(row)
-            version += 1
-            if row.place == .junk { counts.junkUnseen += 1 } else { counts.inbox += 1 }
+        if let current = self.row(id: row.id) {
+            // Still listed (a rescue on the mat): take it out of where it is now.
+            rows.removeAll { $0.id == row.id }
+            if current.place == .junk { counts.junkUnseen = max(0, counts.junkUnseen - 1) } else { counts.inbox = max(0, counts.inbox - 1) }
         }
+        insertSorted(row)
+        version += 1
+        if row.place == .junk { counts.junkUnseen += 1 } else { counts.inbox += 1 }
         close()
         select(row.id)
         switch entry.kind {
-        case .putAway, .erase: send(.restore, row.ids)
+        case .putAway: send(.restore, row.ids)
+        case .erase: send(row.place == .junk ? .junk : .restore, row.ids)
         case .junkSeen: send(.setSeen(false), row.ids)
+        case .rescue: send(.junk, row.ids)
         }
         showToast("Taken back.", canTakeBack: false)
         statusChanged()
@@ -377,9 +399,13 @@ public final class CatchUpModel {
         rows.insert(row, at: at)
     }
 
-    private func push(_ entry: UndoEntry) {
-        undoStack.append(entry)
+    /// Remembers how to take an action back; returns the entry's token, so
+    /// a refused action can drop its entry again.
+    private func push(_ row: MailRow, _ kind: UndoKind) -> Int {
+        undoTokens += 1
+        undoStack.append(UndoEntry(token: undoTokens, row: row, kind: kind))
         if undoStack.count > Self.undoLimit { undoStack.removeFirst(undoStack.count - Self.undoLimit) }
+        return undoTokens
     }
 
     private func applyList(_ newRows: [MailRow], counts newCounts: Counts) {
@@ -399,7 +425,7 @@ public final class CatchUpModel {
         }
     }
 
-    private func setSyncState(_ state: SyncState) {
+    func setSyncState(_ state: SyncState) {
         guard state != syncState else { return }
         syncState = state
         if state.error != syncProblem { syncProblem = state.error }
@@ -410,9 +436,11 @@ public final class CatchUpModel {
         onStatusChange?(counts, syncState)
     }
 
-    /// Queues an action for the core. On failure the list is read again so
-    /// the screen shows what is true, and the toast says what went wrong.
-    private func send(_ action: MailAction, _ ids: [Int64]) {
+    /// Queues an action for the core. If the core refuses it, the screen
+    /// must not go on showing it as done: its take-back entry is dropped, the
+    /// list is read again (which puts the row back where it really is), and
+    /// the toast says what went wrong.
+    private func send(_ action: MailAction, _ ids: [Int64], undo token: Int? = nil) {
         let core = self.core
         worker.submit({ () -> String? in
             do {
@@ -423,7 +451,8 @@ public final class CatchUpModel {
             }
         }) { [weak self] failure in
             guard let self, let failure else { return }
-            self.showToast("Could not save that: \(failure)", canTakeBack: false)
+            if let token { self.undoStack.removeAll { $0.token == token } }
+            self.showToast("Not done: \(failure)", canTakeBack: false)
             self.reload()
         }
     }

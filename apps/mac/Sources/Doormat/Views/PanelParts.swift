@@ -13,9 +13,33 @@ struct EmptyStateHost: View {
     var body: some View {
         if let problem = model.loadProblem {
             PlainMessage(text: problem)
+        } else if model.rows.isEmpty && model.needsAccount {
+            NoAccountMessage()
         } else if model.hasLoaded && model.rows.isEmpty {
             PlainMessage(text: "Nothing on the mat.")
         }
+    }
+}
+
+/// First run: the store has no account yet. Setting one up inside the
+/// window comes later; for now the terminal command, which the window
+/// notices by itself (the next sync pass, at most a minute, or at once when
+/// the panel is opened).
+struct NoAccountMessage: View {
+    var body: some View {
+        VStack(spacing: 10) {
+            Text("No mail account yet.")
+            Text("Add one in Terminal:")
+                .foregroundStyle(.secondary)
+            Text(verbatim: "doormat account add --address you@example.com --url https://mail.example.com")
+                .font(.system(.callout, design: .monospaced))
+                .textSelection(.enabled)
+                .multilineTextAlignment(.center)
+            Text("This window picks it up by itself within a minute.")
+                .foregroundStyle(.secondary)
+        }
+        .multilineTextAlignment(.center)
+        .padding(24)
     }
 }
 
@@ -24,7 +48,7 @@ struct CaptionHost: View {
     let model: CatchUpModel
 
     var body: some View {
-        CaptionBar(count: model.counts.inbox, problem: model.syncProblem)
+        CaptionBar(count: model.counts.inbox, problem: model.listProblem ?? model.syncProblem)
     }
 }
 

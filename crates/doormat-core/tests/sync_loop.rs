@@ -35,6 +35,11 @@ struct Server {
     released: Notify,
     /// Answer every call with a network error.
     offline: AtomicBool,
+    /// Refuse the password on every call.
+    refuse: AtomicBool,
+    /// Leave a 5 s blocking task behind on every call (as a DNS lookup
+    /// does).
+    blocking: AtomicBool,
     calls: AtomicU32,
     applied: Mutex<Vec<(RemoteId, Action)>>,
     /// Told the name of each call as it starts.
@@ -80,6 +85,9 @@ impl Server {
     /// (an async wait, as a slow network is), failed while `offline`.
     async fn enter(&self, call: &'static str) -> BackendResult<()> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.blocking.load(Ordering::SeqCst) {
+            drop(tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(5))));
+        }
         if let Some(tx) = self.entered.lock().unwrap().as_ref() {
             let _ = tx.send(call);
         }
@@ -92,6 +100,9 @@ impl Server {
         }
         if self.offline.load(Ordering::SeqCst) {
             return Err(BackendError::Network("connection refused".into()));
+        }
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(BackendError::Auth("401 Unauthorized".into()));
         }
         Ok(())
     }
@@ -130,6 +141,7 @@ impl Backend for Fake {
             Action::Dismiss => m.mailbox_ids = vec!["arch".into()],
             Action::Trash => m.mailbox_ids = vec!["trash".into()],
             Action::Restore => m.mailbox_ids = vec!["in".into()],
+            Action::Junk => m.mailbox_ids = vec!["junk".into()],
             Action::SetSeen(v) => m.seen = *v,
             Action::SetFlagged(v) => m.flagged = *v,
         });
@@ -359,8 +371,10 @@ fn changed_comes_only_after_a_real_change() {
 
     // A local action flushed: the server now agrees with the screen, so
     // nothing a list shows changed.
+    // (The window reads the list again after acting, as it does.)
     let id = w.local.list(MailList::Inbox, 1, None).unwrap()[0].id;
     w.local.apply(id, UserAction::Keep).unwrap();
+    w.local.catch_up(50).unwrap();
     w.sync().flush_soon();
     let flushed = w.until_idle();
     assert!(!flushed.contains(&Event::Changed), "{flushed:?}");
@@ -378,8 +392,7 @@ fn errors_show_in_the_state_and_never_end_the_loop() {
     w.server.offline.store(true, Ordering::SeqCst);
     w.sync().sync_now();
     let Some(Event::State(failed)) = w.until_idle().pop() else { unreachable!() };
-    let error = failed.error.expect("an error");
-    assert!(error.contains(ADDRESS) && error.contains("network"), "{error}");
+    assert_eq!(failed.error.as_deref(), Some("Offline"), "a caption, not the detail");
     let succeeded = failed.last_success;
 
     // Still alive; a wake runs at once despite the backoff.
@@ -451,4 +464,190 @@ fn idle_costs_no_cpu_and_stop_cancels_a_stuck_call() {
     assert!(t.elapsed() < Duration::from_millis(500), "stop took {:?}", t.elapsed());
     // The window's handle is unaffected.
     assert_eq!(w.local.count(MailList::Inbox).unwrap(), 27);
+}
+
+/// The captions the window shows: a refused password names the account,
+/// and a store with no account says so instead of failing.
+#[test]
+fn errors_are_short_captions() {
+    let _serial = serial();
+    let w = World::start(Duration::from_secs(3600));
+    w.until_idle();
+    w.server.refuse.store(true, Ordering::SeqCst);
+    w.sync().sync_now();
+    let Some(Event::State(refused)) = w.until_idle().pop() else { unreachable!() };
+    assert_eq!(refused.error.as_deref(), Some("Password refused for me@doormat.test"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("empty.db");
+    let local = Local::open(&db).unwrap();
+    let syncer = Syncer::with_connector(
+        &local,
+        Arc::new(MemorySecrets::new()),
+        SyncOptions::default(),
+        FakeConnector(Server::with_mail()),
+    );
+    let (tx, events) = channel();
+    let empty = World { _dir: dir, local, server: Server::with_mail(), events, sync: None };
+    let sync = SyncLoop::start(syncer, Arc::new(Observer(Mutex::new(tx))), LoopOptions::default()).unwrap();
+    let Some(Event::State(none)) = empty.until_idle().pop() else { unreachable!() };
+    assert_eq!(none.error.as_deref(), Some(doormat_core::NO_ACCOUNT));
+    assert_eq!(none.error.as_deref(), Some("No account yet"));
+    sync.stop();
+}
+
+/// The terminal program changes the store: the app's next wake notices,
+/// even though its own pass finds nothing new on the server.
+#[test]
+fn a_change_by_another_process_reaches_the_window() {
+    let _serial = serial();
+    let w = World::start(Duration::from_secs(3600));
+    w.until_idle();
+    let seen = w.local.catch_up(50).unwrap();
+    assert_eq!(seen.inbox.len(), 27);
+
+    // Another process (here, another connection) dismisses a message.
+    let mut cli = Store::open(w.local.path()).unwrap();
+    cli.apply_action(doormat_store::MessageId(seen.inbox[0].id), &doormat_model::Action::Dismiss)
+        .unwrap();
+    w.sync().sync_now();
+    assert!(w.until_idle().contains(&Event::Changed), "a foreign commit fires changed");
+    assert_eq!(w.local.catch_up(50).unwrap().inbox.len(), 26);
+    // Read again: nothing more to say.
+    w.sync().sync_now();
+    assert!(!w.until_idle().contains(&Event::Changed));
+    // A foreign commit that changes nothing the window shows says nothing.
+    cli.set_keep_original_bodies(true).unwrap();
+    w.sync().sync_now();
+    assert!(!w.until_idle().contains(&Event::Changed));
+}
+
+/// An action the server refuses keeps the state from reading as success,
+/// until it goes through.
+#[test]
+fn an_unsent_action_shows_in_the_state() {
+    let _serial = serial();
+    let w = World::start(Duration::from_secs(3600));
+    let Some(Event::State(first)) = w.until_idle().pop() else { unreachable!() };
+    let id = w.local.list(MailList::Inbox, 1, None).unwrap()[0].id;
+    w.server.offline.store(true, Ordering::SeqCst);
+    w.local.apply(id, UserAction::Dismiss).unwrap();
+    w.sync().flush_soon();
+    let Some(Event::State(s)) = w.until_idle().pop() else { unreachable!() };
+    // One unanswered action is not yet "offline" to the engine (two in a
+    // row are); the notice says what matters.
+    assert_eq!(s.error.as_deref(), Some("1 action not sent yet"));
+    w.sync().sync_now();
+    let Some(Event::State(s)) = w.until_idle().pop() else { unreachable!() };
+    assert_eq!(s.error.as_deref(), Some("Offline · 1 action not sent yet"));
+    w.server.offline.store(false, Ordering::SeqCst);
+    // The action waits out its retry backoff (30 s): a pass now leaves it
+    // queued, and that is not a success.
+    w.sync().sync_now();
+    let Some(Event::State(s)) = w.until_idle().pop() else { unreachable!() };
+    assert_eq!(s.error.as_deref(), Some("1 action not sent yet"));
+    assert_eq!(s.last_success, first.last_success, "no clean success while it waits");
+}
+
+/// `stop` from inside a callback does not join its own thread; `stop`
+/// twice and from several threads at once is fine; nothing is called back
+/// after an outside `stop` returns.
+#[test]
+fn stop_is_safe_from_a_callback_twice_and_concurrently() {
+    let _serial = serial();
+    struct StopsItself(Mutex<Option<Arc<SyncLoop>>>, AtomicU32);
+    impl SyncObserver for StopsItself {
+        fn changed(&self) {
+            if let Some(l) = self.0.lock().unwrap().clone() {
+                l.stop();
+            }
+        }
+        fn state(&self, _: &SyncState) {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("doormat.db");
+    new_db(&db);
+    let local = Local::open(&db).unwrap();
+    let secrets = MemorySecrets::new();
+    secrets.set(ADDRESS, &Secret::new("pw")).unwrap();
+    let observer = Arc::new(StopsItself(Mutex::new(None), AtomicU32::new(0)));
+    let syncer = Syncer::with_connector(&local, Arc::new(secrets), SyncOptions::default(), FakeConnector(Server::with_mail()));
+    // Published before the first callback can run: the observer waits on
+    // its own lock until the loop is stored.
+    let mut slot = observer.0.lock().unwrap();
+    let running = Arc::new(SyncLoop::start(syncer, observer.clone(), LoopOptions::default()).unwrap());
+    *slot = Some(running.clone());
+    drop(slot);
+    // The first pass changes the lists; the callback stops the loop from
+    // its own thread, and the thread ends without a state callback after.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !running.is_stopping() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let r = running.clone();
+            std::thread::spawn(move || r.stop())
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    running.stop();
+    let calls = observer.1.load(Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(observer.1.load(Ordering::SeqCst), calls, "nothing after stop returned");
+    assert_eq!(calls, 1, "only the busy state before the self-stop");
+    // Drop the loop last on this thread: no self-join, no hang.
+    observer.0.lock().unwrap().take();
+    drop(running);
+}
+
+/// A reconvert that fails does not cost the pass its push: the queued
+/// action still reaches the server.
+#[test]
+fn a_failed_reconvert_still_sends_queued_actions() {
+    let _serial = serial();
+    let w = World::start_with(Duration::from_secs(3600), |db| {
+        let mut s = Store::open(db).unwrap();
+        let a = doormat_store::AccountId(1);
+        let mb = |id: &str, role| Mailbox { remote_id: id.into(), name: id.into(), role };
+        s.set_mailboxes(a, &[mb("in", Role::Inbox), mb("arch", Role::Archive)]).unwrap();
+        let m = FetchedMessage {
+            remote_id: "r0".into(),
+            mailbox_ids: vec!["in".into()],
+            html: Some("<p>old</p>".into()),
+            ..Default::default()
+        };
+        let id = s.upsert_message(a, &m, "old", Some("<p>old</p>")).unwrap();
+        s.apply_action(id, &Action::Dismiss).unwrap();
+        // Stale text, and a row the reconvert cannot read.
+        s.set_converter_version(0).unwrap();
+        s.connection()
+            .execute("UPDATE message_details SET from_addrs = 'not json' WHERE message_id = ?1", [id.0])
+            .unwrap();
+    });
+    w.until_idle();
+    assert!(
+        w.server.applied.lock().unwrap().contains(&("r0".to_owned(), Action::Dismiss)),
+        "the push ran despite the reconvert failing"
+    );
+}
+
+/// A blocking task left on the runtime (a DNS lookup) does not hold up
+/// stopping.
+#[test]
+fn stop_does_not_wait_for_blocking_tasks() {
+    let _serial = serial();
+    let mut w = World::start(Duration::from_secs(3600));
+    w.until_idle();
+    w.server.blocking.store(true, Ordering::SeqCst);
+    w.sync().sync_now();
+    w.until_idle();
+    let t = Instant::now();
+    w.sync.take().unwrap().stop();
+    assert!(t.elapsed() < Duration::from_secs(1), "stop took {:?}", t.elapsed());
 }

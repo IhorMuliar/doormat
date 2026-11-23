@@ -25,15 +25,21 @@ public final class FakeMailCore: MailCore {
 
     public enum FakeError: Error, LocalizedError {
         case noSuchMessage(Int64)
+        case refused
+        case unreadable
         public var errorDescription: String? {
             switch self {
             case .noSuchMessage(let id): "No message \(id)"
+            case .refused: "The store refused the change."
+            case .unreadable: "The store could not be read."
             }
         }
     }
 
     private struct State: Sendable {
         var messages: [Int64: Message] = [:]
+        var refuseNext = false
+        var failReads = false
         var nextID: Int64 = 1
         var arrivals = 0
         var onChange: (@Sendable () -> Void)?
@@ -60,7 +66,8 @@ public final class FakeMailCore: MailCore {
     // MARK: MailCore
 
     public func catchUp(limit: Int) throws -> [MailRow] {
-        state.withLock { s in
+        try state.withLock { s in
+            if s.failReads { throw FakeError.unreadable }
             let all = s.messages.values.map(\.row)
             let inbox = all.filter { $0.place == .inbox }.sorted(by: Self.newestFirst)
             let junk = all.filter { $0.place == .junk && !$0.seen }.sorted(by: Self.newestFirst)
@@ -89,6 +96,10 @@ public final class FakeMailCore: MailCore {
 
     public func apply(_ action: MailAction, to ids: [Int64]) throws {
         try state.withLock { s in
+            if s.refuseNext {
+                s.refuseNext = false
+                throw FakeError.refused
+            }
             if let missing = ids.first(where: { s.messages[$0] == nil }) {
                 throw FakeError.noSuchMessage(missing)
             }
@@ -97,6 +108,7 @@ public final class FakeMailCore: MailCore {
                 case .putAway: s.messages[id]?.row.place = .archive
                 case .erase: s.messages[id]?.row.place = .trash
                 case .restore: s.messages[id]?.row.place = .inbox
+                case .junk: s.messages[id]?.row.place = .junk
                 case .setSeen(let seen): s.messages[id]?.row.seen = seen
                 case .setFlagged(let flagged): s.messages[id]?.row.flagged = flagged
                 }
@@ -147,6 +159,18 @@ public final class FakeMailCore: MailCore {
     }
 
     // MARK: For tests and the simulated sync
+
+    /// The next `apply` fails, as a store that cannot be written would.
+    var refuseNext: Bool {
+        get { state.withLock { $0.refuseNext } }
+        set { state.withLock { $0.refuseNext = newValue } }
+    }
+
+    /// `catchUp` fails while set.
+    var failReads: Bool {
+        get { state.withLock { $0.failReads } }
+        set { state.withLock { $0.failReads = newValue } }
+    }
 
     /// Where a message is and whether it is seen, or nil when it is gone.
     func snapshot(of id: Int64) -> (place: Place, seen: Bool)? {

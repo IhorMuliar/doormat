@@ -1,60 +1,114 @@
 #!/bin/sh
-# Measures the built Doormat.app on the fake core and prints the numbers.
-# Build first: ./build-app.sh
+# Measures the built Doormat.app and prints the numbers. Build first: ./build-app.sh
 #
-#   ./measure.sh               launch, memory, idle CPU, speed (14 and 400 rows), bundle size
-#   ./measure.sh --with-focus  also the hotkey burst in which the panel takes key
-#                              focus (20 shows, ~5 s) and the ⌘C check; it takes
-#                              the keyboard from the front app while it runs
+#   ./measure.sh                 on the fake core: launch, memory, idle CPU,
+#                                speed (14 and 400 rows), bundle size
+#   ./measure.sh --store PATH    on the real core, on a copy of the store at
+#                                PATH (a fresh copy per run, deleted after);
+#                                needs DOORMAT_KEYCHAIN (a keychain file, never
+#                                the login keychain). Make the store's account
+#                                inert first (a closed port), so nothing it
+#                                queues reaches a server
+#   ./measure.sh --with-focus    also the hotkey burst in which the panel takes
+#                                key focus (20 shows, ~5 s) and the ⌘C check
+#                                (fake core); it takes the keyboard meanwhile
 #
 # Every run registers ⌃⌥⇧⌘F19 instead of the owner's hotkey, shows the panel
-# without taking key focus (except --with-focus), and is killed if it outlives
-# its time limit, so no copy is left in the menu bar.
+# without taking key focus (except --with-focus), keeps only the app's
+# "bench"/"measure" lines (no mail data, sync errors with addresses
+# redacted), and is stopped if it outlives its time limit.
 set -eu
 cd "$(dirname "$0")"
 bin=build/Doormat.app/Contents/MacOS/Doormat
 [ -x "$bin" ] || { echo "build/Doormat.app missing: run ./build-app.sh" >&2; exit 1; }
-log=$(mktemp -t doormat-measure)
-trap 'rm -f "$log"' EXIT
 
-# run SECONDS ARGS... : runs the app with a time limit, output into $log.
-run() {
-    limit=$1; shift
-    "$bin" "$@" >"$log" 2>&1 &
-    pid=$!
-    i=0
-    while kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$limit" ]; do sleep 1; i=$((i + 1)); done
-    if kill -0 "$pid" 2>/dev/null; then kill "$pid"; echo "  (stopped after ${limit}s)"; fi
-    wait "$pid" 2>/dev/null || true
+store=""; focus=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --store) store="$2"; shift 2 ;;
+        --with-focus) focus=1; shift ;;
+        *) echo "measure.sh: unknown argument $1" >&2; exit 2 ;;
+    esac
+done
+if [ -n "$store" ]; then
+    [ -f "$store" ] || { echo "measure.sh: no store at $store" >&2; exit 1; }
+    [ -n "${DOORMAT_KEYCHAIN:-}" ] || { echo "measure.sh: set DOORMAT_KEYCHAIN to a keychain file (never the login keychain)" >&2; exit 1; }
+    core="real core, copy of $(basename "$store")"
+else
+    core="fake core"
+fi
+
+log=$(mktemp -t doormat-measure)
+work=""
+cleanup() { rm -f "$log"; [ -n "$work" ] && rm -f "$work" "$work-wal" "$work-shm" "$work.sync-lock"; }
+trap cleanup EXIT
+
+# fresh: a new copy of the store for the next run (real core only).
+fresh() {
+    [ -n "$store" ] || return 0
+    [ -n "$work" ] && rm -f "$work" "$work-wal" "$work-shm" "$work.sync-lock"
+    work="$(dirname "$store")/measure-$$.db"
+    sqlite3 "$store" ".backup '$work'"
 }
 
+# start ARGS... : starts the app in the background ($pid), its kept lines into $log.
+start() {
+    if [ -n "$store" ]; then
+        DOORMAT_DB="$work" "$bin" "$@" 2>&1 | grep --line-buffered -E '^(bench|measure)' >"$log" &
+    else
+        "$bin" --fake-core "$@" 2>&1 | grep --line-buffered -E '^(bench|measure)' >"$log" &
+    fi
+    sleep 0.2
+    pid=$(pgrep -n -x Doormat || true)
+}
+
+# run SECONDS ARGS... : runs the app to its end with a time limit.
+run() {
+    limit=$1; shift
+    start "$@"
+    i=0
+    while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && [ "$i" -lt "$limit" ]; do sleep 1; i=$((i + 1)); done
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill "$pid"; echo "  (stopped after ${limit}s)"; fi
+    wait 2>/dev/null || true
+}
+
+echo "measuring on the $core"
 echo "== launch to ready, 10 launches (the first after a build is slower: the system scans the new binary)"
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-    run 15 --bench=launch
+    fresh
+    run 20 --bench=launch
     grep '^measure launch' "$log" | sed 's/^measure launch /  /'
 done
 
-echo "== memory, then idle CPU while hidden"
-"$bin" --bench=memory >"$log" 2>&1 &
-pid=$!
+echo "== memory, then idle CPU while hidden (the sync loop running)"
+fresh
+start --bench=memory
 i=0
-until grep -q '^bench idle' "$log" || [ "$i" -ge 30 ]; do sleep 1; i=$((i + 1)); done
+until grep -q '^bench idle' "$log" || [ "$i" -ge 40 ]; do sleep 1; i=$((i + 1)); done
 grep '^bench memory' "$log" | sed 's/^bench memory /  /'
 echo "  resident (ps): $(ps -o rss= -p "$pid" | tr -d ' ') KB"
 cpu0=$(ps -o time= -p "$pid" | tr -d ' ')
 top -l 2 -s 30 -pid "$pid" -stats pid,cpu,idlew | grep -E "^ *$pid " | tr -d '+' \
     | awk 'NR == 1 {w = $3} NR == 2 {print "  over 30 s hidden: cpu " $2 "%, idle wakeups " $3 - w " (" ($3 - w) / 30 "/s)"}'
 echo "  cumulative CPU time: $cpu0 before, $(ps -o time= -p "$pid" | tr -d ' ') after"
-kill "$pid"; wait "$pid" 2>/dev/null || true
+kill "$pid"; wait 2>/dev/null || true
 
-for rows in 14 400; do
-    echo "== speed, $rows rows (panel shown without key focus); milliseconds from the input event"
-    DOORMAT_FAKE_ROWS=$rows run 120 --bench=speed
-    grep -E '^bench (hotkey|putaway|takeback|move|open|display)' "$log" | sed 's/^bench /  /'
-done
+if [ -n "$store" ]; then
+    echo "== speed (panel shown without key focus); milliseconds from the input event"
+    fresh
+    run 180 --bench=speed
+    grep -E '^bench (hotkey|putaway|takeback|move|open|display|rows)' "$log" | sed 's/^bench /  /'
+else
+    for rows in 14 400; do
+        echo "== speed, $rows rows (panel shown without key focus); milliseconds from the input event"
+        DOORMAT_FAKE_ROWS=$rows run 120 --bench=speed
+        grep -E '^bench (hotkey|putaway|takeback|move|open|display)' "$log" | sed 's/^bench /  /'
+    done
+fi
 
-if [ "${1:-}" = "--with-focus" ]; then
-    echo "== hotkey with key focus, 20 shows (takes the keyboard for ~5 s)"
+if [ "$focus" = 1 ]; then
+    echo "== hotkey with key focus, 20 shows (takes the keyboard for ~5 s; fake core)"
+    store=""
     run 60 --bench=show-key
     grep -E '^bench (hotkey|focus|copy)' "$log" | sed 's/^bench /  /'
 fi

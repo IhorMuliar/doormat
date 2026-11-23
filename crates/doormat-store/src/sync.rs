@@ -52,18 +52,32 @@ pub struct Upserted {
 pub struct SyncBatch<'a> {
     tx: Transaction<'a>,
     account: AccountId,
+    /// When the write lock was taken, and where the store keeps the
+    /// longest hold (see `Store::take_longest_write`).
+    started: std::time::Instant,
+    longest: &'a std::cell::Cell<std::time::Duration>,
 }
 
 impl<'a> SyncBatch<'a> {
-    pub(crate) fn begin(conn: &'a mut Connection, account: AccountId) -> Result<Self> {
+    pub(crate) fn begin(
+        conn: &'a mut Connection,
+        longest: &'a std::cell::Cell<std::time::Duration>,
+        account: AccountId,
+    ) -> Result<Self> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let started = std::time::Instant::now();
         let exists = tx
             .prepare_cached("SELECT 1 FROM accounts WHERE id = ?1")?
             .exists([account.0])?;
         if !exists {
             return Err(StoreError::UnknownAccount(account));
         }
-        Ok(SyncBatch { tx, account })
+        Ok(SyncBatch {
+            tx,
+            account,
+            started,
+            longest,
+        })
     }
 
     /// Inserts or updates a message, keyed by the account and the message's
@@ -182,6 +196,7 @@ impl<'a> SyncBatch<'a> {
     pub fn commit(self) -> Result<()> {
         bump_generation(&self.tx, self.account)?;
         self.tx.commit()?;
+        crate::note_write(self.longest, self.started);
         Ok(())
     }
 }

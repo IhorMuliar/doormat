@@ -281,6 +281,7 @@ impl Fake {
             Action::Dismiss => m.mailbox_ids = vec![ARCHIVE.into()],
             Action::Trash => m.mailbox_ids = vec![TRASH.into()],
             Action::Restore => m.mailbox_ids = vec![INBOX.into()],
+            Action::Junk => m.mailbox_ids = vec![JUNK.into()],
             Action::SetSeen(v) => m.seen = *v,
             Action::SetFlagged(v) => m.flagged = *v,
         }

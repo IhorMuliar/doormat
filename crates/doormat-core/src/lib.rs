@@ -33,14 +33,15 @@ mod sync_loop;
 mod syncer;
 
 pub use api::{
-    AccountInfo, AccountSetup, FileHit, FileView, LinkView, Location, MailList, MessageSummary,
+    AccountInfo, AccountSetup, CatchUpList, ErrorKind, FileHit, FileView, LinkView, Location, MailList, MessageSummary,
     MessageView, OutcomeError, PagePosition, Person, SyncOutcome, UserAction, VerifyOutcome,
 };
 pub use doormat_model::AccountKind;
+pub use doormat_store::StoreError;
 pub use engine::{PassReport, SyncOptions, VerifyReport};
 pub use facade::{CoreError, CoreResult, Doormat, SecretSource};
 pub use local::Local;
 pub use reconvert::ReconvertReport;
 pub use secrets::{KeychainSecrets, MemorySecrets, Secret, SecretError, SecretStore};
-pub use sync_loop::{LoopOptions, SyncLoop, SyncObserver, SyncState, SyncWaker};
-pub use syncer::{Cancel, Connector, JmapConnector, Syncer, sync_lock_path};
+pub use sync_loop::{LoopOptions, NO_ACCOUNT, SyncLoop, SyncObserver, SyncState, SyncWaker, caption, unsent};
+pub use syncer::{Cancel, Connector, JmapConnector, Syncer, error_kind, sync_lock_path};

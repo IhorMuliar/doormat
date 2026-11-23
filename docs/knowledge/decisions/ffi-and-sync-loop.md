@@ -4,7 +4,7 @@ title: The window and the sync each have their own half of the core, the sync lo
 description: doormat-core is split into Local (the window's half, its own SQLite connection, never the network or the sync lock) and Syncer (its own connection, the tokio runtime and the backends), and a SyncLoop thread in Rust owns the Syncer, syncing at once, every 60 s, after a local action and on request, at 0% CPU between jobs; doormat-ffi exports both to Swift with UniFFI 0.32.2 as a generated local SwiftPM package (a static-library XCFramework plus the bindings target), and through those bindings catchUp(50) takes 0.27 ms, letter 0.05 ms and apply 0.02 ms on the owner's real-sized store.
 tags: [ffi, uniffi, swift, threading, sync, sqlite, measurement, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T16:30:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T17:30:00+02:00" }
 sources:
   - id: brief
     resource: "Owner's brief for the bridge to the Mac window, 2026-11-23: UI calls must never wait for the network or a sync pass, the sync loop lives in Rust for reuse by the iPhone app and the relay, measure through the Swift bindings"
@@ -35,6 +35,11 @@ sources:
   - id: converter
     resource: /decisions/text-converter.md
     title: The text converter's image_only flag as the "show original" trigger
+  - id: writelock
+    resource: crates/doormat-core/tests/write_lock.rs
+    title: Longest write lock and slowest window action during a 1,500-message first sync and a full reconvert
+  - id: review
+    resource: "Independent review of the threading code, 2026-11-23: UI writes behind sync transactions, start-up and stop races, foreign commits, mixed snapshots, swallowed pushes, honest success, shutdown on DNS"
   - id: measured
     resource: "Measurements on 2026-11-23 on an Apple M4: core-check --measure on local/ffi/real.db (a copy of the owner's 948-message store with its account made inert, plus the dev account on the local Stalwart), the CLI's bench on the same copy, and the release build of the sync loop test"
 ---
@@ -50,11 +55,16 @@ sources:
 | Where the sync loop lives | `SyncLoop` in doormat-core, one thread named `doormat-sync`, so the iPhone app and the relay reuse it unchanged[^brief] |
 | When it syncs | A full pass at once (after reconverting stale text), then `interval` (60 s) after each pass ends; `sync_now` for a pass now; after a local action, `flush_soon` sends only the queued actions, with no pull behind them |
 | How it waits | A condition variable with a deadline. No polling and no timer thread. While another process holds the sync lock, it retries every second and reports busy |
-| Errors | Recorded in `SyncState.error` as `address: reason` per account. The next timed pass waits the interval doubled per failure in a row, up to 15 min; a wake still runs at once. Nothing ends the thread except `stop` |
+| Errors | Shown in `SyncState.error` as a short caption (see State below), with the full reason on standard error. The next timed pass waits the interval doubled per failure in a row, up to 15 min; a wake still runs at once. A reconvert that fails does not stop the pass from pushing. Nothing ends the thread except `stop` |
 | Stopping | `stop` cancels the network wait in progress (a `Cancel` raced against every engine step and checked between reconvert batches) and joins the thread. Dropping a step mid-await is safe because the engine holds no transaction across an await |
-| `changed()` | Called only when the job left a message row visibly different. The syncing connection installs `TEMP` triggers that copy a row's list columns the first time the job touches it, then compares the copies with the rows afterwards[^changes] |
+| `changed()` | Called after a job that left a message row visibly different (`TEMP` triggers on the syncing connection keep each touched row's list columns as they were, compared afterwards), after a reconvert that rewrote text, and after another process's commit (`PRAGMA data_version`) when the catch-up list's fingerprint no longer matches what the window last read. Checked after every job, timer passes included[^changes][^review] |
+| Window writes behind sync writes | A page commits with its cursor in one transaction, so the JMAP page is 25 messages. Reconvert transactions hold at most 25 messages or 32 KB of text, with a 2 ms gap between them. A write waiting for the lock retries every millisecond for up to 20 s, then fails as `MailError.Busy`. The window's connection leaves WAL checkpoints to the sync connection[^writelock] |
+| Reads | Catch-up (both lists, both counts, the addresses), counts and a letter each read from one snapshot (one read transaction)[^review] |
+| Start and stop | `start` checks and publishes under one lock, so a wake right after it is never lost, and a second `start` while running does nothing. `stop` waits for the thread to end (no callback starts after it returns), is safe twice and from several threads at once, and from inside a callback only asks. The runtime shuts down in the background, so a DNS lookup cannot hold up stopping[^review] |
+| State | `error` is a caption: "Offline", "Password refused for <address>", "No password saved for <address>", "Keychain not available", "Server busy, retrying later", "Server problem", "Check the account settings for <address>", "Local storage problem", "Sync problem", "No account yet", and "1 action not sent yet" / "<n> actions not sent yet", distinct parts joined with " · ". The full reason goes to standard error. `last_success` is a pass with every account in order and nothing left unsent[^review] |
 | Unseen junk | `ListKind::UnseenJunk` read through a partial index, `messages_junk_unseen ON messages(received_at) WHERE role = 1 AND seen = 0`, pinned with `INDEXED BY` because the planner picks `messages_role` when it has no statistics |
 | `needs_original` | Computed when a message is converted (at sync and at reconvert) as `image_only` or `near_empty`, and stored in `message_details`, so `letter` parses nothing. Schema version 4 adds the column and forgets the converter version, so the next reconvert fills it in from the stored originals[^converter] |
+| Build cache | The static library is built in `target/core/mac` without the `rustc-wrapper` (kache) set in `~/.cargo/config.toml`. kache's cache key leaves out `MACOSX_DEPLOYMENT_TARGET` and the C archives bundled into rlibs, so it kept returning C objects built for the SDK's macOS (27.2), and every app link warned about them[^build] |
 | Binding tool | UniFFI 0.32.2, proc macros, Swift through `uniffi-bindgen-swift` in library mode. The generator is its own crate (`doormat-bindgen`), so clap and askama never enter the static library[^uniffibg] |
 | Swift package layout | A generated local package, `apps/mac/Generated/DoormatCore`: a `binaryTarget` with a static-library XCFramework (headers and module map in their own subfolder) and a Swift target with the bindings that links CoreFoundation, Security and SystemConfiguration. The app adds one `.package(path:)` line[^build] |
 | Swift language mode | The bindings target compiles in Swift 6 mode (checked with Swift 6.4.2); code that imports it can use either mode. This holds only while no async function is exported[^uniffi][^async6] |
@@ -128,12 +138,15 @@ one the converter review found.[^measured][^converter]
 | Open + first `catchUp` | 4.4 ms on a new store; 13.7 ms on the copy, including the V4 migration |
 | Memory after open and one sync (with the reconvert) | 28.8 MB resident, 5.0 MB physical footprint; peaks of 32.9 MB resident and 13.4 MB footprint |
 | `stop` | 0.2 to 1.8 ms |
+| Longest sync write lock, 1,500-message first sync, page 200 → 25 | 139 ms → 32 ms (45 ms in a second run); slowest window action behind it 105 ms → 24 ms[^writelock] |
+| Longest write lock, full reconvert, batches of 200 → 25 messages or 32 KB | 126 ms → 41 to 48 ms; slowest window action 122 ms → 46 to 49 ms. The largest single message's index rewrite alone takes about 37 to 45 ms, so this is the floor[^writelock] |
 
 ## What this gives up
 
 The app holds two SQLite connections and one extra thread. A local action
-can still wait up to one page's commit (200 messages) on SQLite's write
-lock. `catchUp` spends most of its time copying records into Swift,
+can still wait behind one sync transaction, about 50 ms at worst when the
+largest message is being indexed. A first sync makes eight times as many
+page round trips as it would with 200-message pages. `catchUp` spends most of its time copying records into Swift,
 because UniFFI serialises every string. The release profile's
 `panic = "abort"` means a Rust panic ends the app rather than becoming a
 Swift error.

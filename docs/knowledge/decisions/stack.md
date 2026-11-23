@@ -1,10 +1,10 @@
 ---
 type: Decision
 title: Doormat is a Rust core with a native AppKit window on the Mac
-description: Sync, storage and search live in one Rust core shared by every device and the relay; the Mac window is a native AppKit panel with SwiftUI contents, not a GPU renderer of our own, because custom drawing gains no visible speed for this window and costs memory, text handling and the iPhone.
+description: Sync, storage and search live in one Rust core shared by every device and the relay; the Mac window is a native AppKit panel whose list is an AppKit table with small SwiftUI views around it, not a GPU renderer of our own, because custom drawing gains no visible speed for this window and costs memory, text handling and the iPhone.
 tags: [stack, rust, appkit, swiftui, sqlite, decision]
 status: stable
-generated: { by: claude-code/fable-5-2, at: "2026-11-23T12:30:00Z" }
+generated: { by: claude-code/fable-5-2, at: "2026-11-23T17:30:00Z" }
 sources:
   - id: options
     resource: /research/stack-options.md
@@ -27,6 +27,9 @@ sources:
   - id: gpuiios
     resource: https://github.com/zed-industries/zed/issues/43206
     title: gpui iOS support issue
+  - id: macwindow
+    resource: /decisions/mac-window.md
+    title: The Mac window - panel, hotkey and list structure, with measurements
   - id: owner
     resource: "Owner's instruction in the design session of 2026-11-23: decide between a Rust-drawn and a native Mac window, with arguments, without a bake-off"
 ---
@@ -38,7 +41,7 @@ sources:
 | Part | Choice |
 |---|---|
 | Sync, storage, search, mail protocols | One Rust core, shared by the Mac app, the later iPhone app and the relay |
-| Mac window | Native: AppKit owns the panel, the global hotkey and notifications; SwiftUI draws the contents |
+| Mac window | Native: AppKit owns the panel, the global hotkey, notifications and the list (an `NSTableView`); SwiftUI draws the small views around the list |
 | Bridge between the two | UniFFI |
 | Local store and search | SQLite with FTS5, one file |
 | Topology | Each device syncs with the mail providers directly; a small relay on the owner's VPS only announces new mail |
@@ -63,6 +66,14 @@ both windows.[^owner]
    a single language was never on offer.[^options]
 5. **The iPhone.** gpui's iPhone support was closed as not planned; a native
    window per device over one core extends to the iPhone unchanged.[^gpuiios]
+
+## Within native: the list is AppKit, not SwiftUI
+
+The same catch-up list built in SwiftUI cost 4 to 6 ms of CPU per selection
+move and about 10 ms per opened letter with 14 rows, because SwiftUI laid
+the whole panel out again on every change; as an `NSTableView` driven from
+the model a selection move costs 0.4 ms. SwiftUI stays for the caption, the
+action bar, the toast and the empty state.[^macwindow]
 
 ## What this gives up
 
@@ -89,4 +100,5 @@ Reversing this decision later replaces only the window.
 [^rammenubar]: Memory of an AppKit menu-bar panel app
 [^guisurvey]: Rust GUI survey 2026
 [^gpuiios]: gpui iOS support issue
+[^macwindow]: The Mac window - panel, hotkey and list structure, with measurements
 [^owner]: Owner's instruction in the design session of 2026-11-23

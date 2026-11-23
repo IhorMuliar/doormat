@@ -41,7 +41,9 @@ mod query;
 mod schema;
 mod sync;
 
+use std::cell::Cell;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use std::collections::HashSet;
 
@@ -49,14 +51,20 @@ use doormat_model::{AccountKind, Address, AttachmentMeta, Cursor, Link, RemoteId
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use actions::PendingOperation;
-pub use query::{AttachmentRow, ListKind, MessageRow, RoleCount, fts_query};
+pub use query::{AttachmentRow, CatchUp, ListKind, MessageRow, RoleCount, fts_query};
 pub use sync::{Body, SyncBatch, Upserted};
 
 /// What can go wrong in the store.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("sqlite: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(rusqlite::Error),
+    /// Another connection held the database's write lock for longer than
+    /// [`BUSY_WAIT`]: nothing was written. Only a writer that hangs (or a
+    /// tool holding a transaction open) causes it; sync transactions are
+    /// bounded to a few tens of milliseconds.
+    #[error("the database stayed locked by another writer for over {} s", BUSY_WAIT.as_secs())]
+    Busy,
     /// The file was written by a newer build; opening it could damage it.
     #[error("store schema version {found} is newer than this build supports ({supported})")]
     TooNew { found: i64, supported: i64 },
@@ -75,7 +83,34 @@ pub enum StoreError {
     Corrupt(String),
 }
 
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+        match e.sqlite_error_code() {
+            Some(DatabaseBusy | DatabaseLocked) => StoreError::Busy,
+            _ => StoreError::Sqlite(e),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// How long a write waits for another connection's write lock before it
+/// fails with [`StoreError::Busy`]. Generous: a local action must not be
+/// lost because a sync page was committing.
+pub const BUSY_WAIT: Duration = Duration::from_secs(20);
+
+/// SQLite's busy handler: sleep a millisecond and try again, until
+/// [`BUSY_WAIT`] is used up. SQLite's own timeout backs off to 100 ms sleeps,
+/// which would add up to 100 ms to a wait for a lock held 10 ms; this one
+/// starts the write within about a millisecond of the lock coming free.
+fn wait_for_lock(attempt: i32) -> bool {
+    if attempt as u128 >= BUSY_WAIT.as_millis() {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(1));
+    true
+}
 
 /// The store's id for an account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -180,6 +215,9 @@ pub struct Message {
 /// The local store. One SQLite connection; see the crate docs.
 pub struct Store {
     conn: Connection,
+    /// The longest this connection has held the write lock in one
+    /// transaction since the last [`Store::take_longest_write`].
+    longest_write: Cell<Duration>,
 }
 
 impl Store {
@@ -207,10 +245,55 @@ impl Store {
              PRAGMA foreign_keys = OFF;
              PRAGMA temp_store = MEMORY;",
         )?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.busy_handler(Some(wait_for_lock))?;
         schema::migrate(&mut conn)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            longest_write: Cell::new(Duration::ZERO),
+        })
+    }
+
+    /// The longest this connection held SQLite's write lock in one of its
+    /// batched write transactions (a sync page, a mailbox list, a reconvert
+    /// batch, a set of local actions) since the last call, and starts
+    /// counting again. While it holds the lock, another connection's write
+    /// waits; this is how long at worst.
+    pub fn take_longest_write(&self) -> Duration {
+        self.longest_write.replace(Duration::ZERO)
+    }
+
+    /// Runs `f` inside one read transaction, so every query in it sees the
+    /// same snapshot of the file even while another connection commits
+    /// (WAL). Inside a transaction already, `f` just runs in it.
+    pub fn snapshot<R>(&self, f: impl FnOnce(&Store) -> Result<R>) -> Result<R> {
+        if !self.conn.is_autocommit() {
+            return f(self);
+        }
+        self.conn.execute_batch("BEGIN DEFERRED")?;
+        let out = f(self);
+        // A read transaction has nothing to keep; ending it can only fail
+        // if the connection is broken, which the next call reports.
+        let _ = self.conn.execute_batch("COMMIT");
+        out
+    }
+
+    /// Leaves WAL checkpoints to the other connections on the file (`PRAGMA
+    /// wal_autocheckpoint = 0`). The connection whose commit crosses the
+    /// threshold runs the checkpoint itself, inside that commit's call; the
+    /// window's connection turns this on so a local action never pays for
+    /// copying a sync's pages into the main file. The sync side, which
+    /// writes nearly everything, keeps checkpointing.
+    pub fn leave_checkpoints_to_others(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA wal_autocheckpoint = 0")?;
+        Ok(())
+    }
+
+    /// SQLite's `data_version`: it changes when any other connection
+    /// (another `Store` in this process or another process) commits to the
+    /// file, and never for this connection's own commits.
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
     }
 
     /// The underlying connection, for measurement and diagnostics. Writing
@@ -297,9 +380,11 @@ impl Store {
         account: AccountId,
         mailboxes: &[doormat_model::Mailbox],
     ) -> Result<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let started = Instant::now();
         sync::set_mailboxes(&tx, account, mailboxes)?;
         tx.commit()?;
+        note_write(&self.longest_write, started);
         Ok(())
     }
 
@@ -327,7 +412,7 @@ impl Store {
     /// cursor commit together or not at all. Batching many upserts in one
     /// transaction is also what makes a first sync fast.
     pub fn begin_sync(&mut self, account: AccountId) -> Result<SyncBatch<'_>> {
-        SyncBatch::begin(&mut self.conn, account)
+        SyncBatch::begin(&mut self.conn, &self.longest_write, account)
     }
 
     /// Upserts one message in its own transaction, with `text` as its
@@ -478,6 +563,7 @@ impl Store {
     /// index). Returns how many were written; unknown ids are skipped.
     pub fn rewrite_texts(&mut self, rewrites: &[(MessageId, Body<'_>)], always: bool) -> Result<usize> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let started = Instant::now();
         let mut changed = 0;
         for (id, body) in rewrites {
             if sync::rewrite_text(&tx, *id, body, always)? {
@@ -485,6 +571,7 @@ impl Store {
             }
         }
         tx.commit()?;
+        note_write(&self.longest_write, started);
         Ok(changed)
     }
 
@@ -526,6 +613,11 @@ impl Store {
             .optional()?
             .map(MessageId))
     }
+}
+
+/// Keeps the longer of `started.elapsed()` and what `longest` holds.
+pub(crate) fn note_write(longest: &Cell<Duration>, started: Instant) {
+    longest.set(longest.get().max(started.elapsed()));
 }
 
 /// [`Role`] as stored: the number is its precedence when a message sits in

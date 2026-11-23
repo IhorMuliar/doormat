@@ -70,6 +70,47 @@ impl AttachmentRow {
     }
 }
 
+/// The catch-up list as one snapshot: the inbox and the unseen junk (each up
+/// to the limit asked for), how many each holds in all, and a fingerprint
+/// of all of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatchUp {
+    pub inbox: Vec<MessageRow>,
+    pub unseen_junk: Vec<MessageRow>,
+    pub inbox_count: u64,
+    pub unseen_junk_count: u64,
+    /// A hash of everything above: two reads with the same fingerprint
+    /// show the window the same thing. The sync loop compares it with the
+    /// window's last read to tell whether another process changed what is
+    /// on screen.
+    pub fingerprint: u64,
+}
+
+/// FNV-1a over the visible columns of the rows and the counts.
+fn fingerprint(lists: [&[MessageRow]; 2], counts: [u64; 2]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes.iter().chain(std::iter::once(&0xff)) {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for (list, count) in lists.iter().zip(counts) {
+        eat(&count.to_le_bytes());
+        for r in *list {
+            eat(&r.id.0.to_le_bytes());
+            eat(&r.account.0.to_le_bytes());
+            eat(&r.received_at.to_le_bytes());
+            eat(&[r.seen as u8, r.flagged as u8, r.has_attachments as u8, r.role.map_or(255, RoleRank::encode) as u8]);
+            eat(r.sender_name.as_deref().unwrap_or("").as_bytes());
+            eat(r.sender_email.as_deref().unwrap_or("").as_bytes());
+            eat(r.subject.as_bytes());
+            eat(r.preview.as_bytes());
+        }
+    }
+    h
+}
+
 /// How many of an account's messages have one list role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoleCount {
@@ -202,6 +243,25 @@ impl Store {
         rows.map(|r| finish(r?)).collect()
     }
 
+    /// The catch-up list: up to `limit` inbox rows and up to `limit` unseen
+    /// junk rows, newest first, with both counts, from one snapshot.
+    pub fn catch_up(&self, limit: usize) -> Result<CatchUp> {
+        self.snapshot(|s| {
+            let inbox = s.list(ListKind::Inbox, limit, None)?;
+            let unseen_junk = s.list(ListKind::UnseenJunk, limit, None)?;
+            let inbox_count = s.count(ListKind::Inbox)?;
+            let unseen_junk_count = s.count(ListKind::UnseenJunk)?;
+            let fingerprint = fingerprint([&inbox, &unseen_junk], [inbox_count, unseen_junk_count]);
+            Ok(CatchUp {
+                inbox,
+                unseen_junk,
+                inbox_count,
+                unseen_junk_count,
+                fingerprint,
+            })
+        })
+    }
+
     /// How many messages a list holds, e.g. for the junk count.
     pub fn count(&self, kind: ListKind) -> Result<u64> {
         let sql = format!("SELECT count(*) FROM messages {} WHERE {}", list_index(kind), list_filter(kind, ""));
@@ -247,6 +307,12 @@ impl Store {
     }
 
     fn read_message(&self, id: MessageId, originals: bool) -> Result<Option<Message>> {
+        // Three queries (the row, its mailboxes, its attachments) from one
+        // snapshot, so a sync committing between them cannot mix two states.
+        self.snapshot(|s| s.read_message_in(id, originals))
+    }
+
+    fn read_message_in(&self, id: MessageId, originals: bool) -> Result<Option<Message>> {
         let row = self
             .conn
             .prepare_cached(

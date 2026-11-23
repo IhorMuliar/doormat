@@ -51,14 +51,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     statusQueued = false
                     guard let model else { return }
                     status?.update(counts: model.loadProblem == nil && model.hasLoaded ? model.counts : nil,
-                                   problem: model.syncProblem ?? model.loadProblem)
+                                   problem: model.listProblem ?? model.syncProblem ?? model.loadProblem)
                 }
             }
         }
         model.onStatusChange = { _, _ in refreshStatus() }
-        model.onReloaded = { [weak self] in
+        let measuring = options.measure
+        model.onReloaded = { [weak self, weak model] in
             refreshStatus()
             self?.reportReadyOnce()
+            if measuring, let model { Self.logReload(model) }
         }
         model.start()
         LaunchMarks.mark("started")
@@ -68,6 +70,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let hotKey = HotKey { [weak panel] time in panel?.toggleFromHotKey(eventTime: time) }
         status.onClick = { [weak panel] time in panel?.toggleFromStatusItem(eventTime: time) }
         status.onCheckNow = { core.syncNow() }
+        // With no account yet, opening the panel looks for one at once, so
+        // an account just added in the terminal shows without waiting for
+        // the next timed pass.
+        panel.onShow = { [weak model] in
+            if model?.needsAccount == true { core.syncNow() }
+        }
         panel.anchor = { [weak status] in status?.buttonFrame }
         // A bench registers a combination nobody types (⌃⌥⇧⌘F19), so a
         // measurement run never swallows the owner's own ⌃⌥M.
@@ -85,7 +93,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.hotKey = hotKey
 
         if let mode = options.bench {
-            let bench = Bench(mode: mode, model: model, panel: panel, hotKey: hotKey, measure: measure)
+            let bench = Bench(mode: mode, model: model, panel: panel, hotKey: hotKey, measure: measure,
+                              syncNow: { core.syncNow() })
             self.bench = bench
             Task { await bench.run() }
         }
@@ -104,6 +113,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let marks = LaunchMarks.marks.map { "\($0.0)=\(String(format: "%.1f", $0.1.timeIntervalSince(start) * 1000))" }
         FileHandle.standardError.write(Data("measure launch \(marks.joined(separator: " ")) ready=\(String(format: "%.1f", ms))ms\n".utf8))
         bench?.launchReadyMs = ms
+    }
+
+    /// One line per list read (measuring only): counts and the sync caption
+    /// with any address replaced, so a run on a copy of real mail logs no
+    /// mail data.
+    private static func logReload(_ model: CatchUpModel) {
+        let problem = (model.listProblem ?? model.syncProblem ?? model.loadProblem).map(redact) ?? "none"
+        let line = "measure reload rows=\(model.rows.count) inbox=\(model.counts.inbox) junk=\(model.counts.junkUnseen) problem=\(problem)\n"
+        FileHandle.standardError.write(Data(line.utf8))
+    }
+
+    static func redact(_ text: String) -> String {
+        text.split(separator: " ", omittingEmptySubsequences: false)
+            .map { $0.contains("@") ? "<address>" : String($0) }
+            .joined(separator: " ")
     }
 
     /// Never shown (the app is an agent), but key equivalents are looked up

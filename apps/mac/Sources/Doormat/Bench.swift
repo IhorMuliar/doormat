@@ -15,6 +15,11 @@ import QuartzCore
 ///   change; then quit.
 /// - `show-key`: one short burst of 20 shows in which the panel really takes
 ///   key focus, the focus checks, and the ⌘C copy path through the menu.
+/// - `flow`: the real core against a test server, step by step with a
+///   script (`DOORMAT_FLOW_DIR`): after each step it prints `flow <step>`
+///   and waits for the script to write `go-<n>` there, so the script can
+///   check the server in between. Never run it on real mail: it logs the
+///   subjects it acts on.
 /// - `snapshot`: draws the panel's own views in light and dark into PNGs in
 ///   DOORMAT_SNAPSHOT_DIR (no screen capture, so no permission), for
 ///   the list, an open letter with links, a junk row, the toast and the
@@ -29,7 +34,7 @@ import QuartzCore
 /// synthesis and so a permission).
 @MainActor
 final class Bench {
-    enum Mode: String { case speed, memory, launch, showKey = "show-key", snapshot }
+    enum Mode: String { case speed, memory, launch, showKey = "show-key", snapshot, flow }
 
     var launchReadyMs: Double?
 
@@ -38,9 +43,12 @@ final class Bench {
     private let panel: PanelController
     private let hotKey: HotKey
     private let measure: Measure
+    private let syncNow: () -> Void
     private var awaiting: (prefix: String, resume: (Measure.Sample?) -> Void)?
 
-    init(mode: Mode, model: CatchUpModel, panel: PanelController, hotKey: HotKey, measure: Measure) {
+    init(mode: Mode, model: CatchUpModel, panel: PanelController, hotKey: HotKey, measure: Measure,
+         syncNow: @escaping () -> Void) {
+        self.syncNow = syncNow
         self.mode = mode
         self.model = model
         self.panel = panel
@@ -70,6 +78,9 @@ final class Bench {
         case .snapshot:
             await snapshots()
             NSApp.terminate(nil)
+        case .flow:
+            await flow()
+            NSApp.terminate(nil)
         }
     }
 
@@ -82,8 +93,15 @@ final class Bench {
         await pause(1000)
         report("panel-shown")
         model.handle(.toggleOpen)
-        await pause(500)
+        // Twice: a transient (graphics memory held for a second or two)
+        // shows in the first reading only.
+        await pause(300)
         report("letter-open")
+        await pause(2500)
+        report("letter-open-settled")
+        if case .loaded(let letter) = model.letter, let text = findTextView(in: panel.panel.contentView) {
+            emit("bench memory letter text-bytes=\(letter.text.utf8.count) view-height=\(Int(text.frame.height)) links=\(letter.links.count)")
+        }
         model.handle(.toggleOpen)
         await hide()
         await pause(1000)
@@ -171,6 +189,88 @@ final class Bench {
         board.clearContents()
         if !saved.isEmpty { board.writeObjects(saved) }
         emit("bench copy \(copied == letter.text ? "ok" : "failed (got \(copied?.count ?? 0) chars)") links-in-text=\(links)/\(letter.links.count)")
+    }
+
+    // MARK: Flow against a test server
+
+    private func flow() async {
+        guard let dir = ProcessInfo.processInfo.environment["DOORMAT_FLOW_DIR"] else {
+            return emit("flow failed: DOORMAT_FLOW_DIR is not set")
+        }
+        var step = 0
+        func next(_ line: String) async -> String {
+            step += 1
+            emit("flow \(step) \(line)")
+            let file = URL(fileURLWithPath: dir).appendingPathComponent("go-\(step)")
+            while true {
+                if let text = try? String(contentsOf: file, encoding: .utf8) { return text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                await pause(100)
+            }
+        }
+        func subject(_ id: Int64?) -> String { id.flatMap(model.row(id:))?.subject ?? "?" }
+        func caption() -> String { model.listProblem ?? model.syncProblem ?? "none" }
+
+        // 1. The first sync, and the server's inbox on screen.
+        guard await wait(seconds: 90, until: { self.model.syncState.lastSuccess != nil && !self.model.syncState.busy }) else {
+            return emit("flow failed: no successful sync (caption: \(caption()))")
+        }
+        _ = await wait(seconds: 3, until: { false })
+        let inbox = model.rows.filter { $0.place == .inbox }
+        _ = await next("synced inbox=\(model.counts.inbox) junk=\(model.counts.junkUnseen) rows=\(model.rows.count) caption=\(caption()) subjects=\(inbox.map(\.subject).joined(separator: "|"))")
+        _ = await show()
+        await pause(200)
+
+        // 2. Put away the first row: off the list at once, then on the server.
+        let first = model.selectedID
+        let firstSubject = subject(first)
+        let put = await self.next("key-") { self.post(keyCode: kVK_Delete, chars: "\u{7F}") }
+        _ = await next("putaway subject=\(firstSubject) gone-at-once=\(first.map { model.row(id: $0) == nil } ?? false) cpu=\(f(put?.value("cpu") ?? -1))ms frame=\(f(put?.value("frame") ?? -1))ms")
+
+        // 3. New mail with no key press: by the timer, then by syncNow.
+        for how in ["timer", "syncNow"] {
+            let wanted = await next("waiting-new-mail-\(how)")
+            let asked = CACurrentMediaTime()
+            if how == "syncNow" { syncNow() }
+            let shown = await wait(seconds: 90, until: { self.model.rows.contains { $0.subject == wanted } })
+            _ = await next("new-mail-\(how) shown=\(shown) after=\(f(CACurrentMediaTime() - asked))s selected-kept=\(model.selectedID != nil)")
+        }
+
+        // 4. Take back the put-away: back on screen and on the server.
+        if let first { model.click(first); model.click(first) }
+        let back = await self.next("key-") { self.post(keyCode: kVK_ANSI_Z, chars: "z") }
+        _ = await next("takeback subject=\(firstSubject) back-at-once=\(first.map { model.row(id: $0) != nil } ?? false) cpu=\(f(back?.value("cpu") ?? -1))ms")
+
+        // 5. Rescue a junk row and take it back; erase a junk row and take it back.
+        if let junk = model.rows.first(where: { $0.place == .junk }) {
+            model.click(junk.id); model.click(junk.id)
+            _ = await self.next("key-") { self.post(keyCode: kVK_ANSI_I, chars: "i") }
+            _ = await next("rescue subject=\(junk.subject) on-mat=\(model.row(id: junk.id)?.place == .inbox)")
+            _ = await self.next("key-") { self.post(keyCode: kVK_ANSI_Z, chars: "z") }
+            _ = await next("rescue-takeback subject=\(junk.subject) in-junk=\(model.row(id: junk.id)?.place == .junk)")
+            model.click(junk.id); model.click(junk.id)
+            _ = await self.next("key-") { self.post(keyCode: kVK_Delete, chars: "\u{7F}", modifiers: .shift) }
+            _ = await next("junk-erase subject=\(junk.subject) gone=\(model.row(id: junk.id) == nil)")
+            _ = await self.next("key-") { self.post(keyCode: kVK_ANSI_Z, chars: "z") }
+            _ = await next("junk-erase-takeback subject=\(junk.subject) in-junk=\(model.row(id: junk.id)?.place == .junk)")
+        } else {
+            _ = await next("no-junk-row")
+        }
+
+        // 6. The server goes away: the caption says so, keys stay instant.
+        _ = await next("waiting-server-down")
+        syncNow()
+        let down = await wait(seconds: 60, until: { self.model.syncProblem != nil })
+        var moves: [Measure.Sample] = []
+        for i in 0..<20 {
+            if let s = await self.next("key-", start: { self.post(keyCode: i % 2 == 0 ? kVK_ANSI_J : kVK_ANSI_K, chars: i % 2 == 0 ? "j" : "k") }) { moves.append(s) }
+        }
+        let cpu = moves.compactMap { $0.value("cpu") }.sorted()
+        _ = await next("server-down caption-shown=\(down) caption=\(caption()) keys=\(moves.count) cpu-median=\(f(cpu.isEmpty ? -1 : cpu[cpu.count / 2]))ms")
+        syncNow()
+        let asked = CACurrentMediaTime()
+        let recovered = await wait(seconds: 60, until: { self.model.syncProblem == nil })
+        _ = await next("server-back recovered=\(recovered) after=\(f(CACurrentMediaTime() - asked))s caption=\(caption())")
+        await hide()
     }
 
     private func snapshots() async {
@@ -300,7 +400,9 @@ final class Bench {
 
     private func report(_ label: String) {
         guard let u = ProcessStats.usage() else { return }
-        emit("bench memory \(label) footprint=\(mb(u.footprintBytes))MB resident=\(mb(u.residentBytes))MB cpu=\(f(u.cpuSeconds * 1000))ms wakeups=\(u.wakeups)")
+        var heap = malloc_statistics_t()
+        malloc_zone_statistics(nil, &heap)
+        emit("bench memory \(label) footprint=\(mb(u.footprintBytes))MB resident=\(mb(u.residentBytes))MB heap=\(mb(UInt64(heap.size_in_use)))MB cpu=\(f(u.cpuSeconds * 1000))ms wakeups=\(u.wakeups)")
     }
 
     private func summarize(_ label: String, _ samples: [Measure.Sample], _ names: [String]) {

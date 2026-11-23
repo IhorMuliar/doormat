@@ -16,16 +16,19 @@ use doormat_store::{Account, AccountId, Store};
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 
-use crate::api::{AccountInfo, AccountSetup, OutcomeError, SyncOutcome, VerifyOutcome};
+use crate::api::{AccountInfo, AccountSetup, ErrorKind, OutcomeError, SyncOutcome, VerifyOutcome};
 use crate::engine::{AccountSync, PassReport, SyncError, SyncOptions};
 use crate::facade::{CoreError, CoreResult, SecretSource};
-use crate::local::{Local, account_infos};
+use crate::local::{Local, WindowMark, account_infos};
 use crate::secrets::{Secret, SecretStore};
 
-/// JMAP listing page size the app uses. With the engine's fetch batches it
-/// bounds what a page holds in memory before its commit (the converted text,
-/// plus the originals while they are kept).
-const JMAP_PAGE: usize = 200;
+/// JMAP listing page size the app uses. A page commits in one transaction
+/// with its cursor, so this bounds how long a sync holds the write lock and
+/// so how long a window action can wait: on 1,500 public messages, 200 per
+/// page held it up to 139 ms, 50 up to 49 ms, 25 up to 32 ms (one large
+/// message alone takes about that; tests/write_lock.rs). It also bounds what
+/// a page holds in memory before its commit.
+const JMAP_PAGE: usize = 25;
 
 /// Makes the backend for an account. The sync side is generic over it so
 /// that tests can put a backend of their own (one that blocks, say) behind
@@ -182,6 +185,44 @@ pub struct Syncer<C: Connector = JmapConnector> {
     options: SyncOptions,
     connector: C,
     cancel: Option<Arc<Cancel>>,
+    /// What the window last read, to compare after another process writes.
+    window: Arc<WindowMark>,
+    /// `PRAGMA data_version` as of the last look (see
+    /// [`foreign_change`](Syncer::foreign_change)).
+    data_version: Option<i64>,
+}
+
+impl<C: Connector> Drop for Syncer<C> {
+    /// The runtime goes down in the background: a DNS lookup or another
+    /// blocking task still running must not hold up whoever drops this
+    /// (the sync loop's stop, the app quitting).
+    fn drop(&mut self) {
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// The kind of a failure, for a short caption.
+pub fn error_kind(e: &CoreError) -> ErrorKind {
+    match e {
+        CoreError::Backend { source, .. } => match source {
+            BackendError::Network(_) => ErrorKind::Offline,
+            BackendError::Auth(_) => ErrorKind::PasswordRefused,
+            BackendError::RateLimited => ErrorKind::ServerBusy,
+            BackendError::Config(_) => ErrorKind::Settings,
+            BackendError::Protocol(_) | BackendError::NotFound(_) | BackendError::CursorExpired => ErrorKind::Server,
+        },
+        CoreError::NoSecret(_) => ErrorKind::NoPassword,
+        CoreError::Secret(_) => ErrorKind::Keychain,
+        CoreError::Invalid(_) | CoreError::UnknownAccount(_) => ErrorKind::Settings,
+        CoreError::Store(_) => ErrorKind::Storage,
+        CoreError::UnknownMessage(_)
+        | CoreError::Runtime(_)
+        | CoreError::Busy
+        | CoreError::Lock { .. }
+        | CoreError::Stopped => ErrorKind::Other,
+    }
 }
 
 pub(crate) fn outcome_error(e: &CoreError) -> OutcomeError {
@@ -199,6 +240,7 @@ pub(crate) fn outcome_error(e: &CoreError) -> OutcomeError {
     };
     OutcomeError {
         message,
+        kind: error_kind(e),
         needs_attention,
     }
 }
@@ -245,6 +287,8 @@ impl<C: Connector> Syncer<C> {
             options,
             connector,
             cancel: None,
+            window: local.window_mark(),
+            data_version: None,
         }
     }
 
@@ -265,6 +309,43 @@ impl<C: Connector> Syncer<C> {
                 slot.insert(s)
             }
         })
+    }
+
+    /// True when another connection (another process, such as the CLI)
+    /// committed since the last look and what the window last read of the
+    /// catch-up list is no longer what the file holds. The window's own
+    /// actions do not count once it has read the list again; before it has
+    /// read it at all, any commit by another connection counts.
+    pub fn foreign_change(&mut self) -> CoreResult<bool> {
+        let window = self.window.clone();
+        let now = self.store()?.data_version()?;
+        let before = self.data_version.replace(now);
+        if before.is_none_or(|v| v == now) {
+            return Ok(false);
+        }
+        Ok(match window.get() {
+            None => true,
+            Some((limit, seen)) => self.store()?.catch_up(limit)?.fingerprint != seen,
+        })
+    }
+
+    /// Takes the other connections' commits so far as seen: call it after
+    /// telling the window to reload for a change of this side's own.
+    pub fn note_window_reloading(&mut self) -> CoreResult<()> {
+        let now = self.store()?.data_version()?;
+        self.data_version = Some(now);
+        Ok(())
+    }
+
+    /// Local actions not yet confirmed by the server, every account.
+    pub fn pending_actions(&mut self) -> CoreResult<u64> {
+        Ok(self.store()?.pending_operation_count()?)
+    }
+
+    /// The longest this side held the write lock in one transaction since
+    /// the last call (see `Store::take_longest_write`).
+    pub fn take_longest_write(&mut self) -> CoreResult<std::time::Duration> {
+        Ok(self.store()?.take_longest_write())
     }
 
     fn runtime(&mut self) -> CoreResult<&Runtime> {

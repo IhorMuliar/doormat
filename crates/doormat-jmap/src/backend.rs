@@ -134,6 +134,9 @@ struct RoleIds {
     inbox: String,
     archive: String,
     trash: String,
+    /// `None` for an account without a junk mailbox: then `Action::Junk`
+    /// fails as a configuration error and everything else works.
+    junk: Option<String>,
 }
 
 impl JmapBackend {
@@ -518,29 +521,40 @@ impl JmapBackend {
     }
 
     async fn move_to(&self, account: &str, id: &RemoteId, role: Role) -> BackendResult<()> {
-        let patch = |ids: &RoleIds| {
+        let patch = |ids: &RoleIds| -> BackendResult<Value> {
             let mailbox = match role {
                 Role::Archive => &ids.archive,
                 Role::Trash => &ids.trash,
+                Role::Junk => ids
+                    .junk
+                    .as_ref()
+                    .ok_or_else(|| BackendError::Config("the account has no junk mailbox".into()))?,
                 _ => &ids.inbox,
             };
             let mut p = json!({ "mailboxIds": { mailbox.clone(): true } });
-            if role == Role::Inbox {
+            match role {
                 // Back from Junk: drop the junk marker Stalwart set on
                 // delivery, so other clients stop showing it as spam.
-                p["keywords/$junk"] = Value::Null;
+                Role::Inbox => p["keywords/$junk"] = Value::Null,
+                // Into Junk: the marker a client sets to report spam, and
+                // no contrary verdict left beside it.
+                Role::Junk => {
+                    p["keywords/$junk"] = json!(true);
+                    p["keywords/$notjunk"] = Value::Null;
+                }
+                _ => {}
             }
-            p
+            Ok(p)
         };
         let ids = self.role_ids().await?;
-        match self.update_email(account, id, patch(&ids)).await? {
+        match self.update_email(account, id, patch(&ids)?).await? {
             Ok(()) => Ok(()),
             // The cached mailbox is gone (deleted or recreated elsewhere):
             // resolve the roles again and retry once.
             Err(e) if e.kind == "invalidProperties" && mentions(&e, "mailboxIds") => {
                 *self.roles.lock().await = None;
                 let ids = self.role_ids().await?;
-                self.update_email(account, id, patch(&ids))
+                self.update_email(account, id, patch(&ids)?)
                     .await?
                     .map_err(|e| set_error("Email", id, e))
             }
@@ -688,6 +702,7 @@ impl Backend for JmapBackend {
             inbox: find(Role::Inbox)?,
             archive: find(Role::Archive)?,
             trash: find(Role::Trash)?,
+            junk: pick(&list, Role::Junk),
         };
         *self.roles.lock().await = Some(ids);
         Ok(list)
@@ -773,7 +788,7 @@ impl Backend for JmapBackend {
         Ok(messages)
     }
 
-    /// Dismiss, Trash and Restore replace the message's whole mailbox set
+    /// Dismiss, Trash, Restore and Junk replace the message's whole mailbox set
     /// with the one target mailbox; the markers patch a single keyword.
     /// Sending the same action twice leaves the same state.
     async fn apply(&self, id: &RemoteId, action: &Action) -> BackendResult<()> {
@@ -782,6 +797,7 @@ impl Backend for JmapBackend {
             Action::Dismiss => self.move_to(&account, id, Role::Archive).await,
             Action::Trash => self.move_to(&account, id, Role::Trash).await,
             Action::Restore => self.move_to(&account, id, Role::Inbox).await,
+            Action::Junk => self.move_to(&account, id, Role::Junk).await,
             Action::SetSeen(on) => self.set_keyword(&account, id, "$seen", *on).await,
             Action::SetFlagged(on) => self.set_keyword(&account, id, "$flagged", *on).await,
         }

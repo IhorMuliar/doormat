@@ -41,7 +41,8 @@ Mail
   show <id>             headers, readable text, numbered links
   dismiss <id>...       out of the inbox, kept forever (archive)
   trash <id>...         to Trash (the provider purges it)
-  restore <id>...       back to the inbox
+  restore <id>...       back to the inbox (from Junk: tells the server it is not junk)
+  junk <id>...          back to Junk (reported to the server as junk)
   keep <id>... / unkeep <id>...    flag / unflag (the Kept list)
   read <id>... / unread <id>...
   search <words...> [--files] [-n N]
@@ -253,11 +254,12 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
             let ids = args.ids()?;
             show(&open()?, &ids)
         }
-        "dismiss" | "trash" | "restore" | "keep" | "unkeep" | "read" | "unread" => {
+        "dismiss" | "trash" | "restore" | "junk" | "keep" | "unkeep" | "read" | "unread" => {
             let action = match command {
                 "dismiss" => UserAction::Dismiss,
                 "trash" => UserAction::Trash,
                 "restore" => UserAction::Restore,
+                "junk" => UserAction::Junk,
                 "keep" => UserAction::Keep,
                 "unkeep" => UserAction::Unkeep,
                 "read" => UserAction::MarkSeen,
@@ -270,6 +272,7 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
                 UserAction::Dismiss => "dismissed",
                 UserAction::Trash => "moved to Trash",
                 UserAction::Restore => "restored to the inbox",
+                UserAction::Junk => "moved to Junk",
                 UserAction::Keep => "kept",
                 UserAction::Unkeep => "no longer kept",
                 UserAction::MarkSeen => "marked read",

@@ -45,7 +45,7 @@ fn op_from((id, account, remote_id, action, attempts, not_before, last_error): O
 /// replaces an older one still queued; actions in different classes commute.
 fn class(action: &Action) -> i64 {
     match action {
-        Action::Dismiss | Action::Trash | Action::Restore => 0,
+        Action::Dismiss | Action::Trash | Action::Restore | Action::Junk => 0,
         Action::SetSeen(_) => 1,
         Action::SetFlagged(_) => 2,
     }
@@ -56,6 +56,7 @@ fn encode(action: &Action) -> &'static str {
         Action::Dismiss => "dismiss",
         Action::Trash => "trash",
         Action::Restore => "restore",
+        Action::Junk => "junk",
         Action::SetSeen(true) => "seen:1",
         Action::SetSeen(false) => "seen:0",
         Action::SetFlagged(true) => "flagged:1",
@@ -68,6 +69,7 @@ fn decode(s: &str) -> Result<Action> {
         "dismiss" => Action::Dismiss,
         "trash" => Action::Trash,
         "restore" => Action::Restore,
+        "junk" => Action::Junk,
         "seen:1" => Action::SetSeen(true),
         "seen:0" => Action::SetSeen(false),
         "flagged:1" => Action::SetFlagged(true),
@@ -91,6 +93,7 @@ fn apply_local(conn: &Connection, account: AccountId, id: MessageId, action: &Ac
         Action::Dismiss => only(Role::Archive)?,
         Action::Trash => only(Role::Trash)?,
         Action::Restore => only(Role::Inbox)?,
+        Action::Junk => only(Role::Junk)?,
         Action::SetSeen(v) => {
             conn.prepare_cached("UPDATE messages SET seen = ?2 WHERE id = ?1")?
                 .execute(params![id.0, v])?;
@@ -158,10 +161,16 @@ impl Store {
     /// seen marker, or the flag) that the server has not confirmed yet is
     /// dropped, because the new one decides the end state. That also stops
     /// an old action, retried late, from overtaking a newer one.
+    ///
+    /// While another connection holds the write lock (a sync page
+    /// committing) it waits, up to `BUSY_WAIT`, then fails with
+    /// [`StoreError::Busy`] having written nothing.
     pub fn apply_action(&mut self, message: MessageId, action: &Action) -> Result<OperationId> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let started = std::time::Instant::now();
         let op = apply_one(&tx, message, action)?;
         tx.commit()?;
+        crate::note_write(&self.longest_write, started);
         Ok(op)
     }
 
@@ -169,11 +178,13 @@ impl Store {
     /// all of them, or (on any error, such as an unknown id) none.
     pub fn apply_actions(&mut self, messages: &[MessageId], action: &Action) -> Result<Vec<OperationId>> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let started = std::time::Instant::now();
         let ops = messages
             .iter()
             .map(|m| apply_one(&tx, *m, action))
             .collect::<Result<Vec<_>>>()?;
         tx.commit()?;
+        crate::note_write(&self.longest_write, started);
         Ok(ops)
     }
 

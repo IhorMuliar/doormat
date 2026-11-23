@@ -15,6 +15,10 @@ public protocol CoreWorker: Sendable {
         _ job: @escaping @Sendable () -> T,
         deliver: @escaping @MainActor @Sendable (T) -> Void
     )
+
+    /// Runs `body` on the main actor soon, from any thread, without waiting
+    /// behind core jobs (for the core's own callbacks).
+    func toMain(_ body: @escaping @MainActor @Sendable () -> Void)
 }
 
 /// The worker the app uses: one serial dispatch queue at user-initiated
@@ -34,6 +38,12 @@ public final class SerialCoreWorker: CoreWorker {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { deliver(value) }
             }
+        }
+    }
+
+    public func toMain(_ body: @escaping @MainActor @Sendable () -> Void) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { body() }
         }
     }
 }

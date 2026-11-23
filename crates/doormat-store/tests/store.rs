@@ -840,3 +840,93 @@ fn list_changes_are_net_changes_made_through_the_tracking_connection() {
     batch.commit().unwrap();
     assert!(sync.take_list_changes().unwrap());
 }
+
+#[test]
+fn junk_moves_back_to_junk_and_replaces_a_queued_move() {
+    let (mut s, a) = setup();
+    let id = s.upsert_message(a, &msg("j1", 10, "junk", "spam"), "x", None).unwrap();
+    s.apply_action(id, &Action::Restore).unwrap();
+    assert_eq!(s.count(ListKind::Inbox).unwrap(), 1);
+    s.apply_action(id, &Action::Junk).unwrap();
+    assert_eq!(s.count(ListKind::Inbox).unwrap(), 0);
+    assert_eq!(subjects(&s.list(ListKind::UnseenJunk, 10, None).unwrap()), ["spam"]);
+    let m = s.message(id).unwrap().unwrap();
+    assert_eq!((m.role, m.mailboxes.len()), (Some(Role::Junk), 1));
+    // One move queued: Junk replaced the Restore it undoes.
+    let queued: Vec<Action> = s.pending_operations().unwrap().into_iter().map(|o| o.action).collect();
+    assert_eq!(queued, [Action::Junk]);
+    // Erased, then taken back to Junk.
+    s.apply_action(id, &Action::Trash).unwrap();
+    s.apply_action(id, &Action::Junk).unwrap();
+    assert_eq!(s.message(id).unwrap().unwrap().role, Some(Role::Junk));
+    assert_eq!(s.pending_operations().unwrap().len(), 1);
+    // A sync before the server saw it does not undo it on screen.
+    s.upsert_message(a, &msg("j1", 10, "trash", "spam"), "x", None).unwrap();
+    assert_eq!(s.message(id).unwrap().unwrap().role, Some(Role::Junk));
+}
+
+/// A write that meets another connection's write lock waits for it instead
+/// of failing; one that cannot get it at all is the distinct `Busy` error.
+#[test]
+fn a_write_waits_for_the_lock_and_busy_is_its_own_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d.db");
+    let mut s = Store::open(&path).unwrap();
+    let a = s.add_account(AccountKind::Jmap, "me@example.com", None).unwrap();
+    s.set_mailboxes(a, &mailboxes()).unwrap();
+    let id = s.upsert_message(a, &msg("r1", 1, "in", "x"), "x", None).unwrap();
+
+    // Another writer holds the lock for 300 ms: the action waits it out.
+    let holder = std::thread::spawn({
+        let path = path.clone();
+        move || {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch("BEGIN IMMEDIATE; UPDATE settings SET value = value WHERE 0;").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            c.execute_batch("COMMIT").unwrap();
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let t = std::time::Instant::now();
+    s.apply_action(id, &Action::SetSeen(true)).unwrap();
+    let waited = t.elapsed();
+    holder.join().unwrap();
+    assert!(waited >= std::time::Duration::from_millis(200), "it waited: {waited:?}");
+    assert!(waited < std::time::Duration::from_millis(400), "and went at once after: {waited:?}");
+
+    // SQLite's busy error itself maps to `StoreError::Busy`.
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.busy_timeout(std::time::Duration::ZERO).unwrap();
+    let e = other.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+    assert!(matches!(StoreError::from(e), StoreError::Busy));
+}
+
+/// Reads inside one snapshot see one state of the file, whatever another
+/// connection commits meanwhile.
+#[test]
+fn a_snapshot_reads_one_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d.db");
+    let mut s = Store::open(&path).unwrap();
+    let a = s.add_account(AccountKind::Jmap, "me@example.com", None).unwrap();
+    s.set_mailboxes(a, &mailboxes()).unwrap();
+    s.upsert_message(a, &msg("r1", 1, "in", "one"), "x", None).unwrap();
+    let mut other = Store::open(&path).unwrap();
+    let (before, during) = s
+        .snapshot(|s| {
+            let before = s.count(ListKind::Inbox)?;
+            other.upsert_message(a, &msg("r2", 2, "in", "two"), "x", None).unwrap();
+            Ok((before, s.list(ListKind::Inbox, 10, None)?.len() as u64))
+        })
+        .unwrap();
+    assert_eq!((before, during), (1, 1), "the commit is not seen inside the snapshot");
+    assert_eq!(s.count(ListKind::Inbox).unwrap(), 2, "and is seen after it");
+    let c = s.catch_up(10).unwrap();
+    assert_eq!((c.inbox.len(), c.inbox_count), (2, 2));
+    let same = s.catch_up(10).unwrap();
+    assert_eq!(c.fingerprint, same.fingerprint);
+    other.apply_action(c.inbox[0].id, &Action::SetSeen(true)).unwrap();
+    assert_ne!(s.catch_up(10).unwrap().fingerprint, c.fingerprint, "a visible change moves it");
+}

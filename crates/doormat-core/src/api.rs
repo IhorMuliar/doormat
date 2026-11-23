@@ -88,6 +88,18 @@ impl Location {
     }
 }
 
+/// The catch-up list as the window reads it, from one snapshot: the inbox
+/// and the unseen junk (each up to the limit), their full counts, and the
+/// address of each account, by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatchUpList {
+    pub inbox: Vec<MessageSummary>,
+    pub unseen_junk: Vec<MessageSummary>,
+    pub inbox_count: u64,
+    pub unseen_junk_count: u64,
+    pub addresses: Vec<(i64, String)>,
+}
+
 /// Where a page of a list or of results ended. Pass the last row's
 /// position to get the next page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -237,6 +249,8 @@ pub enum UserAction {
     Trash,
     /// Back to the inbox.
     Restore,
+    /// Back to Junk (reported as junk to the provider).
+    Junk,
     /// Flag it: into the Kept list.
     Keep,
     Unkeep,
@@ -251,6 +265,7 @@ impl UserAction {
             UserAction::Dismiss => Action::Dismiss,
             UserAction::Trash => Action::Trash,
             UserAction::Restore => Action::Restore,
+            UserAction::Junk => Action::Junk,
             UserAction::Keep => Action::SetFlagged(true),
             UserAction::Unkeep => Action::SetFlagged(false),
             UserAction::MarkSeen => Action::SetSeen(true),
@@ -259,10 +274,36 @@ impl UserAction {
     }
 }
 
+/// What kind of failure stopped a sync, coarse enough to say in a few
+/// words to the owner (see `SyncState::error`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorKind {
+    /// The server could not be reached.
+    Offline,
+    /// The server refused the password.
+    PasswordRefused,
+    /// No password is saved for the account.
+    NoPassword,
+    /// The Keychain could not be read.
+    Keychain,
+    /// The server asked us to slow down.
+    ServerBusy,
+    /// The server answered with something wrong or unexpected.
+    Server,
+    /// The account is set up wrongly on our side (its URL, its kind).
+    Settings,
+    /// The local store could not be read or written.
+    Storage,
+    /// Anything else.
+    Other,
+}
+
 /// Why an account's sync stopped, for display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutcomeError {
+    /// The full reason, for the log and the CLI.
     pub message: String,
+    pub kind: ErrorKind,
     /// Retrying will not help until the owner acts (password refused,
     /// account set up wrongly).
     pub needs_attention: bool,

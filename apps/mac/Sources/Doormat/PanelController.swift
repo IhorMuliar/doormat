@@ -26,6 +26,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// False only for bench runs on a Mac someone is using: the panel is
     /// then shown without becoming key, so measuring never takes their typing.
     var takesKeyFocus = true
+    /// Called each time the panel is shown (after it is on screen).
+    var onShow: (() -> Void)?
 
     init(model: CatchUpModel, measure: Measure) {
         self.model = model
@@ -63,6 +65,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         position()
         if takesKeyFocus { panel.makeKeyAndOrderFront(nil) } else { panel.orderFrontRegardless() }
         Measure.signposter.endInterval("show", interval)
+        onShow?()
         guard measure.enabled else { return }
         measure.attach(to: host)
         pendingShow = PendingShow(eventTime: eventTime)

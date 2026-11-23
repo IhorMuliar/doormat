@@ -26,7 +26,7 @@ public struct Letter: Equatable, Sendable {
   public var files: [MailFile]
   public var needsOriginal: Bool  // image-only mail: the text cannot stand in for it
 }
-public enum MailAction: Equatable, Sendable { case putAway, erase, restore, setSeen(Bool), setFlagged(Bool) }
+public enum MailAction: Equatable, Sendable { case putAway, erase, restore, junk, setSeen(Bool), setFlagged(Bool) }  // junk: back to Junk (takes back a rescue or a junk erase)
 public struct Counts: Equatable, Sendable { public var inbox: Int; public var junkUnseen: Int }
 public struct SyncState: Equatable, Sendable { public var busy: Bool; public var lastSuccess: Date?; public var error: String? }
 public protocol MailCore: AnyObject, Sendable {

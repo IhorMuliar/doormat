@@ -135,9 +135,6 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
     private let note = NSTextField(wrappingLabelWithString: "")
     private let files = NSTextField(wrappingLabelWithString: "")
     private let rule = RuleView()
-    private let storage = NSTextStorage()
-    private let layoutManager = NSLayoutManager()
-    private let container = NSTextContainer(size: NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude))
     private let text: NSTextView
     private var shown: (id: Int64, state: CatchUpModel.LetterState?)?
     private var measured: (width: CGFloat, height: CGFloat, text: CGFloat)?
@@ -145,10 +142,15 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
     private static let left: CGFloat = 18, right: CGFloat = 8, gap: CGFloat = 6
 
     init() {
-        storage.addLayoutManager(layoutManager)
-        container.lineFragmentPadding = 0
-        layoutManager.addTextContainer(container)
-        text = NSTextView(frame: .zero, textContainer: container)
+        // TextKit 2. With TextKit 1, a letter taller than about the list's
+        // height made AppKit hold some 55-60 MB of graphics memory for a
+        // second or two after opening (measured; the footprint went from 19
+        // to 80 MB and settled at 30). TextKit 2 costs more CPU per opened
+        // letter (about 7 ms against 2 on a real 753-byte letter with four
+        // links) and holds nothing.
+        text = NSTextView(usingTextLayoutManager: true)
+        text.textContainer?.lineFragmentPadding = 0
+        text.textContainer?.widthTracksTextView = false
         super.init(frame: .zero)
         text.isEditable = false
         text.isSelectable = true
@@ -185,21 +187,21 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
         case .loaded(let letter):
             meta.stringValue = "\(row.senderEmail) · to \(letter.deliveredTo ?? letter.to.joined(separator: ", "))"
             note.stringValue = letter.needsOriginal ? "This letter is mostly pictures; its text cannot stand in for it." : ""
-            storage.setAttributedString(Self.attributed(letter))
+            text.textStorage?.setAttributedString(Self.attributed(letter))
             files.stringValue = letter.files
                 .map { "\($0.name) · \(ByteCountFormatter.string(fromByteCount: $0.size, countStyle: .file))" }
                 .joined(separator: "\n")
         case .failed(let problem):
             meta.stringValue = row.senderEmail
             note.stringValue = ""
-            storage.setAttributedString(Self.plain(problem, color: .secondaryLabelColor))
+            text.textStorage?.setAttributedString(Self.plain(problem, color: .secondaryLabelColor))
             files.stringValue = ""
         case .loading, nil:
             // Only for the moment before the text arrives; usually it was
             // prefetched when the row was selected.
             meta.stringValue = row.senderEmail
             note.stringValue = ""
-            storage.setAttributedString(Self.plain(row.preview, color: .secondaryLabelColor))
+            text.textStorage?.setAttributedString(Self.plain(row.preview, color: .secondaryLabelColor))
             files.stringValue = ""
         }
         note.isHidden = note.stringValue.isEmpty
@@ -211,9 +213,12 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
     func height(forWidth width: CGFloat) -> CGFloat {
         if let measured, measured.width == width { return measured.height }
         let inner = max(50, width - Self.left - Self.right)
-        container.size = NSSize(width: inner, height: CGFloat.greatestFiniteMagnitude)
-        layoutManager.ensureLayout(for: container)
-        let textHeight = ceil(layoutManager.usedRect(for: container).height)
+        text.textContainer?.size = NSSize(width: inner, height: CGFloat.greatestFiniteMagnitude)
+        var textHeight: CGFloat = 0
+        if let layout = text.textLayoutManager {
+            layout.ensureLayout(for: layout.documentRange)
+            textHeight = ceil(layout.usageBoundsForTextContainer.height)
+        }
         var h: CGFloat = 4 + 15 + Self.gap + textHeight
         if !note.isHidden { h += Self.gap + labelHeight(note, inner) }
         if !files.isHidden { h += Self.gap + labelHeight(files, inner) }

@@ -167,9 +167,44 @@ struct CatchUpModelTests {
         #expect(model.row(id: 10)?.place == .inbox)
         #expect(model.selectedID == 10)
         #expect(model.counts == Counts(inbox: 10, junkUnseen: 4))
-        #expect(model.undoDepth == 0)
         worker.drain()
         #expect(core.snapshot(of: 10)?.place == .inbox)
+    }
+
+    @Test func takeBackOfARescueReturnsItToJunk() {
+        select(10)
+        model.handle(.rescue)
+        worker.drain()
+        #expect(model.handle(.takeBack))
+        #expect(ids == Array(1...14))
+        #expect(model.row(id: 10)?.place == .junk)
+        #expect(model.selectedID == 10)
+        #expect(model.counts == Counts(inbox: 9, junkUnseen: 5))
+        worker.drain()
+        #expect(core.snapshot(of: 10)?.place == .junk)
+    }
+
+    @Test func takeBackOfAJunkEraseReturnsItToJunk() {
+        select(11)
+        model.handle(.erase)
+        #expect(!ids.contains(11))
+        #expect(model.toast?.canTakeBack == true)
+        worker.drain()
+        #expect(core.snapshot(of: 11)?.place == .trash)
+        model.handle(.takeBack)
+        #expect(model.row(id: 11)?.place == .junk)
+        #expect(ids == Array(1...14))
+        worker.drain()
+        #expect(core.snapshot(of: 11)?.place == .junk)
+    }
+
+    @Test func aListThatCannotBeReadAtAllIsSaidInsteadOfTheList() {
+        let broken = CatchUpModel(core: UnavailableCore(reason: "The store is damaged."), worker: worker)
+        broken.start()
+        worker.drain()
+        #expect(broken.loadProblem == "The store is damaged.")
+        #expect(broken.rows.isEmpty)
+        #expect(!broken.handle(.putAway))
     }
 
     @Test func rescueOnAMatRowDoesNothing() {
@@ -287,9 +322,50 @@ struct CatchUpModelTests {
         core.vanish(1)
         model.handle(.putAway)
         worker.drain()
-        #expect(model.toast?.text.hasPrefix("Could not save that") == true)
+        #expect(model.toast?.text.hasPrefix("Not done") == true)
         #expect(!ids.contains(1))
         #expect(model.counts.inbox == 8)
+    }
+
+    @Test func aRefusedActionComesBackOnScreenAndCannotBeTakenBack() {
+        core.refuseNext = true
+        model.handle(.putAway)
+        #expect(!ids.contains(1))
+        worker.drain()
+        // The core refused it: the row is back, and Z has nothing to undo.
+        #expect(ids.contains(1))
+        #expect(model.undoDepth == 0)
+        #expect(model.toast?.text.hasPrefix("Not done") == true)
+        #expect(core.snapshot(of: 1)?.place == .inbox)
+    }
+
+    @Test func aListThatCannotBeReadAfterItWasShownStaysOnScreen() {
+        core.failReads = true
+        model.reload()
+        worker.drain()
+        #expect(ids == Array(1...14))
+        #expect(model.listProblem != nil)
+        #expect(model.loadProblem == nil)
+        core.failReads = false
+        model.reload()
+        worker.drain()
+        #expect(model.listProblem == nil)
+    }
+
+    @Test func aBurstOfCoreCallbacksBecomesOneReloadOnTheMainThread() {
+        let events = CoreEvents(model: model, worker: worker)
+        for _ in 0..<50 { events.changed() }
+        for n in 0..<20 { events.state(SyncState(busy: n % 2 == 0, lastSuccess: nil, error: n == 19 ? "Offline" : nil)) }
+        // One hop for the changes, one for the states.
+        #expect(worker.pending == 2)
+        worker.drain()
+        #expect(model.syncProblem == "Offline")
+    }
+
+    @Test func noAccountIsTold() {
+        CoreEvents(model: model, worker: worker).state(SyncState(busy: false, lastSuccess: nil, error: SyncState.noAccount))
+        worker.drain()
+        #expect(model.needsAccount)
     }
 
     @Test func emptyListHasNoSelection() {

@@ -4,9 +4,12 @@
 //!
 //! - **The window's calls** ([`MailCore::catch_up`], [`MailCore::counts`],
 //!   [`MailCore::letter`], [`MailCore::apply`]) run on the caller's thread
-//!   (the main thread) against the core's [`Local`] half: one SQLite
-//!   connection of their own, no network, no sync lock. They return in
-//!   microseconds even while a sync pass is in the middle of a slow request.
+//!   against the core's [`Local`] half: one SQLite connection of their own,
+//!   no network, no sync lock. They return in well under a millisecond
+//!   even while a sync pass waits on a slow request. Call them off the main
+//!   thread all the same (the window uses a worker): an `apply` waits while
+//!   a sync page commits (tens of milliseconds at worst), and a damaged or
+//!   locked file can make any of them slow.
 //! - **Sync** runs on one background thread ([`MailCore::start`]): the
 //!   core's [`SyncLoop`] with its own connection, the tokio runtime and the
 //!   backends. It reports through a [`MailObserver`] the window implements.
@@ -46,6 +49,12 @@ pub enum MailError {
     /// the list was read. Reload the list.
     #[error("no message with id {id}")]
     UnknownMessage { id: i64 },
+    /// Another writer held the database's write lock for over 20 s, so
+    /// nothing was applied. Sync transactions are kept to tens of
+    /// milliseconds, so this means a hung writer (or a tool holding a
+    /// transaction open). Try again; show it if it persists.
+    #[error("the database is busy")]
+    Busy,
     /// The store could not be read or written (a damaged file, a full
     /// disk, a store made by a newer build).
     #[error("{message}")]
@@ -59,6 +68,7 @@ impl From<CoreError> for MailError {
     fn from(e: CoreError) -> Self {
         match e {
             CoreError::UnknownMessage(id) => MailError::UnknownMessage { id },
+            CoreError::Store(doormat_core::StoreError::Busy) => MailError::Busy,
             CoreError::Store(e) => MailError::Store { message: e.to_string() },
             other => MailError::Other {
                 message: other.to_string(),
@@ -163,8 +173,12 @@ pub enum MailAction {
     PutAway,
     /// Never wanted again: to Trash, which the provider purges.
     Erase,
-    /// Back to the inbox.
+    /// Back to the inbox. Out of Junk this also tells the server the
+    /// message is not junk (its `$junk` marker is removed).
     Restore,
+    /// Back to Junk, reported to the server as junk: undoes a rescue to
+    /// the inbox, or an erase of a junk message.
+    Junk,
     SetSeen(bool),
     SetFlagged(bool),
 }
@@ -175,6 +189,7 @@ impl From<MailAction> for UserAction {
             MailAction::PutAway => UserAction::Dismiss,
             MailAction::Erase => UserAction::Trash,
             MailAction::Restore => UserAction::Restore,
+            MailAction::Junk => UserAction::Junk,
             MailAction::SetSeen(true) => UserAction::MarkSeen,
             MailAction::SetSeen(false) => UserAction::MarkUnseen,
             MailAction::SetFlagged(true) => UserAction::Keep,
@@ -198,10 +213,18 @@ pub struct SyncState {
     /// A sync of this database is running (here, or in another process
     /// such as the `doormat` CLI, which the loop is waiting for).
     pub busy: bool,
-    /// When a full pass last finished with every account in order.
+    /// When a full pass last finished with every account in order and no
+    /// local action left unsent.
     pub last_success: Option<SystemTime>,
-    /// Why the last sync failed, one `address: reason` per account; `None`
-    /// once a pass succeeds again.
+    /// What is wrong, in a few words for a caption: "Offline", "Password
+    /// refused for <address>", "No password saved for <address>", "Keychain
+    /// not available", "Server busy, retrying later", "Server problem",
+    /// "Check the account settings for <address>", "Local storage problem",
+    /// "Sync problem", "No account yet" (the store has no account: show how
+    /// to add one), and "1 action not sent yet" / "<n> actions not sent
+    /// yet" while local actions wait for the server. Several are joined
+    /// with " · ". The full reasons go to standard error. `None` when all
+    /// is well.
     pub error: Option<String>,
 }
 
@@ -244,9 +267,9 @@ impl SyncObserver for Relay {
 pub struct MailCore {
     local: Local,
     secrets: Arc<dyn SecretStore>,
-    /// The running loop. Held only for an instant: [`MailCore::stop`]
-    /// takes the loop out before joining its thread.
-    running: Mutex<Option<SyncLoop>>,
+    /// The running loop. Held only for an instant, never while waiting for
+    /// the loop's thread: an observer callback may call back in.
+    running: Mutex<Option<Arc<SyncLoop>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -291,17 +314,6 @@ impl MailCore {
             running: Mutex::new(None),
         }))
     }
-
-    /// The account address for each account id, for a batch of rows.
-    fn addresses(&self) -> Result<impl Fn(i64) -> String, MailError> {
-        let all = self.local.account_addresses()?;
-        Ok(move |id| {
-            all.iter()
-                .find(|(a, _)| *a == id)
-                .map(|(_, address)| address.clone())
-                .unwrap_or_default()
-        })
-    }
 }
 
 #[uniffi::export]
@@ -324,28 +336,33 @@ impl MailCore {
     }
 
     /// The catch-up list: the inbox newest first, then the junk not seen
-    /// yet, newest first. `limit` caps each of the two parts, so junk always
-    /// shows however full the inbox is. Two index range scans.
+    /// yet, newest first, both read from one snapshot. `limit` caps each of
+    /// the two parts, so junk always shows however full the inbox is.
     pub fn catch_up(&self, limit: NativeInt) -> Result<Vec<MailRow>, MailError> {
         let limit = u32::try_from(limit.0.max(0)).unwrap_or(u32::MAX);
-        let inbox = self.local.list(doormat_core::MailList::Inbox, limit, None)?;
-        let junk = self.local.list(doormat_core::MailList::UnseenJunk, limit, None)?;
-        let address = self.addresses()?;
-        Ok(inbox
-            .into_iter()
-            .chain(junk)
-            .map(|m| {
-                let account = address(m.account_id);
-                row(m, account)
-            })
+        let list = self.local.catch_up(limit)?;
+        let address = |id: i64| {
+            list.addresses
+                .iter()
+                .find(|(a, _)| *a == id)
+                .map(|(_, address)| address.clone())
+                .unwrap_or_default()
+        };
+        Ok(list
+            .inbox
+            .iter()
+            .chain(&list.unseen_junk)
+            .map(|m| row(m.clone(), address(m.account_id)))
             .collect())
     }
 
-    /// How many messages are in the inbox, and how much junk is unseen.
+    /// How many messages are in the inbox, and how much junk is unseen,
+    /// from one snapshot.
     pub fn counts(&self) -> Result<Counts, MailError> {
+        let (inbox, junk) = self.local.counts()?;
         Ok(Counts {
-            inbox: NativeInt::of(self.local.count(doormat_core::MailList::Inbox)?),
-            junk_unseen: NativeInt::of(self.local.count(doormat_core::MailList::UnseenJunk)?),
+            inbox: NativeInt::of(inbox),
+            junk_unseen: NativeInt::of(junk),
         })
     }
 
@@ -383,11 +400,13 @@ impl MailCore {
 
     /// Applies `action` to every message in `ids` locally and queues it for
     /// the server, in one transaction: all of them or, if any id is
-    /// unknown, none. Returns at once; then wakes the sync thread to send
-    /// it, so the server has it a round trip later.
+    /// unknown, none. Then wakes the sync thread to send it, so the server
+    /// has it a round trip later. While a sync page commits it waits for it
+    /// (tens of milliseconds at worst); after 20 s of another writer's lock
+    /// it fails with [`MailError::Busy`] and applies nothing.
     pub fn apply(&self, action: MailAction, ids: Vec<i64>) -> Result<(), MailError> {
         self.local.apply_all(&ids, action.into())?;
-        if let Some(running) = lock(&self.running).as_ref() {
+        if let Some(running) = self.running() {
             running.flush_soon();
         }
         Ok(())
@@ -395,47 +414,72 @@ impl MailCore {
 
     /// Starts the sync thread: a pass at once (after reconverting stored
     /// text if this build's converter is newer), then one every `interval`
-    /// seconds, at once after [`sync_now`](MailCore::sync_now), and a send
-    /// of queued actions after every [`apply`](MailCore::apply). It reports
-    /// to `observer` on its own thread. Starting again replaces the running
-    /// loop.
+    /// seconds (clamped to 1 s .. 1 day; 60 if not a number), at once after
+    /// [`sync_now`](MailCore::sync_now), and a send of queued actions after
+    /// every [`apply`](MailCore::apply). It reports to `observer` on its own
+    /// thread. While a loop is running (not stopping), starting again does
+    /// nothing: the first observer and interval stay.
     #[uniffi::method(default(interval = 60.0))]
     pub fn start(&self, observer: Arc<dyn MailObserver>, interval: f64) {
-        self.stop();
-        let interval = if interval.is_finite() && interval >= 1.0 {
-            Duration::from_secs_f64(interval)
-        } else {
+        let interval = if interval.is_nan() {
             Duration::from_secs(60)
+        } else {
+            Duration::from_secs_f64(interval.clamp(1.0, 86_400.0))
         };
+        // One lock around the check and the publish, so two starts cannot
+        // both spawn, and an apply or sync_now right after start always
+        // finds the loop to wake. Nothing here waits for a thread.
+        let mut running = lock(&self.running);
+        if running.as_ref().is_some_and(|r| !r.is_stopping()) {
+            return;
+        }
         let syncer = Syncer::new(&self.local, self.secrets.clone(), SyncOptions::default());
         let options = LoopOptions {
             interval,
             ..LoopOptions::default()
         };
         match SyncLoop::start(syncer, Arc::new(Relay(observer.clone())), options) {
-            Ok(running) => *lock(&self.running) = Some(running),
-            Err(e) => observer.state(SyncState {
-                busy: false,
-                last_success: None,
-                error: Some(e.to_string()),
-            }),
+            Ok(started) => *running = Some(Arc::new(started)),
+            Err(e) => {
+                drop(running);
+                observer.state(SyncState {
+                    busy: false,
+                    last_success: None,
+                    error: Some(e.to_string()),
+                });
+            }
         }
     }
 
     /// Asks the sync thread for a full pass now. Returns at once.
     pub fn sync_now(&self) {
-        if let Some(running) = lock(&self.running).as_ref() {
+        if let Some(running) = self.running() {
             running.sync_now();
         }
     }
 
-    /// Ends the sync thread: cancels a network wait in progress and joins
-    /// the thread. What it had committed stays. Safe to call when stopped.
+    /// Ends the sync thread: cancels a network wait in progress and waits
+    /// for the thread to finish, so no observer callback starts after this
+    /// returns. What it had committed stays. Safe to call when stopped,
+    /// twice, or from several threads at once. Called from inside an
+    /// observer callback, it only asks the thread to end once the callback
+    /// returns (no further callbacks are made).
     pub fn stop(&self) {
-        let running = lock(&self.running).take();
-        if let Some(running) = running {
-            running.stop();
+        let Some(running) = self.running() else {
+            return;
+        };
+        running.stop();
+        let mut slot = lock(&self.running);
+        if slot.as_ref().is_some_and(|r| Arc::ptr_eq(r, &running)) {
+            *slot = None;
         }
+    }
+}
+
+impl MailCore {
+    /// The running loop, if any, without holding the lock while it is used.
+    fn running(&self) -> Option<Arc<SyncLoop>> {
+        lock(&self.running).clone()
     }
 }
 

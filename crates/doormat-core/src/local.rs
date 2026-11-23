@@ -3,12 +3,12 @@
 //! single-syncer lock.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use doormat_store::{ListPosition, MessageId, Store, StoreError};
 
 use crate::api::{
-    AccountInfo, FileHit, FileView, LinkView, Location, MailList, MessageSummary, MessageView, PagePosition,
+    AccountInfo, CatchUpList, FileHit, FileView, LinkView, Location, MailList, MessageSummary, MessageView, PagePosition,
     Person, UserAction,
 };
 use crate::facade::{CoreError, CoreResult};
@@ -31,6 +31,25 @@ pub struct Local {
     /// shares it.
     lock_path: PathBuf,
     store: Mutex<Store>,
+    window: Arc<WindowMark>,
+}
+
+/// What the window last read of the catch-up list: the limit it asked for
+/// and the fingerprint of what it got (`doormat_store::CatchUp`). Shared
+/// with the [`crate::Syncer`] made from this [`Local`], which compares it
+/// with the file after another process wrote to it, to tell whether the
+/// window is stale.
+#[derive(Debug, Default)]
+pub(crate) struct WindowMark(Mutex<Option<(usize, u64)>>);
+
+impl WindowMark {
+    pub(crate) fn get(&self) -> Option<(usize, u64)> {
+        *lock(&self.0)
+    }
+
+    fn set(&self, limit: usize, fingerprint: u64) {
+        *lock(&self.0) = Some((limit, fingerprint));
+    }
 }
 
 /// Locks a mutex, taking it over even if a panic poisoned it: the store's
@@ -88,6 +107,7 @@ impl Local {
                 .map_err(|e| CoreError::Invalid(format!("cannot create {}: {e}", dir.display())))?;
         }
         let mut store = Store::open(&path)?;
+        store.leave_checkpoints_to_others()?;
         // Resolved now that the file exists.
         let canonical = std::fs::canonicalize(&path)
             .map_err(|e| CoreError::Invalid(format!("cannot resolve {}: {e}", path.display())))?;
@@ -99,6 +119,7 @@ impl Local {
             path,
             lock_path: sync_lock_path(&canonical),
             store: Mutex::new(store),
+            window: Arc::default(),
         })
     }
 
@@ -114,6 +135,35 @@ impl Local {
 
     fn store(&self) -> MutexGuard<'_, Store> {
         lock(&self.store)
+    }
+
+    pub(crate) fn window_mark(&self) -> Arc<WindowMark> {
+        self.window.clone()
+    }
+
+    /// The catch-up list (the inbox, then the unseen junk, each up to
+    /// `limit`) with both counts and the account addresses, all from one
+    /// snapshot, so a sync committing meanwhile cannot show a message twice
+    /// or count it in the wrong list. Recorded as what the window shows.
+    pub fn catch_up(&self, limit: u32) -> CoreResult<CatchUpList> {
+        let store = self.store();
+        let (c, accounts) = store.snapshot(|s| Ok((s.catch_up(limit as usize)?, s.accounts()?)))?;
+        drop(store);
+        self.window.set(limit as usize, c.fingerprint);
+        Ok(CatchUpList {
+            inbox: c.inbox.into_iter().map(MessageSummary::from_row).collect(),
+            unseen_junk: c.unseen_junk.into_iter().map(MessageSummary::from_row).collect(),
+            inbox_count: c.inbox_count,
+            unseen_junk_count: c.unseen_junk_count,
+            addresses: accounts.into_iter().map(|a| (a.id.0, a.address)).collect(),
+        })
+    }
+
+    /// The inbox count and the unseen junk count, from one snapshot.
+    pub fn counts(&self) -> CoreResult<(u64, u64)> {
+        Ok(self.store().snapshot(|s| {
+            Ok((s.count(doormat_store::ListKind::Inbox)?, s.count(doormat_store::ListKind::UnseenJunk)?))
+        })?)
     }
 
     /// Every account, in the order they were added.
@@ -142,11 +192,17 @@ impl Local {
     /// stored originals are not read (see [`original_html`](Local::original_html)).
     pub fn message(&self, id: i64) -> CoreResult<Option<MessageView>> {
         let store = self.store();
-        let Some(m) = store.message_for_reading(MessageId(id))? else {
+        let read = store.snapshot(|s| {
+            let Some(m) = s.message_for_reading(MessageId(id))? else {
+                return Ok(None);
+            };
+            let address = s.account(m.account)?.map(|a| a.address).unwrap_or_default();
+            Ok(Some((m, address)))
+        })?;
+        drop(store);
+        let Some((m, account_address)) = read else {
             return Ok(None);
         };
-        let account_address = store.account(m.account)?.map(|a| a.address).unwrap_or_default();
-        drop(store);
         let has_files = m.attachments.iter().any(|(_, a)| !a.inline);
         let sender = m.from.first().cloned();
         Ok(Some(MessageView {
@@ -220,7 +276,10 @@ impl Local {
     }
 
     /// Applies an action locally and queues it for the server, in one
-    /// transaction, and returns at once. The server hears of it at the next
+    /// transaction, and returns at once. While a sync commits a page it
+    /// waits for it (a few tens of milliseconds at worst); a write lock held
+    /// past `doormat_store::BUSY_WAIT` fails with
+    /// `CoreError::Store(StoreError::Busy)` and nothing applied. The server hears of it at the next
     /// sync or flush.
     pub fn apply(&self, id: i64, action: UserAction) -> CoreResult<()> {
         match self.store().apply_action(MessageId(id), &action.action()) {

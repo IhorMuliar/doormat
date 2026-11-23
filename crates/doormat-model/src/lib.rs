@@ -178,6 +178,10 @@ pub enum Action {
     Trash,
     /// Back to the inbox, from the archive, Trash or Junk.
     Restore,
+    /// Into Junk: the message's only mailbox becomes the junk mailbox, and
+    /// the provider is told it is junk. Undoes a [`Restore`](Action::Restore)
+    /// out of Junk, or an erase of a junk message.
+    Junk,
     SetSeen(bool),
     SetFlagged(bool),
 }

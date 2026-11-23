@@ -1,10 +1,10 @@
 ---
 type: Decision
-title: The Mac window is a non-activating panel with a Carbon hotkey, an AppKit list driven by the model, and small SwiftUI parts
-description: Doormat's window is one NSPanel created at launch with .nonactivatingPanel in its init style mask and shown with makeKeyAndOrderFront without activating the app, toggled by a Carbon RegisterEventHotKey shortcut (default ⌃⌥M, no permission needed) and an NSStatusItem; the list is a view-based NSTableView driven straight from an @Observable model, with the caption, action bar, toast and empty state as separate small SwiftUI hosting views, because the same list in SwiftUI cost 4-6 ms of CPU per selection move and 10 ms per opened letter against 0.4-1.5 ms and 3-4 ms now; it is built by SwiftPM plus a script into an ad-hoc-signed 560 KB app.
+title: The Mac window is a non-activating panel with a Carbon hotkey, an AppKit list driven by the model, and small SwiftUI parts, on the real core through an adapter
+description: Doormat's window is one NSPanel created at launch with .nonactivatingPanel in its init style mask and shown with makeKeyAndOrderFront without activating the app, toggled by a Carbon RegisterEventHotKey shortcut (default ⌃⌥M, no permission needed) and an NSStatusItem; the list is a view-based NSTableView driven straight from an @Observable model, with the caption, action bar, toast and empty state as separate small SwiftUI hosting views, because the same list in SwiftUI cost 4-6 ms of CPU per selection move and 10 ms per opened letter; the open letter is a TextKit 2 NSTextView, because TextKit 1 held about 60 MB of graphics memory after opening a tall letter; the Rust core is reached through a CoreBridge adapter that opens the store on the worker queue and turns every error into a sentence, and on a real 948-message store the app launches in about 120 ms, idles at 19 MB and 0% CPU with the sync loop running, and is a 7.6 MB ad-hoc-signed bundle.
 tags: [mac, appkit, swiftui, nspanel, hotkey, carbon, nstableview, swiftpm, measurement, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T15:10:00Z" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T15:45:00Z" }
 sources:
   - id: brief
     resource: "Owner's brief for the Mac window, 2026-11-23: menu-bar panel, global hotkey, the prototype's catch-up list, instant actions, measure everything; and the owner's note during testing that test runs must not take key focus or swallow their keys"
@@ -18,14 +18,17 @@ sources:
     resource: /decisions/ffi-and-sync-loop.md
     title: The core's Swift package and its differences from the window's protocol
   - id: code
-    resource: apps/mac/Sources/Doormat (DoormatPanel.swift, PanelController.swift, HotKey.swift, PanelContentView.swift, List/), apps/mac/Sources/DoormatKit (MailCore.swift, CatchUpModel.swift, CoreWorker.swift)
+    resource: apps/mac/Sources/Doormat (DoormatPanel.swift, PanelController.swift, HotKey.swift, PanelContentView.swift, List/), apps/mac/Sources/DoormatKit (MailCore.swift, CatchUpModel.swift, CoreWorker.swift, CoreEvents.swift), apps/mac/Sources/CoreBridge/CoreAdapter.swift
     title: The window's code and its doc comments
+  - id: flow
+    resource: apps/mac/test-flow.sh (with tools/proxy.py and tools/smtp.py)
+    title: The end-to-end check against the local Stalwart through the real core
   - id: bench
     resource: apps/mac/measure.sh and apps/mac/Sources/Doormat/Bench.swift, Measure.swift
     title: The in-app measurements and the script that runs them
   - id: tests
-    resource: apps/mac/Tests/DoormatKitTests/CatchUpModelTests.swift
-    title: List model tests (27, against the fake core with a step-by-step worker)
+    resource: apps/mac/Tests/DoormatKitTests/CatchUpModelTests.swift and apps/mac/Tests/CoreBridgeTests/CoreAdapterTests.swift
+    title: List model tests (34, against the fake core with a step-by-step worker) and adapter tests (10, mapping and error paths on a real throwaway store)
   - id: philz
     resource: https://philz.blog/nspanel-nonactivating-style-mask-flag
     title: The curious case of NSPanel's nonactivating style mask flag
@@ -39,7 +42,7 @@ sources:
     resource: "MacOSX.sdk, HIToolbox.framework/Headers/CarbonEvents.h (RegisterEventHotKey, kEventHotKeyPressed), Xcode 27.2"
     title: The Carbon hot-key API as declared in the SDK
   - id: measured
-    resource: "Measurements on 2026-11-23 on the owner's Apple M4, macOS 26.7.2, 60 Hz display, release build, fake core, while the owner was using the Mac; apps/mac/measure.sh plus one 20-show burst with key focus"
+    resource: "Measurements on 2026-11-23 on the owner's Apple M4, macOS 26.7.2, 60 Hz display, release build, while the owner was using the Mac: apps/mac/measure.sh on the fake core and with --store on a migrated copy of the owner's store (948 messages, its account pointed at a closed port, passwords from the development keychain), plus one 20-show burst with key focus"
 ---
 
 # The Mac window is a non-activating panel with a Carbon hotkey, an AppKit list driven by the model, and small SwiftUI parts
@@ -56,11 +59,14 @@ sources:
 | Hotkey | Carbon `RegisterEventHotKey` on the application event target, default ⌃⌥M, read at launch from user defaults `HotKeyCode` (virtual key) and `HotKeyModifiers` (Carbon mask) of `local.doormat`[^carbon] |
 | Status item | `NSStatusItem` titled "Mail 3 + 2 junk"; a sync problem adds a warning symbol and a tooltip. Its title follows the model 30 ms later, coalesced, off the key press's path. Right-click: Check for Mail Now, Quit |
 | List | A view-based `NSTableView` (inset style, native selection, reused cells laid out by hand) driven straight from the model: each change is applied as the smallest table change (select one, remove one, insert the letter row) in the same run-loop pass, through `withObservationTracking` and a run-loop block |
-| Open letter | A row under the selected one holding a read-only `NSTextView` (system selection and copy, links that open http, https and mailto only, text checking off), measured once on the text system that draws it |
+| Open letter | A row under the selected one holding a read-only TextKit 2 `NSTextView` (system selection and copy, links that open http, https and mailto only, text checking off). Opening an unseen mat letter marks it seen; junk is marked seen only by ⌫ |
 | SwiftUI | The caption, the action bar, the toast and the empty state, each its own `NSHostingView` that reads only what it draws, laid out by an AppKit container with Auto Layout |
-| Model | `CatchUpModel` in the `DoormatKit` library (no AppKit): rows, selection by message id, open row, take-back stack of 10, toast, counts. Every action changes the screen first, then queues the core call on one serial user-initiated queue; a reload read before a later local change is discarded and asked again |
-| Core boundary | The `MailCore` protocol (verbatim, in its own file), an in-memory `FakeMailCore` with invented mail selected by `--fake-core` or `DOORMAT_CORE=fake`, and `NoCore`, which says so, for a launch without either |
-| Build | A SwiftPM package (`DoormatKit` library, `Doormat` executable, tests) and `build-app.sh`, which wraps the release executable into `build/Doormat.app` with an `Info.plist`, strips it and signs it ad hoc. No Xcode project |
+| Model | `CatchUpModel` in the `DoormatKit` library (no AppKit): rows, selection by message id, open row, take-back stack of 10, toast, counts. Every action changes the screen first, then queues the core call on one serial user-initiated queue; a reload read before a later local change is discarded and asked again. Take back reverses every action, including a junk rescue and a junk erase (the core's `junk` action) |
+| Core boundary | The `MailCore` protocol (its own file; `MailAction` gained `junk`). The real core is the default: `CoreBridge.CoreAdapter` over the UniFFI bindings, on `~/Library/Application Support/Doormat/doormat.db` (`DOORMAT_DB` overrides; `DOORMAT_KEYCHAIN` names a keychain file instead of the login keychain; `DOORMAT_SYNC_INTERVAL` the seconds between passes, 60 by default). `--fake-core` runs the in-memory fake with invented mail[^ffi] |
+| Core callbacks | `changed` and `state` arrive on the core's sync thread; `CoreEvents` hops to the main thread once per burst (a change already on its way absorbs the next; only the latest state is kept), and the reload keeps the selection on the same message |
+| Core errors | The adapter turns every error into a sentence (`CoreError`), and nothing traps. A list that cannot be read the first time is said in place of the list; once a list was shown, a failed read leaves it on screen and the caption says why. An action the core refuses comes back on screen (the list is read again), loses its take-back entry, and the toast says "Not done: …". A store that cannot be opened fails every call with the reason. A Rust panic aborts the process (the core is built with panic=abort) and cannot be caught |
+| First run | With no account the core's sync state reads "No account yet"; the list then shows the `doormat account add` command, and the window picks the account up at the next pass (at most a minute) or at once when the panel is opened |
+| Build | A SwiftPM package (`DoormatKit`, `CoreBridge`, the `Doormat` executable, two test targets) depending on the generated local package `Generated/DoormatCore`; `build-app.sh` runs `build-core.sh` first, then wraps the release executable into `build/Doormat.app` with an `Info.plist`, strips it and signs it ad hoc. No Xcode project |
 
 ## Why
 
@@ -91,73 +97,102 @@ sources:
 - **SwiftUI where it is cheap.** The caption, action bar, toast and empty
   state change rarely, and each redraws alone; they keep the contents in
   SwiftUI as the stack decision intends.[^stack]
+- **TextKit 2 for the letter.** With TextKit 1, opening a letter taller
+  than about the list's height made AppKit hold 55-60 MB of graphics memory
+  ("owned unmapped (graphics)" in `vmmap`) for a second or two, then settle
+  about 10 MB higher; hiding the text view or switching it to TextKit 2
+  removed it, and scrolling, the scroller and responsive scrolling played
+  no part. TextKit 2 costs about 5 ms more CPU per opened letter.[^measured]
+- **The adapter in its own module.** Both modules name their types alike,
+  so the adapter qualifies everything, and keeping it out of `DoormatKit`
+  keeps the model's tests free of the 54 MB static library. It opens the
+  store on first use, which is the model's first call on its worker queue,
+  so opening and a schema migration never run on the main thread.[^code]
 - **Model in its own library, core calls on one serial queue.** The list
-  behaviour is the prototype's and is tested without a screen: 27 tests
-  cover selection, put away and move on, take back restoring row and place,
-  junk seen and rescue, reloads keeping the selection, a stale reload
-  discarded, a refused action, and the ten-action limit.[^tests][^proto]
+  behaviour is the prototype's and is tested without a screen: the tests
+  cover selection, put away and move on, take back restoring row and place
+  (a rescue and a junk erase included), junk seen and rescue, reloads
+  keeping the selection, a stale reload discarded, a refused action coming
+  back without a take-back entry, a list read failing before and after it
+  was shown, a burst of core callbacks becoming one main-thread hop, and the
+  ten-action limit.[^tests][^proto]
   The serial queue guarantees an action reaches the core before any later
   reload reads the list.
 - **SwiftPM, not an Xcode project.** Agents and scripts build it with
   `swift build`, `swift test` and one script; the generated core package
   joins with one `.package(path:)` line.[^ffi]
 
+## Checked end to end against the local Stalwart
+
+`test-flow.sh` runs the app on the real core with the development account
+and checks the server through a second store between steps; all passed.[^flow]
+
+| Behaviour | Result |
+|---|---|
+| The list shows the server's inbox | 25 rows and 5 unseen junk, the same as the server |
+| Put away | Off the list in the same frame; gone from the server's inbox 3 s later |
+| New mail by SMTP, no key press | On screen 2.9 s after delivery by the timer (interval 10 s in the test), 10 ms after `syncNow`; the selection stayed on the same letter |
+| Take back | Back in the same frame and in the server's inbox |
+| Rescue, take back; junk erase, take back | Each reached the server: inbox, Junk, Trash, Junk |
+| Server unreachable (its port closed) | Caption "Offline"; keys meanwhile at 0.4 ms of CPU; recovered 30 ms after `syncNow` once it was back |
+| An account added in the terminal while the app ran | Listed at the next timed pass, 7 s later |
+
 ## Measurements
 
-Release build, fake core, Apple M4, 60 Hz display (one refresh is 16.7 ms),
-taken while the owner was using the Mac. Inputs were injected into the app
+Release build, Apple M4, 60 Hz display (one refresh is 16.7 ms), taken
+while the owner was using the Mac. Inputs were injected into the app
 (Carbon hot-key events into its own queue, key events handed to the panel),
 so the window server's delivery is not included. `cpu` is main-thread CPU
 from the handler to the commit; `frame` is the refresh after the first one
-following the commit, the latest the change can reach the screen.[^bench][^measured]
+following the commit, the latest the change can reach the screen. "Real"
+is the core on a copy of the owner's store: 948 messages, 1 on the mat and
+34 unseen junk.[^bench][^measured]
 
-| What | Median | p95 | Max |
-|---|---|---|---|
-| Hotkey to panel, not key (100 shows): handled / cpu / frame / window server reports visible | 1.0 / 1.1 / 27.7 / 21.9 ms | 2.3 / 2.1 / 34.1 / 29.0 ms | 24.8 / 22.3 / 61.0 / 49.2 ms |
-| Hotkey to panel with key focus (20 shows, one burst): handled / cpu / frame / visible | 6.6 / 5.6 / 33.9 / 41.4 ms | 17.9 / 6.9 / 45.2 / 54.9 ms | 44.7 / 25.2 / 82.2 / 74.3 ms |
-| j/k, 14 rows / 400 rows: cpu | 0.44 / 1.47 ms | 1.6 / 2.5 ms | 3.4 / 3.8 ms |
-| ⌫ put away, 14 / 400 rows: cpu | 1.8 / 6.4 ms | 23.1 / 13.1 ms | 23.1 / 24.4 ms |
-| ⌫ put away, 400 rows: frame without the row | 29.0 ms | 38.4 ms | 56.3 ms |
-| Enter open/close, 14 / 400 rows: cpu | 3.3 / 4.4 ms | 8.1 / 8.8 ms | 25.2 / 25.8 ms |
-| Z take back, 14 / 400 rows: cpu | 5.9 / 4.7 ms | 16.7 / 5.9 ms | 16.7 / 5.9 ms |
-| Launch to first list applied (10 launches after the first) | 128 ms | 131 ms | 131 ms |
+| What | Real core | Fake core (14 / 400 rows) |
+|---|---|---|
+| Launch to first list applied, median of 9 | 119 ms | 128 ms |
+| Hotkey to panel, not key: cpu / window server reports visible (median, p95) | 0.9 ms / 21 ms, 30 ms | 1.5 ms / 22 ms, 32 ms |
+| Hotkey to panel with key focus (20 shows): cpu / visible | — | 5.3 ms / 34 ms (p95 40 ms) |
+| j/k cpu, median (p95) | 0.9-1.1 ms (1.8) | 1.0 / 1.2 ms (1.9 / 2.7) |
+| ⌫ put away cpu, median (p95) | 2.2 ms (6.7) | 3.7 / 5.0 ms (25 / 13) |
+| Enter open/close cpu, median (p95) | 7-9 ms (24) | 2.2 / 2.5 ms (5.8 / 8.1) |
+| Key to the frame showing it, median | 25-32 ms | 26-33 ms |
+| Footprint: idle / panel shown / letter open / hidden again | 18.7 / 19.2 / 20.3 / 19.9 MB | 20.4 / 20.9 / 21.3 / 21.4 MB |
+| Hidden 30 s with the sync loop running | 0.0% CPU, no CPU time added, 0 wakeups | 0.0%, 1 wakeup |
+| Bundle | 7.6 MB (the core linked in) | same app |
 
-About 45 ms of launch is AppKit before `applicationWillFinishLaunching`, and
-about 25 ms the first text drawn; the first launch after a new build takes
-390-700 ms while the system scans the new binary. Memory (physical
-footprint, Activity Monitor's figure): 17.1 MB idle after launch, 17.4 MB
-with the panel shown, 18.1 MB after opening a letter and hiding; resident
-size 84-92 MB, most of it shared system frameworks. Hidden and idle for 30 s:
-0.0% CPU, no CPU time added, about 0.3 wakeups per second from system
-threads; the app itself has no timer (the measuring display link exists
-only while a measured panel is shown). Bundle 560 KB.
+About 45 ms of launch is AppKit before `applicationWillFinishLaunching`;
+the first launch after a new build takes 390-700 ms while the system scans
+the new binary. Opening a real letter costs more than a fake one because it
+is longer and has links, drawn by TextKit 2.
 
-## Proposed budgets
+## Budgets
 
-| What | Budget |
-|---|---|
-| Main-thread work per key press (event to commit), up to 400 rows | median under 8.3 ms (one 120 Hz frame), every press under 16.7 ms except the first after launch |
-| Key press to the frame showing it | two refreshes of the display |
-| Hotkey to panel on screen (window server) | under 50 ms at p95 |
-| Launch to ready, warm | 150 ms |
-| Memory, idle, physical footprint | 25 MB without the core; the core's own measured footprint on top |
-| Hidden and idle | 0% CPU and no timer of the app's own |
-| Bundle without the core | 1 MB |
+| What | Budget | Holds today |
+|---|---|---|
+| Main-thread work per key press except opening a letter | median under 4 ms, p95 under 8.3 ms | yes on the real store |
+| Opening a letter | median under 10 ms, p95 under 25 ms | yes, narrowly |
+| Key press to the frame showing it | two refreshes of the display | yes |
+| Hotkey to panel on screen (window server) | under 50 ms at p95 | yes |
+| Launch to ready, warm | 150 ms | yes |
+| Footprint, idle and with a letter open | 25 MB and 30 MB | yes |
+| Hidden and idle, sync loop running | 0% CPU and no timer of the app's own | yes |
+| Bundle with the core | 10 MB | yes |
 
 ## What this gives up, and what is open
 
 - Two UI toolkits in one panel: the list's look is AppKit's and the parts
   around it SwiftUI's, kept consistent by using only system fonts and
   colours.
-- Taking key focus costs 5-6 ms of the app's time per show (the window
-  server's focus hand-over and the key-state redraw), against 1 ms to show
-  without it; showing is only instant-looking because nothing is built.
+- Taking key focus costs about 5 ms of the app's time per show (the window
+  server's focus hand-over and the key-state redraw), against 1-1.5 ms to
+  show without it; showing is only instant-looking because nothing is built.
+- TextKit 2 makes opening a letter several milliseconds dearer than
+  TextKit 1, in exchange for not holding 60 MB of graphics memory.
 - When search arrives, typing into a field in this panel may need
   `NSApp.activate` while the field is focused: a non-activating panel that
   is key while its app is not frontmost has no text input context, so
   input methods (and so Ukrainian or other non-Latin input) can fail.[^ghostty]
-- A rescued junk letter and an erased junk letter cannot be taken back:
-  the core's actions return mail only to the inbox.
 
 [^brief]: Owner's brief for the Mac window, 2026-11-23
 [^proto]: The interaction prototype; its list view is the behaviour implemented
@@ -165,7 +200,8 @@ only while a measured panel is shown). Bundle 560 KB.
 [^ffi]: The core's Swift package and its differences from the window's protocol
 [^code]: The window's code and its doc comments
 [^bench]: The in-app measurements and the script that runs them
-[^tests]: List model tests (27, against the fake core with a step-by-step worker)
+[^tests]: List model tests and adapter tests
+[^flow]: The end-to-end check against the local Stalwart through the real core
 [^philz]: The curious case of NSPanel's nonactivating style mask flag
 [^multi]: Nailing the activation behavior of a Spotlight / Raycast-like command palette
 [^ghostty]: Ghostty #14213: no text input context in a non-activating panel while the app is not frontmost

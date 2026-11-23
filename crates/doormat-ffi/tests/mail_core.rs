@@ -101,6 +101,8 @@ fn catch_up_counts_letter_and_actions() {
     assert_eq!(core.counts().unwrap().junk_unseen, NativeInt(1));
     core.apply(MailAction::Erase, vec![rows[4].id]).unwrap();
     assert_eq!(core.letter(rows[4].id).unwrap().row.place, Place::Trash);
+    core.apply(MailAction::Junk, vec![rows[4].id]).unwrap();
+    assert_eq!(core.letter(rows[4].id).unwrap().row.place, Place::Junk);
     core.apply(MailAction::Restore, vec![rows[4].id]).unwrap();
     core.apply(MailAction::SetFlagged(true), vec![rows[4].id]).unwrap();
     let back = core.letter(rows[4].id).unwrap().row;
@@ -108,5 +110,73 @@ fn catch_up_counts_letter_and_actions() {
 
     // Without a running loop these are no-ops, not errors.
     core.sync_now();
+    core.stop();
+}
+
+/// Records the observer calls.
+#[derive(Default)]
+struct Calls(std::sync::Mutex<Vec<doormat_ffi::SyncState>>, std::sync::atomic::AtomicU32);
+
+impl doormat_ffi::MailObserver for Calls {
+    fn changed(&self) {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn state(&self, state: doormat_ffi::SyncState) {
+        self.0.lock().unwrap().push(state);
+    }
+}
+
+/// Starts from several threads at once, with intervals out of range,
+/// make one loop; stops from several threads at once all return once it
+/// has ended; starting again after a stop works. (A store with no account,
+/// so no keychain is read.)
+#[test]
+fn start_is_idempotent_and_stop_is_safe_concurrently() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("doormat.db");
+    let core = MailCore::open(db.to_str().unwrap().into()).unwrap();
+    let calls = std::sync::Arc::new(Calls::default());
+    let starts: Vec<_> = [f64::NAN, f64::MAX, -5.0, 0.0, 1e-9, f64::INFINITY, 60.0, 1e300]
+        .into_iter()
+        .map(|interval| {
+            let (core, calls) = (core.clone(), calls.clone());
+            std::thread::spawn(move || core.start(calls, interval))
+        })
+        .collect();
+    for s in starts {
+        s.join().unwrap();
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while calls.0.lock().unwrap().len() < 2 {
+        assert!(std::time::Instant::now() < deadline, "no first pass");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let states = calls.0.lock().unwrap().clone();
+    assert_eq!(states.len(), 2, "one loop: busy, then idle: {states:?}");
+    assert_eq!(states[1].error.as_deref(), Some("No account yet"));
+
+    let stops: Vec<_> = (0..4)
+        .map(|_| {
+            let core = core.clone();
+            std::thread::spawn(move || core.stop())
+        })
+        .collect();
+    for s in stops {
+        s.join().unwrap();
+    }
+    core.stop();
+    let after = calls.0.lock().unwrap().len();
+    core.sync_now();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(calls.0.lock().unwrap().len(), after, "nothing after stop returned");
+
+    core.start(calls.clone(), 60.0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while calls.0.lock().unwrap().len() < after + 2 {
+        assert!(std::time::Instant::now() < deadline, "no pass after restart");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     core.stop();
 }

@@ -218,6 +218,48 @@ async fn actions_set_exact_state_and_are_idempotent() {
     server.remove(a).await;
 }
 
+/// Rescue from Junk and its undo: Restore leaves Junk and drops `$junk`;
+/// Junk moves it back and reports it as junk again; each step is
+/// idempotent.
+#[tokio::test]
+async fn junk_and_restore_undo_each_other_and_are_idempotent() {
+    let server = server_or_skip!();
+    let a = server.account("junk").await;
+    let b = a.backend(50);
+    let boxes = b.mailboxes().await.unwrap();
+    let by_role: HashMap<Role, String> = boxes
+        .iter()
+        .filter(|m| m.role != Role::Other)
+        .map(|m| (m.role, m.remote_id.clone()))
+        .collect();
+    let raw = rfc822("spam@sender.example", &a.address, "win a prize", "", "x\n");
+    let id = a.import(&by_role[&Role::Junk], &[(raw, NOW)]).await.remove(0);
+    a.set(json!({ "update": { id.clone(): { "keywords": { "$junk": true, "$notjunk": true } } } })).await;
+    let keywords = || async {
+        let v = a.jmap(json!([["Email/get", { "accountId": a.account_id, "ids": [id], "properties": ["keywords"] }, "g"]])).await;
+        let k = resp(&v, "g")["list"][0]["keywords"].clone();
+        (k.get("$junk").is_some(), k.get("$notjunk").is_some())
+    };
+
+    for (action, role, junk) in [
+        (Action::Restore, Role::Inbox, false),
+        (Action::Junk, Role::Junk, true),
+        (Action::Restore, Role::Inbox, false),
+        (Action::Junk, Role::Junk, true),
+    ] {
+        for _ in 0..2 {
+            b.apply(&id, &action).await.unwrap();
+            assert_eq!(one(&b, &id).await.mailbox_ids, vec![by_role[&role].clone()], "{action:?}");
+            let (has_junk, has_notjunk) = keywords().await;
+            assert_eq!(has_junk, junk, "{action:?}: $junk");
+            if action == Action::Junk {
+                assert!(!has_notjunk, "Junk leaves no $notjunk beside $junk");
+            }
+        }
+    }
+    server.remove(a).await;
+}
+
 #[tokio::test]
 async fn missing_messages_are_not_found_and_left_out_of_fetch() {
     let server = server_or_skip!();

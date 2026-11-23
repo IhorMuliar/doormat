@@ -13,9 +13,20 @@ use std::time::{Duration, Instant};
 use doormat_model::Link;
 use doormat_store::{Body, MessageId, Result as StoreResult, Store};
 
-/// Messages rewritten per transaction: bounded, so the window's own writes
-/// wait for at most one batch.
-pub const BATCH: usize = 200;
+/// Messages read and converted per round, and the most rewritten in one
+/// transaction: bounded, so the window's own writes wait for at most one
+/// small transaction (see `TX_TEXT`).
+pub const BATCH: usize = 25;
+
+/// A transaction also ends once the text it rewrites passes this many
+/// bytes: indexing text is what holds the write lock, and a few long
+/// messages cost as much as many short ones. Measured on 1,500 public
+/// messages: 25 messages or 32 KB keeps the longest lock near that of the
+/// single largest message (tests/write_lock.rs).
+pub const TX_TEXT: usize = 32 * 1024;
+
+/// The pause between two back-to-back rewrite transactions.
+const GAP: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// What a converter makes of a message's parts.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -133,7 +144,23 @@ pub fn reconvert_until(
             })
             .collect();
         report.examined += page.len() as u64;
-        report.changed += store.rewrite_texts(&rewrites, all)? as u64;
+        let mut start = 0;
+        while start < rewrites.len() {
+            let mut end = start;
+            let mut bytes = 0;
+            while end < rewrites.len() && (end == start || bytes + rewrites[end].1.text.len() <= TX_TEXT) {
+                bytes += rewrites[end].1.text.len();
+                end += 1;
+            }
+            report.changed += store.rewrite_texts(&rewrites[start..end], all)? as u64;
+            start = end;
+            // Leave the lock free for a moment between back-to-back
+            // transactions: a waiting writer (the window, retrying every
+            // millisecond) gets its turn instead of waiting for two.
+            if start < rewrites.len() {
+                std::thread::sleep(GAP);
+            }
+        }
     }
     report.need_refetch = store.count_without_originals()?;
     store.set_converter_version(version)?;
