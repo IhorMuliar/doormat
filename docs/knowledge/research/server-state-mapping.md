@@ -4,7 +4,7 @@ title: Mapping dismiss, keep-for-later and spam onto Gmail, Microsoft and Stalwa
 description: Trash and Junk are purged after about 30 days on Gmail, Outlook.com and Stalwart, so a client's "out of the inbox but searchable forever" action must be an archive; the flag or star is the only keep-for-later marker on all backends, and only Stalwart and Microsoft expose why a message was judged spam.
 tags: [mail, client, gmail, outlook, stalwart, jmap, spam, retention]
 status: stable
-generated: { by: claude-code/fable-5-2, at: "2026-11-22T20:17:36Z" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T11:20:22Z" }
 stale_after: "2027-05-22T00:00:00Z"
 sources:
   - id: gtrash
@@ -43,6 +43,9 @@ sources:
   - id: starchive
     resource: https://github.com/stalwartlabs/stalwart/discussions/2712
     title: Stalwart discussion 2712 - archive folder on existing accounts
+  - id: stjmap
+    resource: /research/stalwart-jmap-behaviour.md
+    title: What Stalwart 0.16 does that a JMAP client must handle
   - id: sttrain
     resource: https://stalw.art/docs/spamfilter/classifier/training
     title: Stalwart spam classifier training
@@ -94,9 +97,11 @@ never expunge.
 - Microsoft Graph: move to the `archive` well-known folder. This is the
   one-click Archive folder, not the Exchange Online Archive mailbox, which
   Graph cannot reach.[^graphfolder]
-- JMAP on Stalwart: move to the mailbox with role `archive`. Stalwart creates
-  that mailbox only for new accounts, so create it on existing ones first; a
-  user reported archived mail vanishing otherwise.[^rfc8621][^starchive]
+- JMAP on Stalwart: move to the mailbox with role `archive`. Stalwart 0.16
+  creates no such mailbox, not even for new accounts, unless its
+  `defaultFolders` setting lists one, so a client creates it before the first
+  dismiss; a user reported archived mail vanishing without
+  it.[^rfc8621][^stjmap][^starchive]
 - Superhuman, Spark, Thunderbird and Mailspring all map their single
   Done/Archive action this way.[^shdone][^research]
 
@@ -137,6 +142,7 @@ Gmail API, so clients keep it locally.[^mssnooze]
 [^graphreport]: Microsoft Graph message reportMessage
 [^msheaders]: Anti-spam message headers in Microsoft 365
 [^stmaint]: Stalwart maintenance settings
+[^stjmap]: What Stalwart 0.16 does that a JMAP client must handle
 [^starchive]: Stalwart discussion 2712 - archive folder on existing accounts
 [^sttrain]: Stalwart spam classifier training
 [^stspam]: Stalwart spam filter settings
