@@ -1,0 +1,92 @@
+---
+type: Decision
+title: Doormat is a Rust core with a native AppKit window on the Mac
+description: Sync, storage and search live in one Rust core shared by every device and the relay; the Mac window is a native AppKit panel with SwiftUI contents, not a GPU renderer of our own, because custom drawing gains no visible speed for this window and costs memory, text handling and the iPhone.
+tags: [stack, rust, appkit, swiftui, sqlite, decision]
+status: stable
+generated: { by: claude-code/fable-5-2, at: "2026-11-23T12:30:00Z" }
+sources:
+  - id: options
+    resource: /research/stack-options.md
+    title: Technology options for Doormat measured against its requirements
+  - id: topology
+    resource: /research/sync-topology-and-push.md
+    title: Real-time notifications need a server-side relay in every topology
+  - id: spoolbench
+    resource: https://joedesigns.com/spool/benchmarks
+    title: Spool benchmarks (author's own)
+  - id: spoolwhy
+    resource: https://joedesigns.com/blog/why-i-built-spool
+    title: Why I built Spool
+  - id: rammenubar
+    resource: https://medium.com/@simonsruggi/i-built-a-ram-monitor-for-the-mac-menu-bar-the-hard-part-was-making-it-not-use-ram-35f1cc966647
+    title: Memory of an AppKit menu-bar panel app
+  - id: guisurvey
+    resource: https://blog.wybxc.cc/blog/rust-gui-survey-2026
+    title: Rust GUI survey 2026
+  - id: gpuiios
+    resource: https://github.com/zed-industries/zed/issues/43206
+    title: gpui iOS support issue
+  - id: owner
+    resource: "Owner's instruction in the design session of 2026-11-23: decide between a Rust-drawn and a native Mac window, with arguments, without a bake-off"
+---
+
+# Doormat is a Rust core with a native AppKit window on the Mac
+
+## The decision
+
+| Part | Choice |
+|---|---|
+| Sync, storage, search, mail protocols | One Rust core, shared by the Mac app, the later iPhone app and the relay |
+| Mac window | Native: AppKit owns the panel, the global hotkey and notifications; SwiftUI draws the contents |
+| Bridge between the two | UniFFI |
+| Local store and search | SQLite with FTS5, one file |
+| Topology | Each device syncs with the mail providers directly; a small relay on the owner's VPS only announces new mail |
+
+The owner asked for this to be decided on arguments rather than by building
+both windows.[^owner]
+
+## Why the window is native and not drawn by our own renderer
+
+1. **No visible speed to gain.** A 120 Hz display allows 8.3 ms per frame.
+   The gpui mail client reports 0.085 ms per frame, far below what the eye
+   can tell apart from any renderer that also fits the budget, and this
+   window shows about ten rows of text.[^spoolwhy]
+2. **Weight.** The same gpui client reports 144 MB; native panel apps report
+   about 13 MB at launch and 27 to 35 MB in use. The spec asks for a very
+   light client.[^spoolbench][^rammenubar]
+3. **Text.** Selecting and copying text and typing a reply come with the
+   system. gpui has no built-in text input, and a 2026 survey found
+   input-method and accessibility gaps in it.[^guisurvey]
+4. **The Mac-specific parts are native either way.** The panel, the hotkey
+   and notification buttons are AppKit calls even from a Rust-drawn app, so
+   a single language was never on offer.[^options]
+5. **The iPhone.** gpui's iPhone support was closed as not planned; a native
+   window per device over one core extends to the iPhone unchanged.[^gpuiios]
+
+## What this gives up
+
+One window codebase for Mac, Linux and Windows, and full control over every
+drawn pixel. Linux and Windows are "maybe" and "later" in the spec, and the
+window is the small part: the core carries over to any platform as it is.
+Reversing this decision later replaces only the window.
+
+## Why the rest
+
+- Rust core: maintained libraries exist for every backend, it runs inside
+  an iPhone notification extension in production elsewhere, and the Swift
+  ecosystem lacks usable JMAP, IMAP and Graph libraries.[^options]
+- SQLite with FTS5: one file, ranked search in about 15 ms over 250,000
+  messages in a comparable client.[^options]
+- Direct sync with a relay: a full sync server means two-way reconciliation
+  with each provider, mail credentials on the server, and a mirror of the
+  university mailbox that its policy forbids.[^topology]
+
+[^options]: Technology options for Doormat measured against its requirements
+[^topology]: Real-time notifications need a server-side relay in every topology
+[^spoolbench]: Spool benchmarks (author's own)
+[^spoolwhy]: Why I built Spool
+[^rammenubar]: Memory of an AppKit menu-bar panel app
+[^guisurvey]: Rust GUI survey 2026
+[^gpuiios]: gpui iOS support issue
+[^owner]: Owner's instruction in the design session of 2026-11-23

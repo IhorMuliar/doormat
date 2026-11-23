@@ -2,7 +2,7 @@
 
 Source: ten handwritten notes on the daily flow, the owner's answers on
 2026-11-22, and a research sweep the same day (saved in the knowledge base
-under `mail/client-*.md`). Stack is deliberately not decided here.
+under `docs/knowledge/research/`).
 
 Items under "Stated" come from the owner. The design and technical questions
 at the end are not decided.
@@ -64,8 +64,8 @@ than any feature.
   mail over its own connection; Apple push is unavailable, so real-time
   notifications on the iPhone need another route, to be researched when the
   iPhone version starts; a free account's iPhone builds expire after 7 days.
-- Whether the Mac window is drawn by the system or by a GPU renderer of our
-  own is undecided and is to be settled by building both and measuring.
+- The technology is decided: a Rust core with a native Mac window. See
+  `docs/knowledge/decisions/stack.md`.
 
 ## Constraints found in research
 
