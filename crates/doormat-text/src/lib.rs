@@ -15,12 +15,14 @@
 //! huge, deeply nested): work is capped and nothing panics or loops.
 
 mod assess;
+mod code;
 mod css;
 mod dom;
 mod render;
 mod text;
 
 pub use assess::{Flags, assess, assess_text, needs_original};
+pub use code::find_code;
 
 /// Text longer than this (bytes) is cut and [`Readable::truncated`] set.
 pub const MAX_TEXT: usize = 512 * 1024;
