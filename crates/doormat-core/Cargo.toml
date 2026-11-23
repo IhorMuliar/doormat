@@ -16,7 +16,7 @@ rusqlite.workspace = true
 # One current-thread runtime, created on the first network call, so opening
 # the store and reading a list never start it. `net` and `time` are the
 # drivers reqwest and the JMAP backend need.
-tokio = { workspace = true, features = ["rt", "net", "time"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync"] }
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -25,3 +25,5 @@ serde_json.workspace = true
 # are its dependencies.
 reqwest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "time"] }
+# The sync loop's test reads the process's CPU time (getrusage).
+libc = "0.2.177"

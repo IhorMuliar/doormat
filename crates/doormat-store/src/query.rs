@@ -14,6 +14,10 @@ pub enum ListKind {
     Inbox,
     /// Messages whose list role is Junk.
     Junk,
+    /// Junk that is not seen yet: the end of the catch-up list, and the
+    /// count the window shows. Read through its own partial index
+    /// (`messages_junk_unseen`).
+    UnseenJunk,
     /// Flagged (kept) messages, wherever they are, except in Trash or Junk:
     /// mail thrown away or judged spam is not "kept".
     Flagged,
@@ -152,6 +156,31 @@ fn finish(row: (MessageRow, Option<i64>)) -> Result<MessageRow> {
     Ok(row)
 }
 
+/// The `WHERE` condition of a list, with `prefix` before each column. The
+/// conditions are literal so that SQLite can match them to the partial
+/// index of unseen junk (`messages_junk_unseen`).
+fn list_filter(kind: ListKind, prefix: &str) -> String {
+    let p = prefix;
+    match kind {
+        ListKind::Inbox => format!("{p}role = {}", RoleRank::INBOX),
+        ListKind::Junk => format!("{p}role = {}", RoleRank::JUNK),
+        ListKind::UnseenJunk => format!("{p}role = {} AND {p}seen = 0", RoleRank::JUNK),
+        // Trash and Junk rank below everything else.
+        ListKind::Flagged => format!("{p}flagged = 1 AND ({p}role IS NULL OR {p}role > {})", RoleRank::JUNK),
+    }
+}
+
+/// The index a list must be read through, when the planner cannot be left
+/// to choose. Without statistics SQLite takes `messages_role` for unseen
+/// junk, which walks every junk message, seen or not, to find the unseen
+/// few; the partial index holds exactly those.
+fn list_index(kind: ListKind) -> &'static str {
+    match kind {
+        ListKind::UnseenJunk => "INDEXED BY messages_junk_unseen",
+        ListKind::Inbox | ListKind::Junk | ListKind::Flagged => "",
+    }
+}
+
 /// The keyset bound for "rows after `before`" in newest-first order.
 fn bound(before: Option<ListPosition>) -> (i64, i64) {
     before.map_or((i64::MAX, i64::MAX), |p| (p.received_at, p.id))
@@ -161,14 +190,10 @@ impl Store {
     /// Up to `limit` rows of a list, newest first, starting after `before`
     /// (the position of the previous page's last row) when given.
     pub fn list(&self, kind: ListKind, limit: usize, before: Option<ListPosition>) -> Result<Vec<MessageRow>> {
-        let filter = match kind {
-            ListKind::Inbox => format!("m.role = {}", RoleRank::INBOX),
-            ListKind::Junk => format!("m.role = {}", RoleRank::JUNK),
-            // Trash and Junk rank below everything else.
-            ListKind::Flagged => format!("m.flagged = 1 AND (m.role IS NULL OR m.role > {})", RoleRank::JUNK),
-        };
+        let filter = list_filter(kind, "m.");
+        let index = list_index(kind);
         let sql = format!(
-            "SELECT {ROW_COLUMNS} FROM messages m WHERE {filter} AND (m.received_at, m.id) < (?1, ?2)
+            "SELECT {ROW_COLUMNS} FROM messages m {index} WHERE {filter} AND (m.received_at, m.id) < (?1, ?2)
              ORDER BY m.received_at DESC, m.id DESC LIMIT ?3"
         );
         let (at, id) = bound(before);
@@ -179,14 +204,7 @@ impl Store {
 
     /// How many messages a list holds, e.g. for the junk count.
     pub fn count(&self, kind: ListKind) -> Result<u64> {
-        let sql = match kind {
-            ListKind::Inbox => format!("SELECT count(*) FROM messages WHERE role = {}", RoleRank::INBOX),
-            ListKind::Junk => format!("SELECT count(*) FROM messages WHERE role = {}", RoleRank::JUNK),
-            ListKind::Flagged => format!(
-                "SELECT count(*) FROM messages WHERE flagged = 1 AND (role IS NULL OR role > {})",
-                RoleRank::JUNK
-            ),
-        };
+        let sql = format!("SELECT count(*) FROM messages {} WHERE {}", list_index(kind), list_filter(kind, ""));
         let n: i64 = self.conn.prepare_cached(&sql)?.query_row([], |r| r.get(0))?;
         Ok(n as u64)
     }
@@ -213,8 +231,22 @@ impl Store {
         Ok(out)
     }
 
-    /// One message in full, or `None` if there is no such id.
+    /// One message in full, its stored originals included, or `None` if
+    /// there is no such id.
     pub fn message(&self, id: MessageId) -> Result<Option<Message>> {
+        self.read_message(id, true)
+    }
+
+    /// One message as the reader shows it: like [`Store::message`] without
+    /// reading the stored originals ([`Message::html`] and
+    /// [`Message::text_plain`] are `None`; [`Message::has_original_html`]
+    /// still says whether there is one). The originals can be hundreds of
+    /// kilobytes and opening a message never needs them.
+    pub fn message_for_reading(&self, id: MessageId) -> Result<Option<Message>> {
+        self.read_message(id, false)
+    }
+
+    fn read_message(&self, id: MessageId, originals: bool) -> Result<Option<Message>> {
         let row = self
             .conn
             .prepare_cached(
@@ -222,10 +254,11 @@ impl Store {
                  d.thread_id, d.sent_at, d.size, d.message_id_header, d.in_reply_to, d.refs,
                  d.from_addrs, d.to_addrs, d.cc_addrs, d.reply_to_addrs, d.delivered_to,
                  d.list_unsubscribe, d.list_unsubscribe_post, d.authentication_results,
-                 d.spam_report, d.body_text, d.html, d.links, d.text_plain
+                 d.spam_report, d.body_text, CASE WHEN ?2 THEN d.html END, d.links,
+                 CASE WHEN ?2 THEN d.text_plain END, d.html IS NOT NULL, d.needs_original, m.preview
                  FROM messages m JOIN message_details d ON d.message_id = m.id WHERE m.id = ?1",
             )?
-            .query_row([id.0], |r| {
+            .query_row(params![id.0, originals], |r| {
                 Ok((
                     (
                         r.get::<_, i64>(0)?,
@@ -261,6 +294,7 @@ impl Store {
                         r.get::<_, String>(24)?,
                         r.get::<_, Option<String>>(25)?,
                     ),
+                    (r.get::<_, bool>(26)?, r.get::<_, bool>(27)?, r.get::<_, String>(28)?),
                 ))
             })
             .optional()?;
@@ -269,6 +303,7 @@ impl Store {
             (thread_id, sent_at, size, message_id, in_reply_to, refs),
             (from, to, cc, reply_to, delivered_to),
             (list_unsubscribe, list_unsubscribe_post, authentication_results, spam_report, text, html, links, text_plain),
+            (has_original_html, needs_original, preview),
         )) = row
         else {
             return Ok(None);
@@ -331,10 +366,13 @@ impl Store {
             reply_to: sync::parse_addresses(&reply_to)?,
             delivered_to,
             subject,
+            preview,
             text,
             links: sync::parse_links(&links)?,
             html,
             text_plain,
+            has_original_html,
+            needs_original,
             attachments,
             list_unsubscribe,
             list_unsubscribe_post,

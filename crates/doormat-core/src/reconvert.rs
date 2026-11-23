@@ -23,6 +23,9 @@ pub struct Converted {
     pub text: String,
     pub preview: String,
     pub links: Vec<Link>,
+    /// The text cannot stand in for the message (image-only mail; see
+    /// `doormat_text::needs_original`): the reader offers the original.
+    pub needs_original: bool,
 }
 
 /// A converter: the `text/plain` and `text/html` parts in, readable text out.
@@ -32,7 +35,9 @@ pub type Converter = dyn Fn(Option<&str>, Option<&str>) -> Converted;
 /// both use it, so the two always agree.
 pub fn current(text_plain: Option<&str>, html: Option<&str>) -> Converted {
     let r = doormat_text::readable(text_plain, html);
+    let needs_original = doormat_text::needs_original(&r, html);
     Converted {
+        needs_original,
         links: r
             .links
             .into_iter()
@@ -60,11 +65,15 @@ pub struct ReconvertReport {
     pub need_refetch: u64,
     /// The converter version now recorded.
     pub version: u32,
+    /// Stopped between batches before the end (see [`reconvert_until`]);
+    /// the old version is still recorded, so it runs again.
+    pub interrupted: bool,
     pub duration: Duration,
 }
 
 /// Converts every message with stored originals again with `convert` and
-/// rewrites what changed (text, preview, links, both index rows), `BATCH`
+/// rewrites what changed (text, preview, links, the `needs_original`
+/// verdict, both index rows), `BATCH`
 /// messages per transaction, then records `version` as the store's
 /// converter version. With `all`, every such message and its index rows are
 /// rewritten whether or not the text changed, which also repairs a damaged
@@ -72,6 +81,20 @@ pub struct ReconvertReport {
 /// actions are untouched. Interrupted, it leaves the old version recorded,
 /// so it runs again; rewriting is idempotent.
 pub fn reconvert(store: &mut Store, convert: &Converter, version: u32, all: bool) -> StoreResult<ReconvertReport> {
+    reconvert_until(store, convert, version, all, &|| false)
+}
+
+/// [`reconvert`] that asks `stop` before each batch and, when it says yes,
+/// returns at once with [`ReconvertReport::interrupted`] set and the old
+/// version still recorded. The sync loop uses it so that quitting the app
+/// never waits for a whole store to be converted.
+pub fn reconvert_until(
+    store: &mut Store,
+    convert: &Converter,
+    version: u32,
+    all: bool,
+    stop: &dyn Fn() -> bool,
+) -> StoreResult<ReconvertReport> {
     let started = Instant::now();
     let mut report = ReconvertReport {
         version,
@@ -79,6 +102,11 @@ pub fn reconvert(store: &mut Store, convert: &Converter, version: u32, all: bool
     };
     let mut after: Option<MessageId> = None;
     loop {
+        if stop() {
+            report.interrupted = true;
+            report.duration = started.elapsed();
+            return Ok(report);
+        }
         let page = store.originals_after(after, BATCH)?;
         let Some(last) = page.last() else {
             break;
@@ -99,6 +127,7 @@ pub fn reconvert(store: &mut Store, convert: &Converter, version: u32, all: bool
                         links: &c.links,
                         html: None,
                         text_plain: None,
+                        needs_original: c.needs_original,
                     },
                 )
             })

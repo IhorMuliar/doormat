@@ -36,6 +36,7 @@
 //! ([`Store::unfetched`]).
 
 mod actions;
+mod changes;
 mod query;
 mod schema;
 mod sync;
@@ -152,6 +153,8 @@ pub struct Message {
     pub reply_to: Vec<Address>,
     pub delivered_to: Option<String>,
     pub subject: String,
+    /// The list row's one-line preview.
+    pub preview: String,
     /// The readable text the caller stored with the message.
     pub text: String,
     /// The links of `text`, in order.
@@ -160,6 +163,13 @@ pub struct Message {
     pub html: Option<String>,
     /// The original `text/plain` part, when the caller chose to store it.
     pub text_plain: Option<String>,
+    /// The original HTML is stored (also when this read left it out; see
+    /// [`Store::message_for_reading`]).
+    pub has_original_html: bool,
+    /// The readable text cannot stand in for the message (image-only mail),
+    /// as judged when it was converted; the reader should offer the
+    /// original.
+    pub needs_original: bool,
     pub attachments: Vec<(AttachmentId, AttachmentMeta)>,
     pub list_unsubscribe: Option<String>,
     pub list_unsubscribe_post: Option<String>,
@@ -459,8 +469,8 @@ impl Store {
         Ok(n.max(0) as u64)
     }
 
-    /// Rewrites the readable text, preview and links of these messages
-    /// (only those fields of each [`Body`] are used) and their rows in both
+    /// Rewrites the readable text, preview, links and `needs_original` of
+    /// these messages (only those fields of each [`Body`] are used) and their rows in both
     /// full-text indexes, in one transaction. Ids, mailboxes, markers,
     /// attachments and queued actions are untouched. Only messages whose
     /// text, preview or links differ are written, unless `always`, which

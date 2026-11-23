@@ -1,0 +1,268 @@
+//! [`Local`]: the window's side of the core. Reads and local actions on
+//! one SQLite connection of its own, never the network and never the
+//! single-syncer lock.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use doormat_store::{ListPosition, MessageId, Store, StoreError};
+
+use crate::api::{
+    AccountInfo, FileHit, FileView, LinkView, Location, MailList, MessageSummary, MessageView, PagePosition,
+    Person, UserAction,
+};
+use crate::facade::{CoreError, CoreResult};
+use crate::syncer::sync_lock_path;
+
+/// The window's handle on the store: lists, one message, search, and the
+/// owner's actions, each a short synchronous call on this handle's own
+/// connection.
+///
+/// Nothing here waits for the network or for a sync pass. A sync runs on
+/// another connection to the same file ([`crate::Syncer`]); SQLite's WAL lets
+/// these reads run while it commits, and an action (a write) waits at most
+/// for one page's commit, never for a network call, because the engine holds
+/// no transaction across one. The type is `Send + Sync`; the mutex inside
+/// only orders this handle's own callers.
+pub struct Local {
+    path: PathBuf,
+    /// The single-syncer lock file, from the database's canonical path, so
+    /// every path to the same file (a symlink, `..`, another spelling)
+    /// shares it.
+    lock_path: PathBuf,
+    store: Mutex<Store>,
+}
+
+/// Locks a mutex, taking it over even if a panic poisoned it: the store's
+/// transactions roll back on drop, so no half-done state is behind it.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn position(p: Option<PagePosition>) -> Option<ListPosition> {
+    p.map(|p| ListPosition {
+        received_at: p.received_at,
+        id: p.id,
+    })
+}
+
+fn people(v: Vec<doormat_model::Address>) -> Vec<Person> {
+    v.into_iter()
+        .map(|a| Person {
+            name: a.name,
+            email: a.email,
+        })
+        .collect()
+}
+
+/// Every account with its queue and retry counts, as both sides report it.
+pub(crate) fn account_infos(store: &Store) -> CoreResult<Vec<AccountInfo>> {
+    let ops = store.pending_operations()?;
+    store
+        .accounts()?
+        .into_iter()
+        .map(|a| {
+            let mine = ops.iter().filter(|o| o.account == a.id);
+            Ok(AccountInfo {
+                id: a.id.0,
+                kind: a.kind,
+                pending_actions: mine.clone().count() as u64,
+                failing_actions: mine.filter(|o| o.attempts > 0).count() as u64,
+                unfetched: store.unfetched(a.id)?.len() as u64,
+                address: a.address,
+                server_url: a.server_url,
+                synced: a.cursor.is_some(),
+                relisting: a.relisting,
+            })
+        })
+        .collect()
+}
+
+impl Local {
+    /// Opens the store at `path`, creating it and its folder if needed and
+    /// bringing its schema up to date.
+    pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| CoreError::Invalid(format!("cannot create {}: {e}", dir.display())))?;
+        }
+        let mut store = Store::open(&path)?;
+        // Resolved now that the file exists.
+        let canonical = std::fs::canonicalize(&path)
+            .map_err(|e| CoreError::Invalid(format!("cannot resolve {}: {e}", path.display())))?;
+        // A new, empty store's text is by definition this converter's.
+        if store.converter_version()?.is_none() && store.role_counts()?.is_empty() {
+            store.set_converter_version(doormat_text::CONVERTER_VERSION)?;
+        }
+        Ok(Local {
+            path,
+            lock_path: sync_lock_path(&canonical),
+            store: Mutex::new(store),
+        })
+    }
+
+    /// The store file, as given to [`open`](Local::open).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file whose lock every syncer of this database holds.
+    pub fn lock_path(&self) -> &Path {
+        &self.lock_path
+    }
+
+    fn store(&self) -> MutexGuard<'_, Store> {
+        lock(&self.store)
+    }
+
+    /// Every account, in the order they were added.
+    pub fn accounts(&self) -> CoreResult<Vec<AccountInfo>> {
+        account_infos(&self.store())
+    }
+
+    /// Each account's id with its address: what a list row needs to say
+    /// which account it is in. One read of the (tiny) accounts table.
+    pub fn account_addresses(&self) -> CoreResult<Vec<(i64, String)>> {
+        Ok(self.store().accounts()?.into_iter().map(|a| (a.id.0, a.address)).collect())
+    }
+
+    /// Up to `limit` rows of a list, newest first, after `after` when given.
+    pub fn list(&self, list: MailList, limit: u32, after: Option<PagePosition>) -> CoreResult<Vec<MessageSummary>> {
+        let rows = self.store().list(list.kind(), limit as usize, position(after))?;
+        Ok(rows.into_iter().map(MessageSummary::from_row).collect())
+    }
+
+    /// How many messages a list holds.
+    pub fn count(&self, list: MailList) -> CoreResult<u64> {
+        Ok(self.store().count(list.kind())?)
+    }
+
+    /// One message with its readable text, links and files, or `None`. The
+    /// stored originals are not read (see [`original_html`](Local::original_html)).
+    pub fn message(&self, id: i64) -> CoreResult<Option<MessageView>> {
+        let store = self.store();
+        let Some(m) = store.message_for_reading(MessageId(id))? else {
+            return Ok(None);
+        };
+        let account_address = store.account(m.account)?.map(|a| a.address).unwrap_or_default();
+        drop(store);
+        let has_files = m.attachments.iter().any(|(_, a)| !a.inline);
+        let sender = m.from.first().cloned();
+        Ok(Some(MessageView {
+            summary: MessageSummary {
+                id,
+                account_id: m.account.0,
+                received_at: m.received_at,
+                sender_name: sender.as_ref().and_then(|a| a.name.clone()),
+                sender_email: sender.map(|a| a.email),
+                preview: m.preview,
+                subject: m.subject,
+                seen: m.seen,
+                kept: m.flagged,
+                has_files,
+                location: Location::from_role(m.role),
+            },
+            account_address,
+            from: people(m.from),
+            to: people(m.to),
+            cc: people(m.cc),
+            reply_to: people(m.reply_to),
+            delivered_to: m.delivered_to,
+            sent_at: m.sent_at,
+            text: m.text,
+            links: m
+                .links
+                .into_iter()
+                .map(|l| LinkView {
+                    start: l.start,
+                    end: l.end,
+                    url: l.url,
+                })
+                .collect(),
+            files: m
+                .attachments
+                .into_iter()
+                .map(|(id, a)| FileView {
+                    id: id.0,
+                    name: a.name,
+                    mime_type: a.mime_type,
+                    size: a.size,
+                    inline: a.inline,
+                })
+                .collect(),
+            list_unsubscribe: m.list_unsubscribe,
+            list_unsubscribe_post: m.list_unsubscribe_post,
+            authentication_results: m.authentication_results,
+            spam_report: m.spam_report,
+            has_original_html: m.has_original_html,
+            needs_original: m.needs_original,
+        }))
+    }
+
+    /// The message's original HTML, when it was stored.
+    pub fn original_html(&self, id: i64) -> CoreResult<Option<String>> {
+        Ok(self.store().message(MessageId(id))?.and_then(|m| m.html))
+    }
+
+    /// Messages matching every typed word by prefix, across all accounts
+    /// and mailboxes, newest first.
+    pub fn search(&self, query: &str, limit: u32, after: Option<PagePosition>) -> CoreResult<Vec<MessageSummary>> {
+        let rows = self.store().search(query, limit as usize, position(after))?;
+        Ok(rows.into_iter().map(MessageSummary::from_row).collect())
+    }
+
+    /// Files mode: attachments whose name, sender or subject match every
+    /// typed word by prefix, newest first. An empty query lists all files.
+    pub fn search_files(&self, query: &str, limit: u32, after: Option<PagePosition>) -> CoreResult<Vec<FileHit>> {
+        let rows = self.store().search_files(query, limit as usize, position(after))?;
+        Ok(rows.into_iter().map(FileHit::from_row).collect())
+    }
+
+    /// Applies an action locally and queues it for the server, in one
+    /// transaction, and returns at once. The server hears of it at the next
+    /// sync or flush.
+    pub fn apply(&self, id: i64, action: UserAction) -> CoreResult<()> {
+        match self.store().apply_action(MessageId(id), &action.action()) {
+            Ok(_) => Ok(()),
+            Err(StoreError::UnknownMessage(_)) => Err(CoreError::UnknownMessage(id)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Applies one action to several messages in one transaction: all of
+    /// them, or none if any id is unknown or anything fails.
+    pub fn apply_all(&self, ids: &[i64], action: UserAction) -> CoreResult<()> {
+        let messages: Vec<MessageId> = ids.iter().copied().map(MessageId).collect();
+        match self.store().apply_actions(&messages, &action.action()) {
+            Ok(_) => Ok(()),
+            Err(StoreError::UnknownMessage(m)) => Err(CoreError::UnknownMessage(m.0)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Whether syncs store each message's original HTML and plain part (on
+    /// by default; see `Store::keep_original_bodies`).
+    pub fn keep_original_bodies(&self) -> CoreResult<bool> {
+        Ok(self.store().keep_original_bodies()?)
+    }
+
+    /// Turns storing the original bodies on or off for messages synced
+    /// from now on.
+    pub fn set_keep_original_bodies(&self, on: bool) -> CoreResult<()> {
+        Ok(self.store().set_keep_original_bodies(on)?)
+    }
+
+    /// True when the stored readable text was made by another version of
+    /// the text converter than this build's (or by one too old to record
+    /// its version): a reconvert should run, on the sync side.
+    pub fn text_is_stale(&self) -> CoreResult<bool> {
+        Ok(self.store().converter_version()? != Some(doormat_text::CONVERTER_VERSION))
+    }
+
+    /// Runs `f` on this handle's connection. For the measurement tools in
+    /// [`crate::measure`]; writing through it bypasses the store's rules.
+    pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store) -> R) -> R {
+        f(&self.store())
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "doormat-ffi"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The Mac (and later iPhone) window's bridge to Doormat's core, through UniFFI"
+
+[lib]
+# `staticlib` is what the Swift package links; `lib` lets the Rust tests
+# and the bindings generator read the same crate.
+crate-type = ["staticlib", "lib"]
+name = "doormat_ffi"
+
+[dependencies]
+doormat-core.workspace = true
+thiserror.workspace = true
+uniffi = { version = "0.32.2", default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true
+doormat-store.workspace = true
+doormat-model.workspace = true

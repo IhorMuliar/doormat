@@ -35,7 +35,7 @@ pub(crate) const PREFIX: &str = "1 2 3";
 pub(crate) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// The migrations, in order. Never edit one that has shipped; append.
-const MIGRATIONS: &[&str] = &[V1, V2, V3];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 
 /// Version 1. (Its accounts and message details gained columns in version
 /// 2.)
@@ -253,6 +253,27 @@ INSERT INTO attachment_fts (rowid, name, sender, subject)
     SELECT a.id, '', coalesce(m.sender_name, '') || ' ' || coalesce(m.sender_email, ''), m.subject
     FROM attachments a JOIN messages m ON m.id = a.message_id
     WHERE a.inline = 0 AND a.name IS NULL;
+"#;
+
+/// Version 4: what the Mac window's catch-up list and reader need.
+///
+/// - `messages_junk_unseen`: a partial index of junk that is not seen yet,
+///   in date order. The catch-up list ends with unseen junk and the window
+///   shows how much there is; with this index both are a scan of exactly
+///   those rows, however much seen junk piles up beside them. It holds only
+///   unseen junk, so it costs next to nothing.
+/// - `message_details.needs_original`: the converter judged the message
+///   image-only (`doormat_text::needs_original`), so its readable text cannot
+///   stand in for it and the reader offers the original. Computed when the
+///   message is converted, at sync or reconvert, so opening a message never
+///   parses HTML.
+/// - The stored converter version is forgotten: text converted before this
+///   version has no `needs_original` worked out, which is exactly what stale
+///   text means, so the next reconvert fills it in from the stored originals.
+const V4: &str = r#"
+CREATE INDEX messages_junk_unseen ON messages(received_at) WHERE role = 1 AND seen = 0;
+ALTER TABLE message_details ADD COLUMN needs_original INTEGER NOT NULL DEFAULT 0;
+DELETE FROM settings WHERE key = 'converter_version';
 "#;
 
 /// Brings the schema up to [`VERSION`].

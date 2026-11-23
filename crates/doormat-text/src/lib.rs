@@ -20,7 +20,7 @@ mod dom;
 mod render;
 mod text;
 
-pub use assess::{Flags, assess, assess_text};
+pub use assess::{Flags, assess, assess_text, needs_original};
 
 /// Text longer than this (bytes) is cut and [`Readable::truncated`] set.
 pub const MAX_TEXT: usize = 512 * 1024;

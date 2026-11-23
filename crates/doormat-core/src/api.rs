@@ -39,6 +39,9 @@ pub struct AccountSetup {
 pub enum MailList {
     Inbox,
     Junk,
+    /// Junk not seen yet: the end of the catch-up list (spec item 6, spam
+    /// seen all the time without opening it).
+    UnseenJunk,
     /// Flagged mail outside Trash and Junk (spec item 4, "kept at hand").
     Kept,
 }
@@ -48,6 +51,7 @@ impl MailList {
         match self {
             MailList::Inbox => ListKind::Inbox,
             MailList::Junk => ListKind::Junk,
+            MailList::UnseenJunk => ListKind::UnseenJunk,
             MailList::Kept => ListKind::Flagged,
         }
     }
@@ -187,8 +191,11 @@ pub struct MessageView {
     pub authentication_results: Option<String>,
     pub spam_report: Option<String>,
     /// The original HTML is stored and can be had from
-    /// `Doormat::original_html`.
+    /// `Local::original_html`.
     pub has_original_html: bool,
+    /// The readable text cannot stand in for the message (image-only mail),
+    /// as the converter judged when it made the text: offer the original.
+    pub needs_original: bool,
 }
 
 /// One result in Files mode.

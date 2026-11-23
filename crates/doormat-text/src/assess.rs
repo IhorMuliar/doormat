@@ -80,6 +80,17 @@ pub fn assess(r: &Readable, html: Option<&str>) -> Flags {
     f
 }
 
+/// Whether the reader should offer the original instead of trusting the
+/// text: the message is in its pictures (`image_only`, or `near_empty`, a
+/// substantial HTML body that gave almost no text). These are the cases a
+/// text converter cannot recover; the other flags mark text that is awkward
+/// but still carries the content, and stay out of it. `html` is the HTML
+/// source `r` was made from, as for [`assess`].
+pub fn needs_original(r: &Readable, html: Option<&str>) -> bool {
+    let f = assess(r, html);
+    f.image_only || f.near_empty
+}
+
 /// [`assess`] for text from any converter (used to compare candidates).
 pub fn assess_text(text: &str, html: Option<&str>, truncated: bool) -> Flags {
     Flags {
@@ -313,6 +324,20 @@ mod tests {
         let logos = r#"<img src="logo.png" width="120"><img src="icon.png" style="width:24px">"#;
         assert!(!image_only("Your code is 123456", logos));
         assert!(!leftover_markup("> <image002.png>\n> <logo.jpg>\n> <image003.png>"));
+    }
+
+    #[test]
+    fn only_mail_in_its_pictures_needs_the_original() {
+        let pictures = r#"<html><body><img src="a.jpg" width="600"><img src="b.jpg" width="600"><p>View online</p></body></html>"#;
+        assert!(needs_original(&crate::readable(None, Some(pictures)), Some(pictures)));
+        let words = "<p>Your code is 123456. It expires in ten minutes.</p>";
+        assert!(!needs_original(&crate::readable(None, Some(words)), Some(words)));
+        // A readable plain part wins over the pictures: its text stands in.
+        let plain = "Our winter sale has started: thirty percent off every coat, scarf and pair of gloves \
+                     in the shop until Sunday, with free returns on every order.";
+        let r = crate::readable(Some(plain), Some(pictures));
+        assert_eq!(r.source, crate::Source::Plain);
+        assert!(!needs_original(&r, Some(pictures)));
     }
 
     #[test]

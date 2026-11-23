@@ -10,8 +10,12 @@ always covers every account.
 - `crates/` - the Rust core: `doormat-model` (the contract between the
   parts), `doormat-store` (SQLite and search), `doormat-text` (mail body to
   readable text), `doormat-jmap` (the Stalwart backend), `doormat-core`
-  (sync engine and the surface the window will call), `doormat-cli` (the
-  `doormat` command).
+  (sync engine, sync loop, and the window's and sync's halves),
+  `doormat-ffi` (the UniFFI bridge the Mac window links), `doormat-bindgen`
+  (its Swift generator), `doormat-cli` (the `doormat` command).
+- `apps/mac/build-core.sh` - builds the core as the Swift package
+  `apps/mac/Generated/DoormatCore`; `--check` runs a Swift program against
+  it on the local test server.
 - `dev/stalwart/` - a local test mail server; the end-to-end tests use it.
 
 ## The `doormat` command
@@ -22,7 +26,7 @@ Until the window exists, the core is driven from the terminal:
 cargo build --release -p doormat-cli      # target/release/doormat
 doormat account add --address you@example.com --url https://mail.example.com
 doormat sync                              # --verify compares every id with the server
-doormat list                              # inbox; also: junk, kept
+doormat list                              # inbox; also: junk, unseen-junk, kept
 doormat show 12                           # readable text and numbered links
 doormat dismiss 12                        # put away; also: trash, restore, keep
 doormat search invoice                    # every account, newest first; --files for attachments

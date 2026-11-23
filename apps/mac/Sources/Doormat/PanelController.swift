@@ -1,0 +1,134 @@
+import AppKit
+import DoormatKit
+import QuartzCore
+import SwiftUI
+
+/// Shows and hides the panel and routes its keys to the list.
+///
+/// Showing is only positioning and ordering front: the panel, its SwiftUI
+/// tree and the list are built at launch and kept, and the list is kept
+/// current while hidden, so nothing is loaded at show time. It hides on Esc,
+/// on the hotkey or status item again, and whenever it stops being the key
+/// window (a click into another app, a link opening the browser).
+@MainActor
+final class PanelController: NSObject, NSWindowDelegate {
+    static let size = NSSize(width: 520, height: 560)
+
+    let panel: DoormatPanel
+    private let host: PanelContentView
+    private let model: CatchUpModel
+    private let measure: Measure
+    /// The status item's button, in screen coordinates; the panel opens under it.
+    var anchor: () -> NSRect? = { nil }
+    /// When focus loss last hid the panel: a click on the status item takes
+    /// focus first and toggles second, and must not reopen what it just hid.
+    private var hiddenByFocusLossAt: CFTimeInterval = -.infinity
+    /// False only for bench runs on a Mac someone is using: the panel is
+    /// then shown without becoming key, so measuring never takes their typing.
+    var takesKeyFocus = true
+
+    init(model: CatchUpModel, measure: Measure) {
+        self.model = model
+        self.measure = measure
+        panel = DoormatPanel(size: Self.size)
+        host = PanelContentView(model: model)
+        super.init()
+        host.frame = NSRect(origin: .zero, size: Self.size)
+        host.autoresizingMask = [.width, .height]
+        panel.contentView = host
+        panel.delegate = self
+        panel.keyHandler = { [weak self] event in self?.handleKey(event) ?? false }
+    }
+
+    var isShown: Bool { panel.isVisible }
+
+    /// The hotkey: show when hidden, hide when shown.
+    func toggleFromHotKey(eventTime: CFTimeInterval) {
+        if isShown { hide() } else { show(eventTime: eventTime) }
+    }
+
+    /// A click on the status item.
+    func toggleFromStatusItem(eventTime: CFTimeInterval) {
+        if isShown {
+            hide()
+        } else if CACurrentMediaTime() - hiddenByFocusLossAt > 0.3 {
+            show(eventTime: eventTime)
+        }
+    }
+
+    func show(eventTime: CFTimeInterval) {
+        let entered = CACurrentMediaTime()
+        let cpu = measure.enabled ? Measure.threadCPU() : 0
+        let interval = Measure.signposter.beginInterval("show")
+        position()
+        if takesKeyFocus { panel.makeKeyAndOrderFront(nil) } else { panel.orderFrontRegardless() }
+        Measure.signposter.endInterval("show", interval)
+        guard measure.enabled else { return }
+        measure.attach(to: host)
+        pendingShow = PendingShow(eventTime: eventTime)
+        if panel.occlusionState.contains(.visible) { pendingShow?.visibleAt = CACurrentMediaTime() }
+        measure.frame("show", since: eventTime, entered: entered, cpuAtEntry: cpu) { [weak self] sample in
+            self?.pendingShow?.frame = sample
+            self?.finishShowSample()
+        }
+    }
+
+    /// A show being measured: the frame sample and the moment the window
+    /// server reported the panel visible arrive separately.
+    private struct PendingShow {
+        let eventTime: CFTimeInterval
+        var frame: Measure.Sample?
+        var visibleAt: CFTimeInterval?
+    }
+    private var pendingShow: PendingShow?
+
+    private func finishShowSample() {
+        guard let pending = pendingShow, var sample = pending.frame, let visibleAt = pending.visibleAt else { return }
+        pendingShow = nil
+        sample.values.append(("visible", (visibleAt - pending.eventTime) * 1000))
+        measure.sink(sample)
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard pendingShow != nil, pendingShow?.visibleAt == nil, panel.occlusionState.contains(.visible) else { return }
+        pendingShow?.visibleAt = CACurrentMediaTime()
+        finishShowSample()
+    }
+
+    func hide() {
+        guard isShown else { return }
+        panel.orderOut(nil)
+        measure.detach()
+        pendingShow = nil
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        guard isShown else { return }
+        hiddenByFocusLossAt = CACurrentMediaTime()
+        hide()
+    }
+
+    private func handleKey(_ event: NSEvent) -> Bool {
+        guard let command = KeyRouter.command(for: event) else { return false }
+        let entered = CACurrentMediaTime()
+        let cpu = measure.enabled ? Measure.threadCPU() : 0
+        let interval = Measure.signposter.beginInterval("key")
+        if !model.handle(command), command == .escape { hide() }
+        Measure.signposter.endInterval("key", interval)
+        measure.frame("key-\(command)", since: event.timestamp, entered: entered, cpuAtEntry: cpu)
+        return true
+    }
+
+    /// Under the status item when it is on a screen, else at the top centre
+    /// of the screen with the menu bar.
+    private func position() {
+        let size = panel.frame.size
+        let anchorRect = anchor()
+        let screen = anchorRect.flatMap { a in NSScreen.screens.first { $0.frame.intersects(a) } } ?? NSScreen.main
+        guard let visible = screen?.visibleFrame else { return }
+        let midX = anchorRect?.midX ?? visible.midX
+        let x = min(max(midX - size.width / 2, visible.minX + 8), visible.maxX - size.width - 8)
+        let origin = NSPoint(x: x.rounded(), y: visible.maxY - size.height - 6)
+        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
+    }
+}

@@ -1,0 +1,185 @@
+import Foundation
+import Synchronization
+
+/// An in-memory `MailCore` with invented mail, so the window runs, is tested
+/// and is measured without the Rust core or any real mailbox. It behaves like
+/// the core where the window can tell: the same list order, all-or-nothing
+/// actions that return at once, callbacks on a background thread.
+///
+/// Options (set by the app from the environment):
+/// - `arrivalEvery`: a new letter arrives on that interval (exercises
+///   `onChange` and reload-keeps-selection on screen). Off by default, so
+///   the idle app does no work at all.
+/// - `syncError`: reported as the sync problem from the start, e.g. "offline".
+public final class FakeMailCore: MailCore {
+    /// One stored message and its letter.
+    struct Message: Sendable {
+        var row: MailRow
+        var to: [String]
+        var deliveredTo: String?
+        var text: String
+        var links: [MailLink]
+        var files: [MailFile]
+        var needsOriginal: Bool
+    }
+
+    public enum FakeError: Error, LocalizedError {
+        case noSuchMessage(Int64)
+        public var errorDescription: String? {
+            switch self {
+            case .noSuchMessage(let id): "No message \(id)"
+            }
+        }
+    }
+
+    private struct State: Sendable {
+        var messages: [Int64: Message] = [:]
+        var nextID: Int64 = 1
+        var arrivals = 0
+        var onChange: (@Sendable () -> Void)?
+        var onState: (@Sendable (SyncState) -> Void)?
+        var timer: DispatchSourceTimer?
+    }
+
+    private let state = Mutex(State())
+    private let queue = DispatchQueue(label: "doormat.fake-core")
+    private let arrivalEvery: Duration?
+    private let syncError: String?
+
+    /// - Parameter sample: which invented mail to start with.
+    public init(sample: Sample = .standard, now: Date = Date(), arrivalEvery: Duration? = nil, syncError: String? = nil) {
+        self.arrivalEvery = arrivalEvery
+        self.syncError = syncError
+        let messages = sample.messages(now: now)
+        state.withLock { s in
+            for m in messages { s.messages[m.row.id] = m }
+            s.nextID = (messages.map(\.row.id).max() ?? 0) + 1
+        }
+    }
+
+    // MARK: MailCore
+
+    public func catchUp(limit: Int) throws -> [MailRow] {
+        state.withLock { s in
+            let all = s.messages.values.map(\.row)
+            let inbox = all.filter { $0.place == .inbox }.sorted(by: Self.newestFirst)
+            let junk = all.filter { $0.place == .junk && !$0.seen }.sorted(by: Self.newestFirst)
+            return Array((inbox + junk).prefix(limit))
+        }
+    }
+
+    public func counts() throws -> Counts {
+        state.withLock { s in
+            var c = Counts(inbox: 0, junkUnseen: 0)
+            for m in s.messages.values {
+                if m.row.place == .inbox { c.inbox += 1 }
+                if m.row.place == .junk && !m.row.seen { c.junkUnseen += 1 }
+            }
+            return c
+        }
+    }
+
+    public func letter(id: Int64) throws -> Letter {
+        try state.withLock { s in
+            guard let m = s.messages[id] else { throw FakeError.noSuchMessage(id) }
+            return Letter(row: m.row, to: m.to, deliveredTo: m.deliveredTo, text: m.text,
+                          links: m.links, files: m.files, needsOriginal: m.needsOriginal)
+        }
+    }
+
+    public func apply(_ action: MailAction, to ids: [Int64]) throws {
+        try state.withLock { s in
+            if let missing = ids.first(where: { s.messages[$0] == nil }) {
+                throw FakeError.noSuchMessage(missing)
+            }
+            for id in ids {
+                switch action {
+                case .putAway: s.messages[id]?.row.place = .archive
+                case .erase: s.messages[id]?.row.place = .trash
+                case .restore: s.messages[id]?.row.place = .inbox
+                case .setSeen(let seen): s.messages[id]?.row.seen = seen
+                case .setFlagged(let flagged): s.messages[id]?.row.flagged = flagged
+                }
+            }
+        }
+    }
+
+    public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void) {
+        let timer: DispatchSourceTimer? = arrivalEvery.map { every in
+            let t = DispatchSource.makeTimerSource(queue: queue)
+            let seconds = Double(every.components.seconds) + Double(every.components.attoseconds) / 1e18
+            t.schedule(deadline: .now() + seconds, repeating: seconds, leeway: .milliseconds(100))
+            t.setEventHandler { [weak self] in self?.arrive() }
+            return t
+        }
+        state.withLock { s in
+            s.onChange = onChange
+            s.onState = onState
+            s.timer = timer
+        }
+        timer?.resume()
+        let error = syncError
+        queue.async {
+            onState(SyncState(busy: false, lastSuccess: error == nil ? Date() : nil, error: error))
+        }
+    }
+
+    /// A sync pass: reports busy, brings the next invented letter, reports
+    /// done. Lets "Check for Mail Now" show an arrival with the fake.
+    public func syncNow() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            let onState = self.state.withLock { $0.onState }
+            onState?(SyncState(busy: true, lastSuccess: nil, error: self.syncError))
+            self.arrive()
+            onState?(SyncState(busy: false, lastSuccess: Date(), error: self.syncError))
+        }
+    }
+
+    public func stop() {
+        let timer = state.withLock { s in
+            s.onChange = nil
+            s.onState = nil
+            defer { s.timer = nil }
+            return s.timer
+        }
+        timer?.cancel()
+    }
+
+    // MARK: For tests and the simulated sync
+
+    /// Where a message is and whether it is seen, or nil when it is gone.
+    func snapshot(of id: Int64) -> (place: Place, seen: Bool)? {
+        state.withLock { s in s.messages[id].map { ($0.row.place, $0.row.seen) } }
+    }
+
+    /// Adds a message as a sync would, without calling `onChange`.
+    @discardableResult
+    func deliver(_ template: Sample.Template, receivedAt: Date) -> Int64 {
+        state.withLock { s in
+            let id = s.nextID
+            s.nextID += 1
+            s.messages[id] = template.message(id: id, receivedAt: receivedAt)
+            return id
+        }
+    }
+
+    /// Deletes a message as if the server had removed it.
+    func vanish(_ id: Int64) {
+        _ = state.withLock { s in s.messages.removeValue(forKey: id) }
+    }
+
+    private func arrive() {
+        let (onChange, n) = state.withLock { s in
+            defer { s.arrivals += 1 }
+            return (s.onChange, s.arrivals)
+        }
+        let incoming = Sample.incoming
+        deliver(incoming[n % incoming.count], receivedAt: Date())
+        onChange?()
+    }
+
+    private static func newestFirst(_ a: MailRow, _ b: MailRow) -> Bool {
+        a.receivedAt != b.receivedAt ? a.receivedAt > b.receivedAt : a.id > b.id
+    }
+}

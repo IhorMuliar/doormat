@@ -15,6 +15,7 @@ fn newer(_plain: Option<&str>, html: Option<&str>) -> Converted {
             end: 7,
             url: "https://new.example/track".into(),
         }],
+        needs_original: true,
     }
 }
 
@@ -50,6 +51,7 @@ fn reconvert_rewrites_text_preview_links_and_search_and_keeps_everything_else() 
                 links: &old_links,
                 html: m.html.as_deref(),
                 text_plain: None,
+                needs_original: false,
             },
         )
         .unwrap()
@@ -70,6 +72,7 @@ fn reconvert_rewrites_text_preview_links_and_search_and_keeps_everything_else() 
     let got = s.message(id).unwrap().unwrap();
     assert_eq!(got.text, "Rebuilt quokka text from 22 bytes");
     assert_eq!(got.links, [Link { start: 0, end: 7, url: "https://new.example/track".into() }]);
+    assert!(got.needs_original, "the converter's verdict is stored with the text");
     let hits = s.search("quokka", 10, None).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].id, id, "same id");
@@ -130,6 +133,7 @@ fn reconvert_all_rewrites_unchanged_text_and_repairs_the_index() {
                 links: &current.links,
                 html: m.html.as_deref(),
                 text_plain: None,
+                needs_original: current.needs_original,
             },
         )
         .unwrap()

@@ -1,8 +1,14 @@
-//! Doormat's core: accounts and their secrets, the sync engine, and the
-//! facade the Mac app (through UniFFI, later) and the `doormat` CLI call.
+//! Doormat's core: accounts and their secrets, the sync engine, the sync
+//! loop, and the two halves every client is built from.
 //!
-//! - [`Doormat`] is the facade: open the store, list, read, search, act,
-//!   sync. Plain owned values in and out ([`api`]).
+//! - [`Local`] is the window's half: open the store, list, read, search,
+//!   act. Plain owned values in and out ([`api`]). Never waits for the
+//!   network or for a sync.
+//! - [`Syncer`] is the sync half: its own connection, the network runtime
+//!   and the backends; sync, flush, verify, reconvert, account changes.
+//! - [`SyncLoop`] runs a [`Syncer`] on a background thread: a pass at once,
+//!   then on a timer and whenever woken, reporting to a [`SyncObserver`].
+//! - [`Doormat`] puts both halves behind one object, for the CLI and tests.
 //! - [`engine`] is the sync engine, generic over [`doormat_model::Backend`];
 //!   its module docs say how a pass stays crash-safe.
 //! - [`secrets`] keeps passwords out of the store: in the macOS Keychain, or
@@ -10,17 +16,21 @@
 //! - [`measure`] answers the spec's technical questions on a real store.
 //! - [`reconvert`] rebuilds stored readable text after a converter upgrade.
 //!
-//! Threading: reads and local actions are synchronous calls on one SQLite
-//! connection. Network work runs on a second connection inside a
-//! current-thread tokio runtime that the facade starts on the first sync;
-//! nothing here spawns threads.
+//! Threading: the two halves have one SQLite connection each on the same
+//! file (WAL), so reads never wait for a sync and a local action waits at
+//! most for one page's commit. Network work runs inside a current-thread
+//! tokio runtime on whichever thread owns the [`Syncer`]; the only thread
+//! the core starts is the [`SyncLoop`]'s.
 
 pub mod api;
 pub mod engine;
 mod facade;
+mod local;
 pub mod measure;
 pub mod reconvert;
 pub mod secrets;
+mod sync_loop;
+mod syncer;
 
 pub use api::{
     AccountInfo, AccountSetup, FileHit, FileView, LinkView, Location, MailList, MessageSummary,
@@ -28,6 +38,9 @@ pub use api::{
 };
 pub use doormat_model::AccountKind;
 pub use engine::{PassReport, SyncOptions, VerifyReport};
+pub use facade::{CoreError, CoreResult, Doormat, SecretSource};
+pub use local::Local;
 pub use reconvert::ReconvertReport;
-pub use facade::{CoreError, CoreResult, Doormat, SecretSource, sync_lock_path};
 pub use secrets::{KeychainSecrets, MemorySecrets, Secret, SecretError, SecretStore};
+pub use sync_loop::{LoopOptions, SyncLoop, SyncObserver, SyncState, SyncWaker};
+pub use syncer::{Cancel, Connector, JmapConnector, Syncer, sync_lock_path};

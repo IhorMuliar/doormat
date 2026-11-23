@@ -4,7 +4,7 @@ title: One syncer per database, one page per transaction, and no listed mail or 
 description: Every operation that writes server state (sync, flush, verify, reconvert, account changes) holds an exclusive lock file beside the database, so the app and the CLI never sync at once; a pass sends queued actions, refreshes mailboxes, pulls the change feed one page per SQLite transaction (committed only if the stored cursor and the account's write generation are unchanged), then retries unfetched mail; local mail is removed only after the server, asked by id, does not return it.
 tags: [sync, store, crash-safety, sqlite, tokio, locking, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T16:30:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T16:40:00+02:00" }
 sources:
   - id: spec
     resource: docs/spec.md
@@ -13,8 +13,8 @@ sources:
     resource: crates/doormat-core/src/engine.rs
     title: The sync engine and its module docs
   - id: facade
-    resource: crates/doormat-core/src/facade.rs
-    title: The facade's sync lock (SyncLock, sync_lock_path) and its two-facade test
+    resource: crates/doormat-core/src/syncer.rs and crates/doormat-core/src/facade.rs
+    title: The sync lock (SyncLock, sync_lock_path) in the sync half, and the facade's two-facade test
   - id: tests
     resource: crates/doormat-core/tests/engine.rs and crates/doormat-core/tests/stalwart.rs
     title: Failure-path tests (fake backend) and end-to-end tests (local Stalwart)
@@ -30,7 +30,7 @@ sources:
 
 | Question | Choice |
 |---|---|
-| Who may sync | One syncer per database file: an exclusive advisory lock on `<db>.sync-lock`, held for the whole of a sync, flush, verify, reconvert or account change, in whichever process runs it. A second caller gets "busy" at once (the CLI waits for it). Reads and local actions never take it.[^facade] |
+| Who may sync | One syncer per database file: an exclusive advisory lock on `<db>.sync-lock`, held for the whole of a sync, flush, verify, reconvert or account change, in whichever process runs it. A second caller gets "busy" at once (the CLI and the app's sync loop wait and retry). Reads and local actions never take it.[^facade] |
 | Order of a pass | Send queued actions, refresh mailboxes, pull changes until the server has no more, then retry earlier unfetched messages[^owner] |
 | Unit of commit | One store transaction per page of changes: its upserts, its removals and the cursor after it, committed only if the stored cursor and the account's write generation are what they were when the page was pulled[^engine] |
 | Where the store lives | The engine borrows its own SQLite connection for the pass; the window reads and writes through another one on the same file (WAL) |
@@ -76,7 +76,7 @@ bounded by the JMAP page size the core sets (200).
 
 [^spec]: Doormat spec, stated item 11
 [^engine]: The sync engine and its module docs
-[^facade]: The facade's sync lock and its two-facade test
+[^facade]: The sync lock and the facade's two-facade test
 [^tests]: Failure-path and end-to-end tests
 [^owner]: Owner's brief for the core crates, 2026-11-23
 [^review]: Independent review of the core crates, 2026-11-23

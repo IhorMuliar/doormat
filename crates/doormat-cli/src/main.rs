@@ -37,7 +37,7 @@ Mail
                         stored originals with this build's converter;
                         --all rewrites even unchanged ones, which also
                         repairs a damaged search index
-  list [inbox|junk|kept] [-n N]
+  list [inbox|junk|unseen-junk|kept] [-n N]
   show <id>             headers, readable text, numbered links
   dismiss <id>...       out of the inbox, kept forever (archive)
   trash <id>...         to Trash (the provider purges it)
@@ -240,8 +240,11 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
             let list = match args.next().as_deref() {
                 None | Some("inbox") => MailList::Inbox,
                 Some("junk") => MailList::Junk,
+                Some("unseen-junk") => MailList::UnseenJunk,
                 Some("kept") => MailList::Kept,
-                Some(other) => return Err(usage(format!("no list called {other:?} (inbox, junk, kept)"))),
+                Some(other) => {
+                    return Err(usage(format!("no list called {other:?} (inbox, junk, unseen-junk, kept)")));
+                }
             };
             args.done()?;
             list_cmd(&open()?, list, n)
@@ -530,6 +533,7 @@ fn list_cmd(core: &Doormat, list: MailList, n: u32) -> Res {
     let name = match list {
         MailList::Inbox => "inbox",
         MailList::Junk => "junk",
+        MailList::UnseenJunk => "unseen junk",
         MailList::Kept => "kept",
     };
     if rows.is_empty() {

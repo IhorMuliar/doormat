@@ -206,6 +206,7 @@ struct Prepared {
     text: String,
     preview: String,
     links: Vec<Link>,
+    needs_original: bool,
 }
 
 impl Prepared {
@@ -217,6 +218,7 @@ impl Prepared {
         }
         Prepared {
             message,
+            needs_original: r.needs_original,
             links: r.links,
             text: r.text,
             preview: r.preview,
@@ -230,6 +232,7 @@ impl Prepared {
             links: &self.links,
             html: self.message.html.as_deref(),
             text_plain: self.message.text_plain.as_deref(),
+            needs_original: self.needs_original,
         }
     }
 }

@@ -23,6 +23,9 @@ pub struct Body<'a> {
     pub html: Option<&'a str>,
     /// The original `text/plain` part, stored only when given.
     pub text_plain: Option<&'a str>,
+    /// The converter judged the text unable to stand in for the message
+    /// (image-only mail): the reader offers the original instead.
+    pub needs_original: bool,
 }
 
 impl<'a> Body<'a> {
@@ -332,8 +335,8 @@ fn upsert(tx: &Transaction<'_>, account: AccountId, m: &FetchedMessage, body: &B
         "INSERT OR REPLACE INTO message_details (message_id, thread_id, sent_at, size,
          message_id_header, in_reply_to, refs, from_addrs, to_addrs, cc_addrs, reply_to_addrs,
          delivered_to, list_unsubscribe, list_unsubscribe_post, authentication_results,
-         spam_report, body_text, html, links, text_plain)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+         spam_report, body_text, html, links, text_plain, needs_original)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
     )?
     .execute(params![
         id,
@@ -356,6 +359,7 @@ fn upsert(tx: &Transaction<'_>, account: AccountId, m: &FetchedMessage, body: &B
         body.html,
         json_links(body.links),
         body.text_plain,
+        body.needs_original,
     ])?;
 
     // Membership: exactly the server's list, then queued actions on top.
@@ -485,30 +489,47 @@ pub(crate) fn mailbox_with_role(conn: &Connection, account: AccountId, role: Rol
         .ok_or(StoreError::MissingMailbox { account, role })
 }
 
-/// Replaces a stored message's readable text, preview and links (the rest
-/// of `body` is ignored) and rewrites its rows in both full-text indexes,
+/// Replaces a stored message's readable text, preview, links and
+/// `needs_original` verdict (the rest of `body` is ignored) and rewrites its rows in both full-text indexes,
 /// leaving its id, mailboxes, markers, attachments and queued actions
 /// alone. Returns whether it rewrote anything: only if something changed,
 /// unless `always`, which rewrites the stored text and both index rows
 /// regardless (a repair for a damaged index).
 pub(crate) fn rewrite_text(tx: &Transaction<'_>, id: MessageId, body: &Body<'_>, always: bool) -> Result<bool> {
-    type Row = (String, i64, String, String, String, String, String, String, Option<String>);
+    type Row = (String, i64, String, String, String, String, String, String, Option<String>, bool);
     let row: Option<Row> = tx
         .prepare_cached(
             "SELECT m.subject, m.fts_hash, m.preview, d.body_text, d.links,
-                    d.from_addrs, d.to_addrs, d.cc_addrs, d.delivered_to
+                    d.from_addrs, d.to_addrs, d.cc_addrs, d.delivered_to, d.needs_original
              FROM messages m JOIN message_details d ON d.message_id = m.id WHERE m.id = ?1",
         )?
         .query_row([id.0], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+            ))
         })
         .optional()?;
-    let Some((subject, old_hash, old_preview, old_text, old_links, from, to, cc, delivered_to)) = row else {
+    let Some((subject, old_hash, old_preview, old_text, old_links, from, to, cc, delivered_to, old_needs)) = row
+    else {
         return Ok(false);
     };
     let preview = body.preview.map_or_else(|| preview(body.text), str::to_owned);
     let links = json_links(body.links);
-    if !always && old_text == body.text && old_preview == preview && old_links == links {
+    if !always
+        && old_text == body.text
+        && old_preview == preview
+        && old_links == links
+        && old_needs == body.needs_original
+    {
         return Ok(false);
     }
     let files: Vec<(i64, Option<String>)> = tx
@@ -520,8 +541,8 @@ pub(crate) fn rewrite_text(tx: &Transaction<'_>, id: MessageId, body: &Body<'_>,
     let index = IndexText::parts(&subject, body.text, &from, &to, &cc, delivered_to.as_deref(), &names);
     let hash = index.hash();
 
-    tx.prepare_cached("UPDATE message_details SET body_text = ?2, links = ?3 WHERE message_id = ?1")?
-        .execute(params![id.0, body.text, links])?;
+    tx.prepare_cached("UPDATE message_details SET body_text = ?2, links = ?3, needs_original = ?4 WHERE message_id = ?1")?
+        .execute(params![id.0, body.text, links, body.needs_original])?;
     tx.prepare_cached("UPDATE messages SET preview = ?2, fts_hash = ?3 WHERE id = ?1")?
         .execute(params![id.0, preview, hash])?;
     if always || hash != old_hash {

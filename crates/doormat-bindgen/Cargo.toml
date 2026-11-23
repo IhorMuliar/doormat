@@ -1,0 +1,18 @@
+[package]
+name = "doormat-bindgen"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "UniFFI's Swift bindings generator, pinned to the version doormat-ffi uses"
+
+# A crate of its own so that the generator's dependencies (clap, askama,
+# cargo_metadata) never end up in doormat-ffi's static library: features
+# are unified only between crates built in the same invocation.
+[[bin]]
+name = "uniffi-bindgen-swift"
+path = "src/main.rs"
+
+[dependencies]
+uniffi = { version = "0.32.2", features = ["cli"] }

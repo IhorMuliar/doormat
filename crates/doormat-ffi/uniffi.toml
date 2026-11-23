@@ -1,0 +1,12 @@
+# Swift side of the bindings: read by uniffi-bindgen-swift (library mode)
+# from this crate's directory.
+[bindings.swift]
+module_name = "DoormatCore"
+ffi_module_name = "DoormatCoreFFI"
+
+# Swift counts with `Int`; UniFFI has no such type, so counts, limits and
+# byte offsets cross as i64 and are `Int` on the Swift side.
+[bindings.swift.custom_types.NativeInt]
+type_name = "Int"
+lift = "Int({})"
+lower = "Int64({})"

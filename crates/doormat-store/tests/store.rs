@@ -474,6 +474,7 @@ fn links_preview_and_originals_round_trip() {
                 links: &links,
                 html: Some("<p>Track <a href=x>here</a></p>"),
                 text_plain: Some("Track here: https://t.example/1"),
+                needs_original: true,
             },
         )
         .unwrap();
@@ -482,7 +483,12 @@ fn links_preview_and_originals_round_trip() {
     let m = s.message(up.id).unwrap().unwrap();
     assert_eq!(m.links, links);
     assert_eq!(m.text_plain.as_deref(), Some("Track here: https://t.example/1"));
-    assert!(m.html.is_some());
+    assert!(m.html.is_some() && m.has_original_html && m.needs_original);
+    // The reader's read leaves the originals out and says they exist.
+    let r = s.message_for_reading(up.id).unwrap().unwrap();
+    assert!(r.html.is_none() && r.text_plain.is_none());
+    assert!(r.has_original_html && r.needs_original);
+    assert_eq!((r.text.as_str(), &r.links), (m.text.as_str(), &m.links));
     assert_eq!(s.list(ListKind::Inbox, 1, None).unwrap()[0].preview, "Your parcel is on its way");
 
     let mut batch = s.begin_sync(a).unwrap();
@@ -490,6 +496,7 @@ fn links_preview_and_originals_round_trip() {
     batch.commit().unwrap();
     let m = s.message(up.id).unwrap().unwrap();
     assert!(m.links.is_empty() && m.html.is_none() && m.text_plain.is_none());
+    assert!(!m.has_original_html && !m.needs_original);
 }
 
 #[test]
@@ -735,4 +742,101 @@ fn sync_writes_advance_the_generation_and_local_actions_do_not() {
     assert_eq!(s.sync_generation(a).unwrap(), g2, "a rolled-back batch changes nothing");
     s.begin_relist(a).unwrap();
     assert!(s.sync_generation(a).unwrap() > g2);
+}
+
+#[test]
+fn unseen_junk_is_its_own_list_newest_first_through_its_index() {
+    let (mut s, a) = setup();
+    let mut seen = msg("j1", 30, "junk", "seen spam");
+    seen.seen = true;
+    s.upsert_message(a, &seen, "x", None).unwrap();
+    s.upsert_message(a, &msg("j2", 10, "junk", "older spam"), "x", None).unwrap();
+    let newer = s.upsert_message(a, &msg("j3", 20, "junk", "newer spam"), "x", None).unwrap();
+    s.upsert_message(a, &msg("i1", 40, "in", "not spam"), "x", None).unwrap();
+
+    assert_eq!(subjects(&s.list(ListKind::UnseenJunk, 10, None).unwrap()), ["newer spam", "older spam"]);
+    assert_eq!(s.count(ListKind::UnseenJunk).unwrap(), 2);
+    assert_eq!(s.count(ListKind::Junk).unwrap(), 3);
+    let first = s.list(ListKind::UnseenJunk, 1, None).unwrap();
+    assert_eq!(subjects(&s.list(ListKind::UnseenJunk, 5, Some(first[0].position())).unwrap()), ["older spam"]);
+
+    // Reading it leaves the list; so does a move out of junk.
+    s.apply_action(newer, &Action::SetSeen(true)).unwrap();
+    assert_eq!(subjects(&s.list(ListKind::UnseenJunk, 10, None).unwrap()), ["older spam"]);
+
+    for sql in [
+        "EXPLAIN QUERY PLAN SELECT m.id FROM messages m INDEXED BY messages_junk_unseen
+         WHERE m.role = 1 AND m.seen = 0 AND (m.received_at, m.id) < (?1, ?2)
+         ORDER BY m.received_at DESC, m.id DESC LIMIT 50",
+        "EXPLAIN QUERY PLAN SELECT count(*) FROM messages INDEXED BY messages_junk_unseen
+         WHERE role = 1 AND seen = 0 AND ?1 = ?2",
+    ] {
+        let plan: Vec<String> = s
+            .connection()
+            .prepare(sql)
+            .unwrap()
+            .query_map([i64::MAX, i64::MAX], |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let plan = plan.join(" | ");
+        assert!(plan.contains("messages_junk_unseen"), "{plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "no sort step: {plan}");
+    }
+}
+
+#[test]
+fn list_changes_are_net_changes_made_through_the_tracking_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d.db");
+    let mut sync = Store::open(&path).unwrap();
+    let a = sync.add_account(AccountKind::Jmap, "me@example.com", None).unwrap();
+    sync.set_mailboxes(a, &mailboxes()).unwrap();
+    assert!(!sync.take_list_changes().unwrap(), "not tracking yet");
+    sync.track_list_changes().unwrap();
+    sync.track_list_changes().unwrap();
+
+    let m = msg("r1", 10, "in", "Hello");
+    let id = sync.upsert_message(a, &m, "body", None).unwrap();
+    assert!(sync.take_list_changes().unwrap(), "a new message");
+    assert!(!sync.take_list_changes().unwrap(), "taken");
+
+    // The same state written again is no change; neither is a change undone
+    // within the same batch, nor a rolled-back one.
+    sync.upsert_message(a, &m, "body", None).unwrap();
+    assert!(!sync.take_list_changes().unwrap());
+    let mut batch = sync.begin_sync(a).unwrap();
+    batch.upsert(&msg("r1", 10, "in", "Changed"), &Body::text("body")).unwrap();
+    batch.upsert(&m, &Body::text("body")).unwrap();
+    batch.upsert(&msg("r2", 11, "in", "Brief"), &Body::text("x")).unwrap();
+    batch.remove(&["r2".into()]).unwrap();
+    batch.commit().unwrap();
+    assert!(!sync.take_list_changes().unwrap(), "changed back, and added then removed");
+    let mut batch = sync.begin_sync(a).unwrap();
+    batch.upsert(&msg("r1", 10, "in", "Rolled back"), &Body::text("body")).unwrap();
+    drop(batch);
+    assert!(!sync.take_list_changes().unwrap());
+
+    // The window's own action, on its own connection, is not the sync's.
+    let mut window = Store::open(&path).unwrap();
+    window.apply_action(id, &Action::SetFlagged(true)).unwrap();
+    assert!(!sync.take_list_changes().unwrap());
+    // A sync upsert with that action still queued re-applies it: no change.
+    sync.upsert_message(a, &m, "body", None).unwrap();
+    assert!(!sync.take_list_changes().unwrap());
+
+    // A real change from the server: seen elsewhere; then a move, a
+    // removal.
+    let mut read = m.clone();
+    read.seen = true;
+    sync.upsert_message(a, &read, "body", None).unwrap();
+    assert!(sync.take_list_changes().unwrap());
+    let mut moved = read.clone();
+    moved.mailbox_ids = vec!["label".into()];
+    sync.upsert_message(a, &moved, "body", None).unwrap();
+    assert!(sync.take_list_changes().unwrap());
+    let mut batch = sync.begin_sync(a).unwrap();
+    batch.remove(&["r1".into()]).unwrap();
+    batch.commit().unwrap();
+    assert!(sync.take_list_changes().unwrap());
 }
