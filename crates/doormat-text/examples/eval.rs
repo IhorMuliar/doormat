@@ -274,6 +274,7 @@ fn summary(results: &[Result], bad_lines: usize, input_bytes: usize, worst: usiz
         "table_explosion",
         "wall_of_text",
         "near_empty",
+        "image_only",
         "url_dominated",
         "mojibake",
         "truncated",

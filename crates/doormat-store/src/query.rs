@@ -90,12 +90,15 @@ const MAX_TERMS: usize = 16;
 /// quotes (doubled) are just text, and no input can be a syntax error. A
 /// word with inner punctuation becomes a phrase whose last token is a
 /// prefix: `amazon.co` matches `amazon.com`, `п'ять` matches `пʼять`. Words
-/// with no letter or digit are dropped, because an empty phrase would match
-/// nothing and empty the whole result.
+/// with no letter or digit the tokenizer keeps are dropped (a lone `ʼ`,
+/// which the tokenizer treats as a separator, counts as none), because an
+/// empty phrase would match nothing and empty the whole result.
 pub fn fts_query(input: &str) -> Option<String> {
     let terms: Vec<String> = input
-        .split_whitespace()
-        .filter(|w| w.chars().any(char::is_alphanumeric))
+        // Control characters (NUL included, which would end the query
+        // string inside FTS5) separate words like spaces do.
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| w.chars().any(is_token_char))
         .take(MAX_TERMS)
         .map(|w| format!("\"{}\"*", w.replace('"', "\"\"")))
         .collect();
@@ -104,6 +107,12 @@ pub fn fts_query(input: &str) -> Option<String> {
     } else {
         Some(terms.join(" AND "))
     }
+}
+
+/// A character the index's tokenizer keeps in a token: a letter or digit
+/// that is not one of its extra separators (see `schema::TOKENIZE`).
+fn is_token_char(c: char) -> bool {
+    c.is_alphanumeric() && !crate::schema::SEPARATORS.contains(c)
 }
 
 const ROW_COLUMNS: &str = "m.id, m.account_id, m.received_at, m.sender_name, m.sender_email, \

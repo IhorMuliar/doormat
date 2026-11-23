@@ -92,32 +92,6 @@ pub struct Original {
     pub html: Option<String>,
 }
 
-/// A temporary file removed when dropped, with its SQLite side files.
-struct TempDb(PathBuf);
-
-impl TempDb {
-    fn new(tag: &str) -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0);
-        TempDb(std::env::temp_dir().join(format!(
-            "doormat-{tag}-{}-{nanos}.db",
-            std::process::id()
-        )))
-    }
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let mut p = self.0.clone().into_os_string();
-            p.push(suffix);
-            let _ = std::fs::remove_file(p);
-        }
-    }
-}
-
 fn file_size(p: &Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
 }
@@ -184,9 +158,11 @@ fn breakdown(conn: &Connection, text: u64, html: u64, plain: u64) -> rusqlite::R
 
 impl Doormat {
     /// Counts and sizes of the store (see [`StoreStats`]). Takes a few
-    /// seconds on a large store: it writes two compacted temporary copies to
-    /// measure the size with and without the stored originals.
-    pub fn stats(&self) -> CoreResult<StoreStats> {
+    /// seconds on a large store: it writes a compacted copy of the database
+    /// to `copy` (which must not exist; put it in a private directory, it
+    /// holds all the mail) to measure the size with and without the stored
+    /// originals. The caller removes the copy.
+    pub fn stats(&self, copy: &Path) -> CoreResult<StoreStats> {
         let path = self.path().to_path_buf();
         self.with_store(|store| {
             let accounts = store.accounts()?;
@@ -237,16 +213,15 @@ impl Doormat {
                 (text_bytes.max(0) as u64, html_bytes.max(0) as u64, plain_bytes.max(0) as u64);
             let breakdown = breakdown(conn, text_bytes, html_bytes, plain_bytes).map_err(sql)?;
 
-            let copy = TempDb::new("stats");
-            vacuum_into(conn, &copy.0)?;
-            let compact_bytes = file_size(&copy.0);
-            let c = Connection::open(&copy.0).map_err(sql)?;
+            vacuum_into(conn, copy)?;
+            let compact_bytes = file_size(copy);
+            let c = Connection::open(copy).map_err(sql)?;
             c.execute_batch(
                 "UPDATE message_details SET html = NULL, text_plain = NULL; VACUUM;",
             )
             .map_err(sql)?;
             drop(c);
-            let compact_without_originals_bytes = file_size(&copy.0);
+            let compact_without_originals_bytes = file_size(copy);
 
             let wal_bytes = file_size(&sidecar(&path, "-wal"));
             Ok(StoreStats {

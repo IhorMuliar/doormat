@@ -4,8 +4,9 @@ Source: ten handwritten notes on the daily flow, the owner's answers on
 2026-11-22, and a research sweep the same day (saved in the knowledge base
 under `docs/knowledge/research/`).
 
-Items under "Stated" come from the owner. The design and technical questions
-at the end are not decided.
+Items under "Stated" come from the owner. The design questions at the end
+are not decided unless marked answered; the technical questions were answered
+by measurement on 2026-11-23.
 
 ## What it is
 
@@ -155,13 +156,35 @@ it is "clean".
    reason, or real spam left to expire.
 4. **The notification view:** what the single-message window looks like and
    which buttons the banner itself carries (delete, dismiss, copy code).
-5. **Reader rendering:** plain text, stripped HTML, or text with the original
-   on demand. Needs real mail to judge.
+5. **Reader rendering:** answered on real mail. Plain text is the reader.
+   A "show original" fallback is needed only for mail made of images with no
+   text, under 1% of the owner's mailbox, and the converter detects that
+   case itself. See `docs/knowledge/decisions/text-converter.md`.
 
-## Technical questions (answered by measuring)
+## Technical answers (measured 2026-11-23)
 
-1. **Local store.** Working assumption: headers and text of all mail kept
-   locally, attachments fetched on demand. At a few thousand to a few tens
-   of thousands of messages this is well under 1 GB (estimate). Confirm the
-   real size and search speed at first sync.
-2. **Speed budgets:** targets for launch, dismiss and search.
+Measured on the owner's own mailbox (947 messages, Apple M4) and on a
+synthetic corpus for scale. Details and method:
+`docs/knowledge/decisions/store-layout.md`.
+
+1. **Local store.** Headers and readable text of all mail are kept locally;
+   attachments are fetched on demand. Real size is 7.4 KB per message
+   (6.9 MB for the mailbox), search index included. Keeping each message's
+   original HTML as well raises that to 34 KB per message.
+2. **Speed budgets for the core.** The window adds its own time on top.
+
+   | Action | Budget | Measured on real mail | Synthetic, 50,000 messages |
+   |---|---|---|---|
+   | Cold start to first inbox rows, whole process | 10 ms | 5.0 ms | 3.1 ms |
+   | Put a message away (local) | 2 ms | 0.2 ms | 0.3 ms |
+   | Search, per keystroke | 20 ms | 0.6 ms | 8.6 ms |
+
+   Measured values are the 99th percentile; for search, of the slowest
+   kind of query.
+
+## Open technical question
+
+- **Original HTML on disk.** It is kept for now, so stored text can be
+  rebuilt when the converter changes. Since "show original" is needed for
+  under 1% of mail, the lighter choice is to drop it and fetch an original
+  on demand once the converter has settled. Not decided.

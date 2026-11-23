@@ -69,6 +69,8 @@ impl Ctx {
 struct R<'a> {
     dom: &'a Dom,
     hidden: Vec<bool>,
+    /// A class rule gives the element a readable font size.
+    readable: Vec<bool>,
     /// Visible text length (bytes, approximate) under each node.
     len: Vec<u32>,
     preheader: Option<String>,
@@ -80,8 +82,9 @@ struct R<'a> {
 }
 
 pub(crate) fn render(dom: &Dom, limit: usize) -> Rendered {
-    let classes = css::hidden_classes(&dom.css);
-    let hidden = compute_hidden(dom, &classes);
+    let sheet = css::sheet(&dom.css);
+    let hidden = compute_hidden(dom, &sheet.hidden);
+    let readable = compute_readable(dom, &sheet.readable);
     let len = compute_len(dom, &hidden);
     let entities: usize = dom
         .nodes
@@ -92,6 +95,7 @@ pub(crate) fn render(dom: &Dom, limit: usize) -> Rendered {
     let mut r = R {
         dom,
         hidden,
+        readable,
         len,
         preheader: None,
         visible_seen: false,
@@ -155,6 +159,24 @@ fn compute_hidden(dom: &Dom, classes: &HashSet<String>) -> Vec<bool> {
         .collect()
 }
 
+fn compute_readable(dom: &Dom, classes: &HashSet<String>) -> Vec<bool> {
+    if classes.is_empty() {
+        return Vec::new();
+    }
+    dom.nodes
+        .iter()
+        .map(|n| {
+            dom.attrs.get(n.attrs as usize).is_some_and(|a| {
+                !a.class.is_empty()
+                    && dom
+                        .text(a.class)
+                        .split_ascii_whitespace()
+                        .any(|c| classes.contains(c))
+            })
+        })
+        .collect()
+}
+
 fn compute_len(dom: &Dom, hidden: &[bool]) -> Vec<u32> {
     let mut len = vec![0u32; dom.nodes.len()];
     // Children always come after their parent in the arena.
@@ -164,7 +186,7 @@ fn compute_len(dom: &Dom, hidden: &[bool]) -> Vec<u32> {
         }
         let n = &dom.nodes[i];
         let own = match n.tag {
-            Tag::Text => dom.text(n.text).trim().len() as u32,
+            Tag::Text => collapsed_len(dom.text(n.text)),
             Tag::Img => dom.attrs(i as u32).map_or(0, |a| a.alt.end - a.alt.start),
             _ => 0,
         };
@@ -178,7 +200,36 @@ fn compute_len(dom: &Dom, hidden: &[bool]) -> Vec<u32> {
     len
 }
 
+/// Length in bytes of `s` as it will be written: trimmed, each run of
+/// whitespace counted once. Source indentation inside a cell must not make
+/// a short cell look long.
+fn collapsed_len(s: &str) -> u32 {
+    let mut n = 0u32;
+    let mut in_ws = true;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            if !in_ws {
+                n += 1;
+                in_ws = true;
+            }
+        } else {
+            n += c.len_utf8() as u32;
+            in_ws = false;
+        }
+    }
+    if in_ws { n.saturating_sub(1) } else { n }
+}
+
 impl R<'_> {
+    /// Applies an element's inherited style: its inline style, then a
+    /// class that restores a readable font size.
+    fn style(&self, ctx: &mut Ctx, id: u32, style: &css::Style) {
+        ctx.apply(style);
+        if style.font_size == FontSize::Inherit && self.readable.get(id as usize) == Some(&true) {
+            ctx.zero = false;
+        }
+    }
+
     fn children(&mut self, out: &mut Out, id: u32, ctx: Ctx) {
         let mut c = self.dom.nodes[id as usize].first_child;
         while c != NONE {
@@ -199,6 +250,11 @@ impl R<'_> {
         match n.tag {
             Tag::Text => {
                 if ctx.zero {
+                    // Unreadable text is dropped, but its spaces still
+                    // separate the words around it.
+                    if self.dom.text(n.text).contains(char::is_whitespace) {
+                        out.soft_space();
+                    }
                     return;
                 }
                 let t = self.dom.text(n.text);
@@ -228,7 +284,7 @@ impl R<'_> {
         let n = self.dom.nodes[id as usize];
         let attrs = self.dom.attrs(id).copied();
         let style = attrs.map(|a| a.style).unwrap_or_default();
-        ctx.apply(&style);
+        self.style(&mut ctx, id, &style);
         // Blank lines around (2), a line of its own (1), or inline (0).
         let gap = match n.tag {
             Tag::P => {
@@ -315,20 +371,33 @@ impl R<'_> {
     }
 
     fn img(&mut self, out: &mut Out, id: u32, ctx: Ctx) {
+        // A visible image separates the words around it (an arrow between
+        // two city names, an icon before a label).
+        out.soft_space();
         let Some(a) = self.dom.attrs(id) else {
             return;
         };
-        if a.alt.is_empty() || ctx.zero {
+        // `font-size:0` hides text, not images: senders put it on image
+        // cells to remove gaps, and the image (its alt here) stays visible.
+        if a.alt.is_empty() {
             return;
         }
         let alt = clean_inline(self.dom.text(a.alt));
-        if alt.is_empty() || !(ctx.in_link || meaningful_alt(&alt)) {
+        if alt.is_empty() || decorative_alt(&alt) || !(ctx.in_link || meaningful_alt(&alt)) {
             return;
         }
         self.visible_seen = true;
+        // `display:block` images stack; their alt texts are separate lines.
+        let block = a.style.display_set && a.style.display_block;
+        if block {
+            out.block(1);
+        }
         out.soft_space();
         out.text(&alt, Ws::Collapse, false);
         out.soft_space();
+        if block {
+            out.block(1);
+        }
     }
 
     fn link(&mut self, out: &mut Out, id: u32, ctx: Ctx) {
@@ -386,7 +455,7 @@ impl R<'_> {
             ..ctx
         };
         if let Some(a) = self.dom.attrs(id) {
-            inner.apply(&a.style);
+            self.style(&mut inner, id, &a.style);
         }
         let mut run: Vec<Vec<Cell>> = Vec::new();
         let mut c = self.dom.nodes[id as usize].first_child;
@@ -410,7 +479,7 @@ impl R<'_> {
     fn row(&mut self, out: &mut Out, id: u32, ctx: Ctx, run: &mut Vec<Vec<Cell>>) {
         let mut ctx = ctx;
         if let Some(a) = self.dom.attrs(id) {
-            ctx.apply(&a.style);
+            self.style(&mut ctx, id, &a.style);
         }
         let mut cells: Vec<Cell> = Vec::new();
         let mut col: u16 = 0;
@@ -472,15 +541,74 @@ impl R<'_> {
             return;
         }
         flush_run(out, run);
-        for cell in cells {
+        let mut marker: Option<String> = None;
+        // Consecutive one-line cells of a layout row (a quantity and a
+        // price beside a product description) share one line.
+        let mut line = String::new();
+        let mut line_links: Vec<crate::Link> = Vec::new();
+        let flush_line = |out: &mut Out, line: &mut String, links: &mut Vec<crate::Link>| {
+            if !line.is_empty() {
+                out.block(2);
+                out.line(line, links);
+                out.block(2);
+                line.clear();
+                links.clear();
+            }
+        };
+        let count = cells.len();
+        for (i, cell) in cells.into_iter().enumerate() {
+            // A bullet or number in its own cell ("•", "01", "✓") leads the
+            // item text in the next cell instead of standing alone.
+            if let CellKind::Short(text, links) = &cell.kind
+                && i + 1 < count
+                && links.is_empty()
+                && is_marker(text)
+            {
+                flush_line(out, &mut line, &mut line_links);
+                marker = Some(format!("{text} "));
+                continue;
+            }
+            if marker.is_none()
+                && let CellKind::Short(text, links) = &cell.kind
+                && let Some(one) = one_line(text, links)
+            {
+                if !line.is_empty() {
+                    line.push_str(&" ".repeat(GAP));
+                }
+                let off = line.len() as u32;
+                line_links.extend(links.iter().map(|l| crate::Link {
+                    start: l.start + off,
+                    end: l.end + off,
+                    url: l.url.clone(),
+                }));
+                line.push_str(&one);
+                continue;
+            }
+            flush_line(out, &mut line, &mut line_links);
             out.block(2);
+            if let Some(m) = marker.take() {
+                out.set_marker(m);
+            }
             match cell.kind {
                 CellKind::Short(text, links) => out.append(&text, &links),
                 CellKind::Long(c) => self.node(out, c, ctx),
             }
+            out.clear_marker();
             out.block(2);
         }
+        flush_line(out, &mut line, &mut line_links);
     }
+}
+
+/// A short cell as one line: it already is one, or it is a stack of
+/// numbers (an old and a new price) without links.
+fn one_line(text: &str, links: &[crate::Link]) -> Option<String> {
+    if !text.contains('\n') {
+        return Some(text.to_owned());
+    }
+    let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    (links.is_empty() && lines.len() <= 3 && lines.iter().all(|l| numeric(l)))
+        .then(|| lines.join(&" ".repeat(GAP)))
 }
 
 struct Cell {
@@ -602,6 +730,16 @@ fn cell_end(cols: &[u16], cell: &Cell) -> usize {
     }
 }
 
+/// A list marker written as a table cell: a bullet, a dash, a check mark or
+/// a short number.
+fn is_marker(s: &str) -> bool {
+    let n = s.chars().count();
+    (1..=3).contains(&n)
+        && s.chars().all(|c| {
+            c.is_ascii_digit() || matches!(c, '•' | '·' | '-' | '–' | '—' | '*' | '✓' | '✔' | '→' | '>' | '.' | ')' | '▪' | '■' | '●' | '◦')
+        })
+}
+
 /// Prices, quantities, totals: right-aligned in a column.
 fn numeric(s: &str) -> bool {
     let mut digits = 0;
@@ -628,18 +766,29 @@ fn is_currency(c: char) -> bool {
 /// Alt text worth reading outside a link: a phrase, not a lone word or a
 /// file name (`"logo"`, `"spacer.gif"`).
 fn meaningful_alt(alt: &str) -> bool {
-    let words = alt.split_whitespace().count();
-    if words < 2 {
-        return false;
+    alt.split_whitespace().count() >= 2
+}
+
+/// Alt text that names the picture rather than saying anything: "Facebook
+/// icon", "Logo", "awslogo", "appstore png", "DPD Header", "profile image",
+/// and template placeholders ("Custom", "Button Text"). Dropped even inside
+/// links, where it would otherwise become a label.
+fn decorative_alt(alt: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "icon", "icons", "logo", "logotype", "png", "jpg", "jpeg", "gif", "svg", "webp",
+        "spacer", "pixel", "banner", "header", "footer", "divider", "separator", "avatar",
+        "image", "img", "picture", "photo", "thumbnail", "логотип", "иконка", "іконка",
+    ];
+    let lower = alt.to_lowercase();
+    if matches!(lower.as_str(), "custom" | "button text" | "image" | "alt" | "-" | "*")
+        || lower.contains(['{', '}'])
+    {
+        return true;
     }
-    let lower = alt.to_ascii_lowercase();
-    !(lower.ends_with(".png")
-        || lower.ends_with(".jpg")
-        || lower.ends_with(".jpeg")
-        || lower.ends_with(".gif")
-        || lower.starts_with("image of")
-        || lower.starts_with("logo")
-        || lower.ends_with(" logo"))
+    lower
+        .split(|c: char| c.is_whitespace() || matches!(c, '_' | '-' | '.' | '/'))
+        .filter(|w| !w.is_empty())
+        .any(|w| WORDS.contains(&w) || w.ends_with("logo") || w.ends_with("icon"))
 }
 
 /// A link target the reader can open: web, mail and phone links. Fragment,

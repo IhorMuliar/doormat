@@ -19,6 +19,6 @@ rpassword = "7.5.5"
 # Local time (localtime_r) and the terminal width (TIOCGWINSZ): two calls,
 # not worth a date-time or terminal crate in a binary meant to start fast.
 libc = "0.2.177"
-
-[dev-dependencies]
+# Private scratch directories for database copies (random name, 0700).
 tempfile.workspace = true
+

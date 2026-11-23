@@ -20,6 +20,9 @@ pub struct Flags {
     /// A substantial HTML body produced almost no text (an image-only mail,
     /// or content the converter dropped).
     pub near_empty: bool,
+    /// Little text next to several images without alt text: the message
+    /// is in the pictures, and only the original shows it.
+    pub image_only: bool,
     /// URLs make up a large share of the text.
     pub url_dominated: bool,
     /// Text decoded with the wrong charset (`Ã©`, `Ð¿`, `â€™`, U+FFFD).
@@ -36,6 +39,7 @@ impl Flags {
             || self.table_explosion
             || self.wall_of_text
             || self.near_empty
+            || self.image_only
             || self.url_dominated
             || self.mojibake
     }
@@ -47,6 +51,7 @@ impl Flags {
             (self.table_explosion, "table_explosion"),
             (self.wall_of_text, "wall_of_text"),
             (self.near_empty, "near_empty"),
+            (self.image_only, "image_only"),
             (self.url_dominated, "url_dominated"),
             (self.mojibake, "mojibake"),
             (self.truncated, "truncated"),
@@ -59,7 +64,20 @@ impl Flags {
 /// it is used only to tell an empty result from an empty source.
 pub fn assess(r: &Readable, html: Option<&str>) -> Flags {
     let html = if r.source == Source::Html { html } else { None };
-    assess_text(&r.text, html, r.truncated)
+    let mut f = assess_text(&r.text, html, r.truncated);
+    // Long URLs are shown shortened (`host/…`), which the text scan cannot
+    // recognise; count link labels that are URLs instead.
+    if !f.url_dominated && r.text.len() >= 200 {
+        let url_bytes: usize = r
+            .links
+            .iter()
+            .filter_map(|l| r.text.get(l.start as usize..l.end as usize))
+            .filter(|label| !label.contains(' ') && (label.ends_with('…') || crate::text::looks_like_url(label)))
+            .map(str::len)
+            .sum();
+        f.url_dominated = url_bytes * 100 > r.text.len() * 35;
+    }
+    f
 }
 
 /// [`assess`] for text from any converter (used to compare candidates).
@@ -69,6 +87,7 @@ pub fn assess_text(text: &str, html: Option<&str>, truncated: bool) -> Flags {
         table_explosion: table_explosion(text),
         wall_of_text: wall_of_text(text),
         near_empty: html.is_some_and(|h| near_empty(text, h)),
+        image_only: html.is_some_and(|h| image_only(text, h)),
         url_dominated: url_dominated(text),
         mojibake: mojibake(text),
         truncated,
@@ -91,8 +110,13 @@ fn leftover_markup(t: &str) -> bool {
                     .iter()
                     .position(|c| !(c.is_ascii_alphanumeric() || *c == b'/' || *c == b'!'))
                     .unwrap_or(inner.len());
-                // `<https://…>` and `<a@b.c>` are how plain text writes links.
-                if name_end > 0 && !inner.contains(&b'@') && !inner.starts_with(b"http") {
+                // `<https://…>` and `<a@b.c>` are how plain text writes links;
+                // `<image002.png>` is how mail clients quote an inline image.
+                if name_end > 0
+                    && !inner.contains(&b'@')
+                    && !inner.starts_with(b"http")
+                    && !inner.contains(&b'.')
+                {
                     tags += 1;
                 }
             }
@@ -178,6 +202,50 @@ fn near_empty(t: &str, html: &str) -> bool {
     html.len() > 2000 && t.split_whitespace().count() < 8
 }
 
+fn image_only(t: &str, html: &str) -> bool {
+    let words = t.split_whitespace().count();
+    if words >= 50 {
+        return false;
+    }
+    // Images that are not pixels and carry no alt text.
+    let lower = html.to_ascii_lowercase();
+    let mut silent = 0;
+    for (i, _) in lower.match_indices("<img") {
+        let tag = &lower[i..lower[i..].find('>').map_or(lower.len(), |j| i + j)];
+        let tiny = ["width=\"1\"", "height=\"1\"", "width=1 ", "height=1 ", "width:1px", "display:none", "display: none"]
+            .iter()
+            .any(|p| tag.contains(p));
+        let alt = tag
+            .find("alt=")
+            .map(|a| &tag[a + 4..])
+            .map(|v| v.trim_start_matches(['"', '\'']))
+            .is_some_and(|v| !(v.starts_with('"') || v.starts_with('\'') || v.starts_with(' ') || v.is_empty()));
+        if !tiny && !alt && wide(tag) {
+            silent += 1;
+        }
+    }
+    silent >= 2
+}
+
+/// An image at least 300 px or full width: content, not a logo or icon.
+fn wide(tag: &str) -> bool {
+    if tag.contains("width=\"100%\"") || tag.contains("width:100%") || tag.contains("width: 100%") {
+        return true;
+    }
+    for key in ["width=\"", "width=", "width:", "width: "] {
+        let mut rest = tag;
+        while let Some(i) = rest.find(key) {
+            let v = &rest[i + key.len()..];
+            let digits: String = v.chars().take_while(char::is_ascii_digit).collect();
+            if digits.parse::<u32>().is_ok_and(|n| n >= 300) && !v[digits.len()..].starts_with('%') {
+                return true;
+            }
+            rest = &rest[i + key.len()..];
+        }
+    }
+    false
+}
+
 fn url_dominated(t: &str) -> bool {
     let total = t.len();
     if total < 200 {
@@ -216,6 +284,17 @@ mod tests {
         assert!(leftover_markup("body { font-family: Arial; } td { font-size: 12px; mso-line: 1 }"));
         assert!(leftover_markup("a&nbsp;b&nbsp;c&amp;d"));
         assert!(!leftover_markup("Reply to <bob@example.com> or see <https://x.io> 3 < 4 > 2"));
+    }
+
+    #[test]
+    fn image_only_detected() {
+        let html = r#"<img src="a.jpg" width="600"><img src="b.jpg" alt="" style="width: 800px"><img src="p.gif" width="1" height="1"><img src="logo.png" width="120"><p>View online</p>"#;
+        assert!(image_only("View online · Unsubscribe", html));
+        let with_alt = r#"<img src="a.jpg" alt="Winter sale: 30% off coats"><img src="b.jpg" alt="Free returns">"#;
+        assert!(!image_only("View online", with_alt));
+        let logos = r#"<img src="logo.png" width="120"><img src="icon.png" style="width:24px">"#;
+        assert!(!image_only("Your code is 123456", logos));
+        assert!(!leftover_markup("> <image002.png>\n> <logo.jpg>\n> <image003.png>"));
     }
 
     #[test]

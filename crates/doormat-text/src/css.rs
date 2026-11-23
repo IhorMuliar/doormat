@@ -198,13 +198,55 @@ fn px_length(v: &str) -> Option<f32> {
     }
 }
 
-/// Class names that a top-level rule in the style sheet hides, for
-/// selectors of the form `.name` or `tag.name`. Rules inside `@media` are
-/// ignored: they are the mobile layout, and the base rules are the desktop
-/// view that a reader of the text should get.
-pub(crate) fn hidden_classes(css: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
+/// What the `<style>` blocks say about classes, as far as text visibility
+/// goes.
+#[derive(Default, Debug)]
+pub(crate) struct Sheet {
+    /// Classes a top-level rule hides, for selectors of the form `.name` or
+    /// `tag.name`. Rules inside `@media` are ignored: they are the mobile
+    /// layout, and the base rules are the desktop view a reader should get.
+    pub hidden: HashSet<String>,
+    /// Classes that some rule (at any level, any selector ending in the
+    /// class) gives a readable font size. They undo an inherited
+    /// `font-size:0`: senders zero the font on layout cells to remove gaps
+    /// and restore it with a class.
+    pub readable: HashSet<String>,
+}
+
+pub(crate) fn sheet(css: &str) -> Sheet {
+    let mut out = Sheet::default();
     let css = strip_comments(css);
+    each_rule(&css, true, &mut |selector, body, top| {
+        let st = parse_inline(body);
+        for sel in selector.split(',') {
+            let sel = sel.trim().trim_start_matches("<!--").trim();
+            if top
+                && st.hides()
+                && let Some(class) = simple_class(sel)
+            {
+                out.hidden.insert(class.to_owned());
+            }
+            if st.font_size == FontSize::Readable {
+                let last = sel.rsplit([' ', '>', '+', '~']).next().unwrap_or("");
+                for class in last.split('.').skip(1) {
+                    let class = class
+                        .split([':', '[', '#'])
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if !class.is_empty() {
+                        out.readable.insert(class.to_owned());
+                    }
+                }
+            }
+        }
+    });
+    out
+}
+
+/// Calls `f(selector, declarations, is_top_level)` for every style rule,
+/// descending into `@media` and other block at-rules.
+fn each_rule(css: &str, top: bool, f: &mut impl FnMut(&str, &str, bool)) {
     let b = css.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -233,21 +275,15 @@ pub(crate) fn hidden_classes(css: &str) -> HashSet<String> {
             }
             i += 1;
         }
-        if selector.starts_with('@') {
-            continue;
-        }
         let body = &css[body_start..i.saturating_sub(1).max(body_start)];
-        if !parse_inline(body).hides() {
+        if selector.starts_with('@') {
+            if !selector.starts_with("@font-face") && !selector.starts_with("@page") {
+                each_rule(body, false, f);
+            }
             continue;
         }
-        for sel in selector.split(',') {
-            let sel = sel.trim().trim_start_matches("<!--").trim();
-            if let Some(class) = simple_class(sel) {
-                out.insert(class.to_owned());
-            }
-        }
+        f(selector, body, top);
     }
-    out
 }
 
 /// `"span.preheader"` or `".preheader"` to `"preheader"`; anything with a
@@ -324,12 +360,22 @@ mod tests {
             @media only screen and (max-width: 600px) { .mobile { display: none } }
             @import url(foo.css);
         ";
-        let c = hidden_classes(css);
+        let c = sheet(css).hidden;
         assert!(c.contains("preheader"));
         assert!(c.contains("hide"));
         assert!(!c.contains("shown"));
         assert!(!c.contains("mobile"));
         assert!(!c.contains("y"));
+    }
+
+    #[test]
+    fn readable_font_classes() {
+        let css = ".a{font-size:0} .footer .socials{font-size:12px !important} @media (max-width:600px){ td.big:hover { font: 14px Arial } } p { font-size: 16px }";
+        let r = sheet(css).readable;
+        assert!(r.contains("socials"));
+        assert!(r.contains("big"));
+        assert!(!r.contains("a"));
+        assert!(!r.contains("footer"));
     }
 
     #[test]

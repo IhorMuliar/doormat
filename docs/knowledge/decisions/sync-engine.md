@@ -1,10 +1,10 @@
 ---
 type: Decision
-title: The sync engine commits one page per transaction and never drops listed mail or a local action
-description: A sync pass sends queued actions, refreshes mailboxes, then pulls the change feed one page per SQLite transaction (upserts, removals and cursor together) on its own connection in a current-thread runtime; unfetchable messages and relisting progress are stored with their page, and local messages are removed by a relisting or verify only after the server, asked by id, does not return them.
-tags: [sync, store, crash-safety, sqlite, tokio, decision]
+title: One syncer per database, one page per transaction, and no listed mail or local action ever dropped
+description: Every operation that writes server state (sync, flush, verify, reconvert, account changes) holds an exclusive lock file beside the database, so the app and the CLI never sync at once; a pass sends queued actions, refreshes mailboxes, pulls the change feed one page per SQLite transaction (committed only if the stored cursor and the account's write generation are unchanged), then retries unfetched mail; local mail is removed only after the server, asked by id, does not return it.
+tags: [sync, store, crash-safety, sqlite, tokio, locking, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T13:30:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T16:30:00+02:00" }
 sources:
   - id: spec
     resource: docs/spec.md
@@ -12,55 +12,71 @@ sources:
   - id: engine
     resource: crates/doormat-core/src/engine.rs
     title: The sync engine and its module docs
+  - id: facade
+    resource: crates/doormat-core/src/facade.rs
+    title: The facade's sync lock (SyncLock, sync_lock_path) and its two-facade test
   - id: tests
     resource: crates/doormat-core/tests/engine.rs and crates/doormat-core/tests/stalwart.rs
     title: Failure-path tests (fake backend) and end-to-end tests (local Stalwart)
   - id: owner
     resource: "Owner's brief for the core crates, 2026-11-23: push first, one transaction per page, relist on an expired cursor, a separate verify pass"
+  - id: review
+    resource: "Independent review of the core crates, 2026-11-23: two concurrent syncs on one database can commit a stale page or mailbox list over a newer one, resend an action already superseded, or let verify write an old snapshot"
 ---
 
-# The sync engine commits one page per transaction and never drops listed mail or a local action
+# One syncer per database, one page per transaction, and no listed mail or local action ever dropped
 
 ## The decision
 
 | Question | Choice |
 |---|---|
-| Order of a pass | Send queued actions, refresh mailboxes, pull changes until the server has no more[^owner] |
-| Unit of commit | One store transaction per page of changes: its upserts, its removals and the cursor after it[^engine] |
+| Who may sync | One syncer per database file: an exclusive advisory lock on `<db>.sync-lock`, held for the whole of a sync, flush, verify, reconvert or account change, in whichever process runs it. A second caller gets "busy" at once (the CLI waits for it). Reads and local actions never take it.[^facade] |
+| Order of a pass | Send queued actions, refresh mailboxes, pull changes until the server has no more, then retry earlier unfetched messages[^owner] |
+| Unit of commit | One store transaction per page of changes: its upserts, its removals and the cursor after it, committed only if the stored cursor and the account's write generation are what they were when the page was pulled[^engine] |
 | Where the store lives | The engine borrows its own SQLite connection for the pass; the window reads and writes through another one on the same file (WAL) |
 | Runtime | One current-thread tokio runtime, started on the first network call |
-| A listed message that cannot be fetched | Recorded with its page and retried every pass until stored or gone |
-| An action the server refuses | Retried with backoff (30 s doubling to 1 h), never given up; its effect stays on screen |
-| Expired cursor | Relist from scratch, recording listed ids with each page; then remove only what the server, asked by id, no longer returns, and never a message with a queued action |
-| Safety net | A separate verify pass diffs a full id listing with the store and repairs both ways without touching the stored cursor |
+| A listed message that cannot be fetched | Recorded with its page and retried at the end of every pass until stored or gone; its failure never fails the pass |
+| An action the server refuses or does not answer | Retried with backoff (30 s doubling to 1 h, counted from the failure), never given up; its effect stays on screen. Other messages' actions still go; two unanswered in a row end the push |
+| `NotFound` for an action | The message is fetched by id; if nothing comes back it is removed locally with its queued actions |
+| Expired cursor | Relist from scratch, recording listed ids with each page; then remove only what the server, asked by id, no longer returns, and never a message with a queued action. A failed confirmation is kept and retried, not counted as checked |
+| Safety net | A separate verify pass refreshes mailboxes, diffs a full id listing with the store and repairs both ways without touching the stored cursor |
 
 ## Why
 
+- **One syncer, because two corrupt state, not just repeat work.** Two
+  passes on one file (the CLI while the app syncs) can commit a page or a
+  mailbox list older than one already stored, send an action that was
+  superseded and cleared, or let verify write a snapshot older than the
+  feed's.[^review] A lock file serialises them across processes; the
+  system releases it when a process ends, however it ends. Inside the
+  lock, the cursor and generation checks are a second line: a snapshot is
+  never written over state stored after it was fetched.
 - **Mail must not be lost**[^spec]: every place where a message could fall
   between two states commits together. A crash before a page's commit
   re-reads that page; a crash after never re-reads it. The tests drop a
-  pass mid-page and check that the next one fetches exactly the rest.[^tests]
+  pass mid-page, and after the server confirmed an action, and check that
+  the next pass does exactly the rest.[^tests]
 - **No transaction is held across a network wait.** A page is fetched and
   converted in memory first, so a dismiss in the window waits at most for
   one commit, never for the network.
 - **A bad message must not stall the feed.** Skipping it silently would hide
-  mail; stopping would stop all new mail. Keeping it in a retry list does
-  neither, and the CLI shows the count.
+  mail; stopping would stop all new mail. Keeping it in a retry list,
+  retried after new mail is in, does neither, and the CLI shows the count.
 - **Removing local mail needs proof.** A listing can be incomplete (index
-  lag, a concurrent writer); a fetch by id that returns nothing cannot. The
-  extra fetch costs nothing for ids that are really gone.
+  lag, a server quirk); a fetch by id that returns nothing cannot.
 - **One thread is enough.** A pass is a sequence of requests with SQLite
   writes in between; the app's menu-bar process should not carry a thread
   pool for it.
 
 ## What this gives up
 
-Two processes syncing the same file at once (the CLI next to the app) are
-not prevented; they only repeat work, since upserts are idempotent and a
-cursor going back re-reads pages. A page's bodies are held in memory until
-its commit, bounded by the JMAP page size the core sets (200).
+While one process syncs, another's sync waits or is refused instead of
+running at once. A page's bodies are held in memory until its commit,
+bounded by the JMAP page size the core sets (200).
 
 [^spec]: Doormat spec, stated item 11
 [^engine]: The sync engine and its module docs
+[^facade]: The facade's sync lock and its two-facade test
 [^tests]: Failure-path and end-to-end tests
 [^owner]: Owner's brief for the core crates, 2026-11-23
+[^review]: Independent review of the core crates, 2026-11-23

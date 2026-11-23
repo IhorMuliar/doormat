@@ -8,6 +8,7 @@
 //! - [`secrets`] keeps passwords out of the store: in the macOS Keychain, or
 //!   in memory for tests.
 //! - [`measure`] answers the spec's technical questions on a real store.
+//! - [`reconvert`] rebuilds stored readable text after a converter upgrade.
 //!
 //! Threading: reads and local actions are synchronous calls on one SQLite
 //! connection. Network work runs on a second connection inside a
@@ -18,6 +19,7 @@ pub mod api;
 pub mod engine;
 mod facade;
 pub mod measure;
+pub mod reconvert;
 pub mod secrets;
 
 pub use api::{
@@ -26,5 +28,6 @@ pub use api::{
 };
 pub use doormat_model::AccountKind;
 pub use engine::{PassReport, SyncOptions, VerifyReport};
-pub use facade::{CoreError, CoreResult, Doormat, SecretSource};
+pub use reconvert::ReconvertReport;
+pub use facade::{CoreError, CoreResult, Doormat, SecretSource, sync_lock_path};
 pub use secrets::{KeychainSecrets, MemorySecrets, Secret, SecretError, SecretStore};

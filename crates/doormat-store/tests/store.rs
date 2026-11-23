@@ -1,5 +1,5 @@
 use doormat_model::{AccountKind, Action, Address, AttachmentMeta, Cursor, FetchedMessage, Mailbox, Role};
-use doormat_store::{AccountId, Body, ListKind, MessageId, Store, StoreError};
+use doormat_store::{AccountId, Body, ListKind, MessageId, Store, StoreError, fts_query};
 
 fn mailboxes() -> Vec<Mailbox> {
     [
@@ -214,6 +214,13 @@ fn hostile_queries_never_fail() {
     }
     // Operator words are searched as words.
     assert_eq!(s.search("near", 10, None).unwrap().len(), 1);
+    // An embedded NUL or other control character separates words instead
+    // of breaking the query, and a term that tokenizes to nothing (a lone
+    // Ukrainian apostrophe) is dropped instead of matching nothing.
+    for q in ["near\u{0}quoted", "near\u{0}", "\u{0}near", "near\u{1b}", "near ʼ", "ʼ near", "near ʼʼ '"] {
+        assert_eq!(s.search(q, 10, None).unwrap().len(), 1, "{q:?}");
+    }
+    assert!(fts_query("ʼ").is_none());
     assert_eq!(s.search("\"quoted", 10, None).unwrap().len(), 1);
     assert_eq!(s.search("col:value", 10, None).unwrap().len(), 1);
 }
@@ -553,9 +560,176 @@ fn the_queue_is_served_per_account() {
     let mb = s.upsert_message(b, &msg("r1", 10, "in", "b"), "x", None).unwrap();
     s.apply_action(ma, &Action::Dismiss).unwrap();
     let op_b = s.apply_action(mb, &Action::Trash).unwrap();
-    assert_eq!(s.next_operation_for(b, 0).unwrap().unwrap().id, op_b);
-    assert_eq!(s.next_operation_for(a, 0).unwrap().unwrap().account, a);
+    assert_eq!(s.next_operation_for(b, 0, None).unwrap().unwrap().id, op_b);
+    assert_eq!(s.next_operation_for(a, 0, None).unwrap().unwrap().account, a);
     assert_eq!(s.pending_operations().unwrap().len(), 2);
     assert_eq!(s.pending_remote_ids(b).unwrap().len(), 1);
     assert_eq!(s.remote_ids(a).unwrap(), ["r1"]);
+}
+
+fn file(name: Option<&str>, r: &str) -> AttachmentMeta {
+    AttachmentMeta { remote_ref: r.into(), name: name.map(Into::into), mime_type: "application/pdf".into(), size: 10, inline: false }
+}
+
+#[test]
+fn files_keep_their_ids_and_page_positions_across_a_flag_only_sync() {
+    let (mut s, a) = setup();
+    for i in 0..4 {
+        let mut m = msg(&format!("r{i}"), 100 + i, "in", "Invoice");
+        m.attachments = vec![file(Some(&format!("invoice-{i}.pdf")), &format!("b{i}"))];
+        s.upsert_message(a, &m, "x", None).unwrap();
+    }
+    let first = s.search_files("invoice", 2, None).unwrap();
+    let pos = first[1].position();
+    let ids_before: Vec<_> = s.search_files("", 10, None).unwrap().iter().map(|f| f.id).collect();
+
+    // Every message is synced again with only its flag changed.
+    for i in 0..4 {
+        let mut m = msg(&format!("r{i}"), 100 + i, "in", "Invoice");
+        m.flagged = true;
+        m.attachments = vec![file(Some(&format!("invoice-{i}.pdf")), &format!("b{i}"))];
+        s.upsert_message(a, &m, "x", None).unwrap();
+    }
+    let ids_after: Vec<_> = s.search_files("", 10, None).unwrap().iter().map(|f| f.id).collect();
+    assert_eq!(ids_before, ids_after);
+    let second = s.search_files("invoice", 2, Some(pos)).unwrap();
+    let names: Vec<_> = first.iter().chain(&second).map(|f| f.name.clone().unwrap()).collect();
+    assert_eq!(names, ["invoice-3.pdf", "invoice-2.pdf", "invoice-1.pdf", "invoice-0.pdf"]);
+
+    // A changed subject keeps the ids and re-indexes the files under it.
+    let mut m = msg("r0", 100, "in", "Receipt");
+    m.attachments = vec![file(Some("invoice-0.pdf"), "b0")];
+    s.upsert_message(a, &m, "x", None).unwrap();
+    let hits = s.search_files("receipt", 10, None).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, ids_before[3]);
+    // A changed list replaces the rows.
+    m.attachments = vec![file(Some("other.pdf"), "b9")];
+    s.upsert_message(a, &m, "x", None).unwrap();
+    assert!(s.search_files("invoice-0", 10, None).unwrap().is_empty());
+    assert_eq!(s.search_files("other", 10, None).unwrap().len(), 1);
+}
+
+#[test]
+fn an_unnamed_attachment_is_found_by_sender_and_subject() {
+    let (mut s, a) = setup();
+    let mut m = msg("r1", 10, "in", "Scanned document");
+    m.attachments = vec![file(None, "b1")];
+    s.upsert_message(a, &m, "x", None).unwrap();
+    assert_eq!(s.search_files("scanned", 10, None).unwrap().len(), 1);
+    assert_eq!(s.search_files("poshta", 10, None).unwrap().len(), 1);
+    assert_eq!(s.search_files("", 10, None).unwrap().len(), 1);
+}
+
+fn fts_ok(s: &Store) {
+    for table in ["message_fts", "attachment_fts"] {
+        s.connection()
+            .execute(&format!("INSERT INTO {table}({table}) VALUES ('integrity-check')"), [])
+            .unwrap_or_else(|e| panic!("{table}: {e}"));
+    }
+}
+
+#[test]
+fn rolled_back_updates_and_deletes_leave_the_index_as_it_was() {
+    let (mut s, a) = setup();
+    let mut m1 = msg("r1", 10, "in", "first");
+    m1.attachments = vec![file(Some("alpha.pdf"), "b1")];
+    s.upsert_message(a, &m1, "apple", None).unwrap();
+    s.upsert_message(a, &msg("r2", 20, "in", "second"), "banana", None).unwrap();
+    {
+        let mut batch = s.begin_sync(a).unwrap();
+        let mut changed = msg("r1", 10, "in", "renamed");
+        changed.attachments = vec![file(Some("omega.pdf"), "b2")];
+        batch.upsert(&changed, &Body::text("cherry")).unwrap();
+        assert_eq!(batch.remove(&["r2".to_owned()]).unwrap(), 1);
+        // dropped: rolled back
+    }
+    fts_ok(&s);
+    assert_eq!(s.search("apple", 10, None).unwrap().len(), 1);
+    assert_eq!(s.search("first", 10, None).unwrap().len(), 1);
+    assert_eq!(s.search("banana", 10, None).unwrap().len(), 1);
+    assert!(s.search("cherry", 10, None).unwrap().is_empty());
+    assert!(s.search("renamed", 10, None).unwrap().is_empty());
+    assert_eq!(s.search_files("alpha", 10, None).unwrap().len(), 1);
+    assert!(s.search_files("omega", 10, None).unwrap().is_empty());
+
+    // The same changes committed are reflected exactly.
+    let mut batch = s.begin_sync(a).unwrap();
+    let mut changed = msg("r1", 10, "in", "renamed");
+    changed.attachments = vec![file(Some("omega.pdf"), "b2")];
+    batch.upsert(&changed, &Body::text("cherry")).unwrap();
+    batch.remove(&["r2".to_owned()]).unwrap();
+    batch.commit().unwrap();
+    fts_ok(&s);
+    assert!(s.search("apple", 10, None).unwrap().is_empty());
+    assert!(s.search("banana", 10, None).unwrap().is_empty());
+    assert_eq!(s.search("cherry", 10, None).unwrap().len(), 1);
+    assert!(s.search_files("alpha", 10, None).unwrap().is_empty());
+    assert_eq!(s.search_files("omega", 10, None).unwrap().len(), 1);
+}
+
+#[test]
+fn actions_on_several_messages_apply_all_or_none() {
+    let (mut s, a) = setup();
+    let m1 = s.upsert_message(a, &msg("r1", 10, "in", "a"), "x", None).unwrap();
+    let m2 = s.upsert_message(a, &msg("r2", 20, "in", "b"), "x", None).unwrap();
+    assert!(matches!(
+        s.apply_actions(&[m1, MessageId(999), m2], &Action::Trash),
+        Err(StoreError::UnknownMessage(MessageId(999)))
+    ));
+    assert_eq!(s.count(ListKind::Inbox).unwrap(), 2);
+    assert_eq!(s.pending_operation_count().unwrap(), 0);
+    assert_eq!(s.apply_actions(&[m1, m2], &Action::Trash).unwrap().len(), 2);
+    assert_eq!(s.count(ListKind::Inbox).unwrap(), 0);
+}
+
+#[test]
+fn account_ids_are_never_reused() {
+    let mut s = Store::open_in_memory().unwrap();
+    let a = s.add_account(AccountKind::Jmap, "a@x", None).unwrap();
+    let b = s.add_account(AccountKind::Jmap, "b@x", None).unwrap();
+    s.remove_account(b).unwrap();
+    let c = s.add_account(AccountKind::Jmap, "c@x", None).unwrap();
+    assert!(c.0 > b.0 && b.0 > a.0);
+}
+
+#[test]
+fn the_queue_walk_skips_what_it_left_behind_and_sees_what_was_added() {
+    let (mut s, a) = setup();
+    let m1 = s.upsert_message(a, &msg("r1", 10, "in", "a"), "x", None).unwrap();
+    let m2 = s.upsert_message(a, &msg("r2", 20, "in", "b"), "x", None).unwrap();
+    let op1 = s.apply_action(m1, &Action::Dismiss).unwrap();
+    let op2 = s.apply_action(m2, &Action::Dismiss).unwrap();
+    assert_eq!(s.next_operation_for(a, 0, None).unwrap().unwrap().id, op1);
+    assert_eq!(s.next_operation_for(a, 0, Some(op1)).unwrap().unwrap().id, op2);
+    // Superseded while being walked: the old one is gone, the new one comes.
+    let op3 = s.apply_action(m2, &Action::Trash).unwrap();
+    assert_eq!(s.next_operation_for(a, 0, Some(op1)).unwrap().unwrap().id, op3);
+    assert!(s.next_operation_for(a, 0, Some(op3)).unwrap().is_none());
+    // Completing the sent one leaves a newer one for the same message.
+    let op4 = s.apply_action(m1, &Action::Restore).unwrap();
+    s.complete_operation(op1).unwrap();
+    assert_eq!(s.next_operation_for(a, 0, None).unwrap().unwrap().id, op3);
+    assert_eq!(s.next_operation_for(a, 0, Some(op3)).unwrap().unwrap().id, op4);
+}
+
+#[test]
+fn sync_writes_advance_the_generation_and_local_actions_do_not() {
+    let (mut s, a) = setup();
+    let g0 = s.sync_generation(a).unwrap();
+    let id = s.upsert_message(a, &msg("r1", 10, "in", "a"), "x", None).unwrap();
+    let g1 = s.sync_generation(a).unwrap();
+    assert!(g1 > g0);
+    s.apply_action(id, &Action::Dismiss).unwrap();
+    assert_eq!(s.sync_generation(a).unwrap(), g1);
+    s.set_mailboxes(a, &mailboxes()).unwrap();
+    let g2 = s.sync_generation(a).unwrap();
+    assert!(g2 > g1);
+    let batch = s.begin_sync(a).unwrap();
+    assert_eq!(batch.generation().unwrap(), g2);
+    assert_eq!(batch.cursor().unwrap(), None);
+    drop(batch);
+    assert_eq!(s.sync_generation(a).unwrap(), g2, "a rolled-back batch changes nothing");
+    s.begin_relist(a).unwrap();
+    assert!(s.sync_generation(a).unwrap() > g2);
 }

@@ -212,6 +212,10 @@ fn plain_bare_urls_become_links() {
 fn preview_skips_boilerplate_and_quotes() {
     let r = from_plain("View this email in your browser\n\nThe meeting moved to 3pm.\n\nOn Mon, Bob wrote:\n> old text");
     assert_eq!(r.preview, "The meeting moved to 3pm.");
+    let r = from_plain("NVIDIA\n\nHi Ihor,\nYour order shipped.");
+    assert_eq!(r.preview, "Hi Ihor, Your order shipped.");
+    let r = from_plain("SHOES   BAGS   SALE   NEW\nThe winter sale starts today.");
+    assert_eq!(r.preview, "The winter sale starts today.");
     let long = "word ".repeat(100);
     let r = from_plain(&long);
     assert!(r.preview.chars().count() <= doormat_text::PREVIEW_CHARS + 1);

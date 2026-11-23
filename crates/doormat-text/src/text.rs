@@ -344,6 +344,71 @@ impl Out {
     }
 }
 
+/// Drops a line that repeats the line just before it (ignoring one blank
+/// line between), unless it is a table row. In HTML mail this is an image's alt text followed by the
+/// same words as text, or a logo next to the sender's name. Links inside a
+/// dropped line go with it; later links move up.
+pub(crate) fn dedupe_lines(text: String, links: Vec<Link>) -> (String, Vec<Link>) {
+    let mut keep: Vec<(usize, usize)> = Vec::new(); // byte ranges kept
+    let mut prev: Option<&str> = None;
+    let mut blank_run = 0;
+    let mut start = 0;
+    let mut dropped = false;
+    let mut pending_blank: Option<(usize, usize)> = None;
+    for line in text.split_inclusive('\n') {
+        let end = start + line.len();
+        let content = line.trim();
+        if content.is_empty() {
+            blank_run += 1;
+            pending_blank = Some((start, end));
+        } else if prev == Some(content)
+            && blank_run <= 1
+            && content.chars().any(char::is_alphanumeric)
+            // Table rows may repeat for real (two identical order lines).
+            && !content.contains("   ")
+        {
+            dropped = true;
+            pending_blank = None;
+        } else {
+            if let Some(b) = pending_blank.take() {
+                keep.push(b);
+            }
+            keep.push((start, end));
+            prev = Some(content);
+            blank_run = 0;
+        }
+        if !content.is_empty() {
+            blank_run = 0;
+        }
+        start = end;
+    }
+    if !dropped {
+        return (text, links);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut new_links = Vec::with_capacity(links.len());
+    let mut li = 0;
+    for (a, b) in keep {
+        let shift = out.len() as i64 - a as i64;
+        while li < links.len() && (links[li].start as usize) < b {
+            let l = &links[li];
+            if l.start as usize >= a && l.end as usize <= b {
+                new_links.push(Link {
+                    start: (l.start as i64 + shift) as u32,
+                    end: (l.end as i64 + shift) as u32,
+                    url: l.url.clone(),
+                });
+            }
+            li += 1;
+        }
+        out.push_str(&text[a..b]);
+    }
+    let t = out.trim_end().len();
+    out.truncate(t);
+    new_links.retain(|l| (l.end as usize) <= out.len());
+    (out, new_links)
+}
+
 enum Class {
     Char(char),
     Space(char),
@@ -587,6 +652,21 @@ mod tests {
         let long = format!("https://click.example.com/track?u={}", "a".repeat(80));
         assert_eq!(shown_url(&long), "click.example.com/…");
         assert_eq!(shown_url("https://example.com/x"), "https://example.com/x");
+    }
+
+    #[test]
+    fn repeated_lines_dropped_with_their_links() {
+        let text = "Shop\nPhone X 256GB\nPhone X 256GB\n\nPhone X 256GB\nBuy\n\nBuy".to_owned();
+        let links = vec![
+            Link { start: 5, end: 18, url: "a".into() },
+            Link { start: 19, end: 32, url: "b".into() },
+            Link { start: 48, end: 51, url: "c".into() },
+        ];
+        let (t, l) = dedupe_lines(text, links);
+        assert_eq!(t, "Shop\nPhone X 256GB\nBuy");
+        assert_eq!(l.len(), 2);
+        assert_eq!(&t[l[0].start as usize..l[0].end as usize], "Phone X 256GB");
+        assert_eq!(&t[l[1].start as usize..l[1].end as usize], "Buy");
     }
 
     #[test]

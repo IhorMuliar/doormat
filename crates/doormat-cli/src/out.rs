@@ -4,6 +4,50 @@ use std::io::IsTerminal;
 
 use doormat_core::{FileHit, Location, MessageSummary, Person};
 
+/// Whether text may keep its line breaks when printed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Lines {
+    /// A message body: `\n` and `\t` stay.
+    Keep,
+    /// A header, name or list cell: line breaks and tabs become spaces.
+    Single,
+}
+
+/// Text from a sender (subjects, names, addresses, file names, the spam
+/// report, URLs, bodies, server messages) made safe for a terminal. Every
+/// control character (C0 and C1, ESC and DEL included) and every
+/// bidirectional formatting character is shown as a visible escape such as
+/// `\x1b` or `\u{202e}` instead of being passed through, so mail cannot
+/// move the cursor, recolour or retitle the terminal, or reorder what is
+/// shown. Every print path of the CLI that shows such text goes through
+/// this one function.
+pub fn safe(s: &str, lines: Lines) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' | '\t' if lines == Lines::Keep => out.push(c),
+            '\n' | '\t' | '\r' if lines == Lines::Single => out.push(' '),
+            c if c.is_control() => {
+                let n = u32::from(c);
+                if n < 0x80 {
+                    out.push_str(&format!("\\x{n:02x}"));
+                } else {
+                    out.push_str(&format!("\\u{{{n:x}}}"));
+                }
+            }
+            '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            | '\u{2028}' | '\u{2029}' => out.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// [`safe`] for one line.
+pub fn line(s: &str) -> String {
+    safe(s, Lines::Single)
+}
+
 /// A broken-down local time.
 pub struct Local {
     pub year: i32,
@@ -113,18 +157,20 @@ pub fn fit(s: &str, n: usize) -> String {
     format!("{c}{}", " ".repeat(n.saturating_sub(len)))
 }
 
+/// The sender's name, else address, made safe to print.
 pub fn sender(m: &MessageSummary) -> String {
     match (&m.sender_name, &m.sender_email) {
-        (Some(n), _) if !n.trim().is_empty() => n.trim().to_owned(),
-        (_, Some(e)) => e.clone(),
+        (Some(n), _) if !n.trim().is_empty() => line(n.trim()),
+        (_, Some(e)) => line(e),
         _ => "(no sender)".into(),
     }
 }
 
+/// `Name <address>`, made safe to print.
 pub fn person(p: &Person) -> String {
     match &p.name {
-        Some(n) if !n.trim().is_empty() => format!("{} <{}>", n.trim(), p.email),
-        _ => p.email.clone(),
+        Some(n) if !n.trim().is_empty() => line(&format!("{} <{}>", n.trim(), p.email)),
+        _ => line(&p.email),
     }
 }
 
@@ -177,12 +223,12 @@ pub fn row(m: &MessageSummary, idw: usize, now: i64, width: Option<usize>, show_
     } else {
         String::new()
     };
-    let subject = if m.subject.trim().is_empty() { "(no subject)" } else { m.subject.trim() };
+    let subject = if m.subject.trim().is_empty() { "(no subject)".to_owned() } else { line(m.subject.trim()) };
     let head = format!("{:>idw$}  {:<7}  {flags}  {}  ", m.id, short_date(m.received_at, now), fit(&sender(m), 20));
-    let mut body = subject.to_owned();
+    let mut body = subject;
     if !m.preview.is_empty() {
         body.push_str(" — ");
-        body.push_str(&m.preview);
+        body.push_str(&line(&m.preview));
     }
     match width {
         Some(w) => {
@@ -195,16 +241,17 @@ pub fn row(m: &MessageSummary, idw: usize, now: i64, width: Option<usize>, show_
 
 /// One Files-mode row: message id, date, file name, size, sender, subject.
 pub fn file_row(f: &FileHit, idw: usize, now: i64, width: Option<usize>) -> String {
-    let name = f.file.name.as_deref().unwrap_or("(unnamed)");
+    let name = f.file.name.as_deref().map_or_else(|| "(unnamed)".to_owned(), line);
     let head = format!(
         "{:>idw$}  {:<7}  {}  {:>9}  {}  ",
         f.message.id,
         short_date(f.message.received_at, now),
-        fit(name, 32),
+        fit(&name, 32),
         size(f.file.size),
         fit(&sender(&f.message), 18)
     );
-    let subject = f.message.subject.trim();
+    let subject = line(f.message.subject.trim());
+    let subject = subject.as_str();
     match width {
         Some(w) => format!("{head}{}", cut(subject, w.saturating_sub(head.chars().count()))),
         None => format!("{head}{subject}"),
@@ -214,6 +261,34 @@ pub fn file_row(f: &FileHit, idw: usize, now: i64, width: Option<usize>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_text_cannot_drive_the_terminal() {
+        let evil = "Hi \u{1b}]0;owned\u{7}\u{1b}[31mred\u{1b}[0m \u{9b}2J \u{202e}gpj.exe\r\nX";
+        let one = line(evil);
+        assert!(!one.chars().any(|c| c.is_control()), "{one:?}");
+        assert!(!one.contains('\u{202e}'));
+        assert_eq!(one, "Hi \\x1b]0;owned\\x07\\x1b[31mred\\x1b[0m \\u{9b}2J \\u{202e}gpj.exe  X");
+        let body = safe("line one\n\tindented\r\u{1b}[2K", Lines::Keep);
+        assert_eq!(body, "line one\n\tindented\\x0d\\x1b[2K");
+
+        let m = MessageSummary {
+            id: 1,
+            account_id: 1,
+            received_at: 0,
+            sender_name: Some("\u{1b}[5mBank".into()),
+            sender_email: None,
+            subject: "Pay \u{1b}[31mnow\u{1b}[0m".into(),
+            preview: "\u{1b}[2J".into(),
+            seen: true,
+            kept: false,
+            has_files: false,
+            location: Location::Inbox,
+        };
+        let shown = row(&m, 1, 0, Some(200), true);
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        assert!(shown.contains("Pay \\x1b[31mnow"));
+    }
 
     #[test]
     fn cutting_counts_characters() {

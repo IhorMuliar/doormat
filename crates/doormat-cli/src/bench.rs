@@ -10,10 +10,13 @@ use doormat_core::measure::Term;
 use doormat_core::{Doormat, MailList, MemorySecrets, UserAction};
 
 use crate::out::size;
+use crate::scratch::Scratch;
 use crate::{Fail, Res};
 
 pub fn stats(core: &Doormat) -> Res {
-    let s = core.stats()?;
+    let scratch = Scratch::new("stats")?;
+    let s = core.stats(&scratch.copy())?;
+    drop(scratch);
     println!("Messages: {}", s.messages);
     for a in &s.accounts {
         let parts: Vec<String> = a
@@ -21,7 +24,7 @@ pub fn stats(core: &Doormat) -> Res {
             .iter()
             .map(|(l, n)| format!("{} {n}", crate::out::location(*l)))
             .collect();
-        println!("  {}: {} ({}; flagged {})", a.address, a.messages, parts.join(", "), a.flagged);
+        println!("  {}: {} ({}; flagged {})", crate::out::line(&a.address), a.messages, parts.join(", "), a.flagged);
     }
     println!();
     println!(
@@ -214,7 +217,7 @@ pub fn bench(core: &Doormat, db: &Path, runs: usize) -> Res {
             pct(s, 95.0),
             pct(s, 99.0),
             s.last().copied().unwrap_or(0.0),
-            r.note.replace('|', "\\|")
+            crate::out::line(&r.note).replace('|', "\\|")
         );
     }
     Ok(())
@@ -224,9 +227,8 @@ pub fn bench(core: &Doormat, db: &Path, runs: usize) -> Res {
 /// real data never changes. Each sample is one `apply` (a write transaction
 /// with the queue insert, committed to disk).
 fn dismiss_on_copy(core: &Doormat, runs: usize) -> Res<Row> {
-    let dir = std::env::temp_dir().join(format!("doormat-bench-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let copy = dir.join("copy.db");
+    let scratch = Scratch::new("bench")?;
+    let copy = scratch.copy();
     let result = (|| -> Res<Row> {
         core.snapshot(&copy)?;
         let c = Doormat::open_with_secrets(&copy, Box::new(MemorySecrets::new()))?;
@@ -271,7 +273,7 @@ fn dismiss_on_copy(core: &Doormat, runs: usize) -> Res<Row> {
             note,
         })
     })();
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(scratch);
     result
 }
 

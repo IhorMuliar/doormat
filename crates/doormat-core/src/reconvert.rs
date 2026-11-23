@@ -1,0 +1,110 @@
+//! Rebuilding stored readable text with the current converter, without the
+//! network.
+//!
+//! The text converter (`doormat-text`) keeps improving. Every message
+//! synced while `keep_original_bodies` is on has its original parts stored,
+//! so its readable text, preview, links and index rows can be made again in
+//! place. The store records which converter version its text was made with
+//! (`doormat_text::CONVERTER_VERSION`); when that differs from this build's,
+//! the text is stale and [`reconvert`] brings it up to date.
+
+use std::time::{Duration, Instant};
+
+use doormat_model::Link;
+use doormat_store::{Body, MessageId, Result as StoreResult, Store};
+
+/// Messages rewritten per transaction: bounded, so the window's own writes
+/// wait for at most one batch.
+pub const BATCH: usize = 200;
+
+/// What a converter makes of a message's parts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Converted {
+    pub text: String,
+    pub preview: String,
+    pub links: Vec<Link>,
+}
+
+/// A converter: the `text/plain` and `text/html` parts in, readable text out.
+pub type Converter = dyn Fn(Option<&str>, Option<&str>) -> Converted;
+
+/// This build's converter, `doormat_text::readable`. Sync and reconvert
+/// both use it, so the two always agree.
+pub fn current(text_plain: Option<&str>, html: Option<&str>) -> Converted {
+    let r = doormat_text::readable(text_plain, html);
+    Converted {
+        links: r
+            .links
+            .into_iter()
+            .map(|l| Link {
+                start: l.start,
+                end: l.end,
+                url: l.url,
+            })
+            .collect(),
+        text: r.text,
+        preview: r.preview,
+    }
+}
+
+/// What [`reconvert`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReconvertReport {
+    /// Messages with stored originals that were converted again.
+    pub examined: u64,
+    /// Of those, how many came out different and were rewritten.
+    pub changed: u64,
+    /// Messages without stored originals: their text can only be rebuilt
+    /// by fetching them again.
+    pub need_refetch: u64,
+    /// The converter version now recorded.
+    pub version: u32,
+    pub duration: Duration,
+}
+
+/// Converts every message with stored originals again with `convert` and
+/// rewrites what changed (text, preview, links, both index rows), `BATCH`
+/// messages per transaction, then records `version` as the store's
+/// converter version. Ids, mailboxes, markers, attachments and queued
+/// actions are untouched. Interrupted, it leaves the old version recorded,
+/// so it runs again; rewriting is idempotent.
+pub fn reconvert(store: &mut Store, convert: &Converter, version: u32) -> StoreResult<ReconvertReport> {
+    let started = Instant::now();
+    let mut report = ReconvertReport {
+        version,
+        ..ReconvertReport::default()
+    };
+    let mut after: Option<MessageId> = None;
+    loop {
+        let page = store.originals_after(after, BATCH)?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        after = Some(last.id);
+        let converted: Vec<(MessageId, Converted)> = page
+            .iter()
+            .map(|o| (o.id, convert(o.text_plain.as_deref(), o.html.as_deref())))
+            .collect();
+        let rewrites: Vec<(MessageId, Body<'_>)> = converted
+            .iter()
+            .map(|(id, c)| {
+                (
+                    *id,
+                    Body {
+                        text: &c.text,
+                        preview: Some(&c.preview),
+                        links: &c.links,
+                        html: None,
+                        text_plain: None,
+                    },
+                )
+            })
+            .collect();
+        report.examined += page.len() as u64;
+        report.changed += store.rewrite_texts(&rewrites)? as u64;
+    }
+    report.need_refetch = store.count_without_originals()?;
+    store.set_converter_version(version)?;
+    report.duration = started.elapsed();
+    Ok(report)
+}

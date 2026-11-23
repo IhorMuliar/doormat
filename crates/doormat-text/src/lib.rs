@@ -27,6 +27,12 @@ pub const MAX_TEXT: usize = 512 * 1024;
 /// Preview lines are cut to this many characters.
 pub const PREVIEW_CHARS: usize = 200;
 
+/// The version of the conversion rules. Raise it with every change that
+/// alters what [`readable`] produces for some input: a store records the
+/// version its text was made with, and text from an older version is
+/// rebuilt from the stored originals.
+pub const CONVERTER_VERSION: u32 = 1;
+
 /// A message body as readable text.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Readable {
@@ -153,6 +159,7 @@ pub fn from_html(html: &str) -> Readable {
     let rendered = render::render(&dom, MAX_TEXT);
     let preheader = rendered.preheader;
     let (text, links, cut) = rendered.out.finish();
+    let (text, links) = text::dedupe_lines(text, links);
     let preview = match preheader {
         Some(p) => cut_preview(&p),
         None => preview(&text),
@@ -192,20 +199,21 @@ pub fn from_plain(plain: &str) -> Readable {
     }
 }
 
-/// A one-line preview of converted text: quoted lines, separators and
-/// "view this email in your browser" lines skipped, whitespace collapsed,
-/// cut at [`PREVIEW_CHARS`] on a word boundary.
+/// A one-line preview of converted text: quoted lines, separators, "view
+/// this email in your browser" lines, a leading logo word and a leading
+/// menu row skipped, whitespace collapsed, cut at [`PREVIEW_CHARS`] on a
+/// word boundary.
 pub fn preview(text: &str) -> String {
     let mut s = String::new();
-    for line in text.lines() {
-        let l = line.trim();
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty()).peekable();
+    while let Some(l) = lines.next() {
         if quote_starts(l) {
             break;
         }
-        if l.is_empty() || l.starts_with('>') || boilerplate(l) {
+        if l.starts_with('>') || boilerplate(l) || !l.chars().any(char::is_alphanumeric) {
             continue;
         }
-        if !l.chars().any(char::is_alphanumeric) {
+        if s.is_empty() && lines.peek().is_some() && (brand_line(l) || menu_line(l)) {
             continue;
         }
         if !s.is_empty() {
@@ -242,6 +250,24 @@ fn quote_starts(l: &str) -> bool {
     l.chars().count() < 200 && tail.iter().any(|t| l.ends_with(t))
 }
 
+/// A lone word at the top, as a logo's alt text or the sender's name:
+/// `NVIDIA`, `citrus.ua`. A greeting carries punctuation and is kept.
+fn brand_line(l: &str) -> bool {
+    !l.contains(char::is_whitespace)
+        && l.chars().count() <= 20
+        && l.chars().all(|c| c.is_alphabetic() || c == '.' || c == '-')
+}
+
+/// A navigation row: three or more short link cells side by side
+/// (`MEN   WOMEN   KIDS`).
+fn menu_line(l: &str) -> bool {
+    let cells: Vec<&str> = l.split("   ").map(str::trim).filter(|c| !c.is_empty()).collect();
+    cells.len() >= 3
+        && cells
+            .iter()
+            .all(|c| c.split_whitespace().count() <= 4 && !c.contains(|ch: char| ch.is_ascii_digit()))
+}
+
 /// Lines that are about the mail rather than in it.
 fn boilerplate(line: &str) -> bool {
     if line.chars().count() > 120 {
@@ -260,6 +286,10 @@ fn boilerplate(line: &str) -> bool {
         "web version",
         "online version",
         "trouble viewing",
+        "unable to view",
+        "click here to view",
+        "не відображається",
+        "не отображается",
         "can't see this email",
         "cannot see this email",
         "email not displaying",

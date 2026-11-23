@@ -123,6 +123,26 @@ pub(crate) fn reapply_pending(
     Ok(())
 }
 
+/// [`Store::apply_action`] inside the caller's transaction.
+fn apply_one(tx: &Connection, message: MessageId, action: &Action) -> Result<OperationId> {
+    let (account, remote_id): (i64, String) = tx
+        .prepare_cached("SELECT account_id, remote_id FROM messages WHERE id = ?1")?
+        .query_row([message.0], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+        .ok_or(StoreError::UnknownMessage(message))?;
+    let account = AccountId(account);
+    apply_local(tx, account, message, action)?;
+    sync::refresh_role(tx, message)?;
+    tx.prepare_cached("DELETE FROM pending_ops WHERE account_id = ?1 AND remote_id = ?2 AND class = ?3")?
+        .execute(params![account.0, remote_id, class(action)])?;
+    tx.prepare_cached(
+        "INSERT INTO pending_ops (account_id, remote_id, action, class, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?
+    .execute(params![account.0, remote_id, encode(action), class(action), now()])?;
+    Ok(OperationId(tx.last_insert_rowid()))
+}
+
 fn now() -> Timestamp {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -140,24 +160,21 @@ impl Store {
     /// an old action, retried late, from overtaking a newer one.
     pub fn apply_action(&mut self, message: MessageId, action: &Action) -> Result<OperationId> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (account, remote_id): (i64, String) = tx
-            .prepare_cached("SELECT account_id, remote_id FROM messages WHERE id = ?1")?
-            .query_row([message.0], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?
-            .ok_or(StoreError::UnknownMessage(message))?;
-        let account = AccountId(account);
-        apply_local(&tx, account, message, action)?;
-        sync::refresh_role(&tx, message)?;
-        tx.prepare_cached("DELETE FROM pending_ops WHERE account_id = ?1 AND remote_id = ?2 AND class = ?3")?
-            .execute(params![account.0, remote_id, class(action)])?;
-        tx.prepare_cached(
-            "INSERT INTO pending_ops (account_id, remote_id, action, class, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-        )?
-        .execute(params![account.0, remote_id, encode(action), class(action), now()])?;
-        let op = OperationId(tx.last_insert_rowid());
+        let op = apply_one(&tx, message, action)?;
         tx.commit()?;
         Ok(op)
+    }
+
+    /// Applies `action` to every message in `messages` in one transaction:
+    /// all of them, or (on any error, such as an unknown id) none.
+    pub fn apply_actions(&mut self, messages: &[MessageId], action: &Action) -> Result<Vec<OperationId>> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ops = messages
+            .iter()
+            .map(|m| apply_one(&tx, *m, action))
+            .collect::<Result<Vec<_>>>()?;
+        tx.commit()?;
+        Ok(ops)
     }
 
     /// The oldest queued action that may be sent at `now` (one whose retry
@@ -177,15 +194,23 @@ impl Store {
             .transpose()
     }
 
-    /// Like [`next_operation`](Store::next_operation), for one account: what
-    /// a sync pass of that account sends.
-    pub fn next_operation_for(&self, account: AccountId, now: Timestamp) -> Result<Option<PendingOperation>> {
+    /// Like [`next_operation`](Store::next_operation), for one account and
+    /// only among operations queued after `after`: a sync walks the queue in
+    /// order with it, so an action it leaves queued (failed, or skipped)
+    /// never hides the ones behind it, an action superseded meanwhile is
+    /// not offered, and one queued meanwhile still is.
+    pub fn next_operation_for(
+        &self,
+        account: AccountId,
+        now: Timestamp,
+        after: Option<OperationId>,
+    ) -> Result<Option<PendingOperation>> {
         self.conn
             .prepare_cached(&format!(
-                "SELECT {OP_COLUMNS} FROM pending_ops WHERE account_id = ?1 AND not_before <= ?2
+                "SELECT {OP_COLUMNS} FROM pending_ops WHERE account_id = ?1 AND not_before <= ?2 AND id > ?3
                  ORDER BY id LIMIT 1"
             ))?
-            .query_row(params![account.0, now], op_row)
+            .query_row(params![account.0, now, after.map_or(0, |o| o.0)], op_row)
             .optional()?
             .map(op_from)
             .transpose()
@@ -200,8 +225,10 @@ impl Store {
         rows.map(|r| op_from(r?)).collect()
     }
 
-    /// The server confirmed the operation: drop it from the queue. Unknown
-    /// ids (an operation superseded while it was being sent) are ignored.
+    /// The server confirmed the operation: drop it from the queue. Only that
+    /// operation: one the owner queued for the same message while it was
+    /// being sent has its own id and stays queued. Unknown ids (an operation
+    /// superseded while it was being sent) are ignored.
     pub fn complete_operation(&mut self, id: OperationId) -> Result<()> {
         self.conn
             .prepare_cached("DELETE FROM pending_ops WHERE id = ?1")?

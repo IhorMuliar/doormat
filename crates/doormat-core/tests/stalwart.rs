@@ -453,3 +453,38 @@ fn a_dismiss_made_by_another_client_is_picked_up() {
     assert_eq!(w.core.count(MailList::Inbox).unwrap(), 1);
     w.finish();
 }
+
+#[test]
+fn a_changed_server_or_a_re_added_account_never_reuses_the_cached_session() {
+    let w = world_or_skip!("cache");
+    w.rt.block_on(w.account.import_many(1, NOW));
+    assert_eq!(w.sync().added, 1);
+
+    // The account row now names another server (nothing listens there):
+    // the cached session for the old one must not be used.
+    Store::open(&w.db)
+        .unwrap()
+        .connection()
+        .execute("UPDATE accounts SET server_url = 'http://127.0.0.1:1' WHERE id = 1", [])
+        .unwrap();
+    let out = w.core.sync().unwrap();
+    assert!(out[0].result.as_ref().is_err_and(|e| e.message.contains("network")), "{out:?}");
+
+    // Removed and added again: a new id, never the old one.
+    w.core.remove_account(1, false).unwrap();
+    let again = w
+        .core
+        .add_account(
+            AccountSetup {
+                kind: AccountKind::Jmap,
+                address: w.account.address.clone(),
+                server_url: url(),
+            },
+            SecretSource::Existing,
+        )
+        .unwrap();
+    assert_eq!(again.id, 2);
+    let out = w.core.sync().unwrap();
+    assert_eq!(out[0].result.as_ref().unwrap().added, 1);
+    w.finish();
+}

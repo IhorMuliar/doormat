@@ -157,11 +157,43 @@ impl<'a> SyncBatch<'a> {
         set_cursor(&self.tx, self.account, cursor)
     }
 
-    /// Commits everything in the batch.
+    /// The account's stored change cursor as this transaction sees it. A
+    /// sync compares it with the cursor its page was pulled from before
+    /// committing.
+    pub fn cursor(&self) -> Result<Option<Cursor>> {
+        let c: Option<String> = self
+            .tx
+            .prepare_cached("SELECT cursor FROM accounts WHERE id = ?1")?
+            .query_row([self.account.0], |r| r.get(0))?;
+        Ok(c.map(Cursor))
+    }
+
+    /// The account's write generation as this transaction sees it (see
+    /// [`Store::sync_generation`](crate::Store::sync_generation)).
+    pub fn generation(&self) -> Result<i64> {
+        generation(&self.tx, self.account)
+    }
+
+    /// Commits everything in the batch and advances the account's write
+    /// generation.
     pub fn commit(self) -> Result<()> {
+        bump_generation(&self.tx, self.account)?;
         self.tx.commit()?;
         Ok(())
     }
+}
+
+pub(crate) fn generation(conn: &Connection, account: AccountId) -> Result<i64> {
+    conn.prepare_cached("SELECT sync_gen FROM accounts WHERE id = ?1")?
+        .query_row([account.0], |r| r.get(0))
+        .optional()?
+        .ok_or(StoreError::UnknownAccount(account))
+}
+
+pub(crate) fn bump_generation(conn: &Connection, account: AccountId) -> Result<()> {
+    conn.prepare_cached("UPDATE accounts SET sync_gen = sync_gen + 1 WHERE id = ?1")?
+        .execute([account.0])?;
+    Ok(())
 }
 
 pub(crate) fn set_cursor(conn: &Connection, account: AccountId, cursor: Option<&Cursor>) -> Result<()> {
@@ -224,6 +256,7 @@ pub(crate) fn set_mailboxes(conn: &Connection, account: AccountId, mailboxes: &[
         [],
     )?;
     conn.execute("DELETE FROM touched", [])?;
+    bump_generation(conn, account)?;
     Ok(())
 }
 
@@ -334,29 +367,7 @@ fn upsert(tx: &Transaction<'_>, account: AccountId, m: &FetchedMessage, body: &B
             .execute(params![id, mailbox])?;
     }
 
-    // Attachments are replaced as a whole (the trigger drops their index
-    // rows); their ids change, which nothing outside holds on to for long.
-    tx.prepare_cached("DELETE FROM attachments WHERE message_id = ?1")?
-        .execute([id])?;
-    for a in &m.attachments {
-        tx.prepare_cached(
-            "INSERT INTO attachments (message_id, received_at, remote_ref, name, mime_type, size, inline)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )?
-        .execute(params![
-            id,
-            m.received_at,
-            a.remote_ref,
-            a.name,
-            a.mime_type,
-            i64::try_from(a.size).unwrap_or(i64::MAX),
-            a.inline
-        ])?;
-        if let (false, Some(name)) = (a.inline, &a.name) {
-            tx.prepare_cached("INSERT INTO attachment_fts (rowid, name, sender, subject) VALUES (?1, ?2, ?3, ?4)")?
-                .execute(params![tx.last_insert_rowid(), name, index.sender, m.subject])?;
-        }
-    }
+    write_attachments(tx, id, m, &index.sender, reindex)?;
 
     if reindex {
         // A changed message's old row goes first; new rows are inserted.
@@ -379,6 +390,71 @@ fn upsert(tx: &Transaction<'_>, account: AccountId, m: &FetchedMessage, body: &B
         id: MessageId(id),
         created: existing.is_none(),
     })
+}
+
+/// Writes a message's attachment rows. When the list is the same as the
+/// stored one (same order, references, names, types, sizes), the rows and
+/// their ids are kept, so a sync that changed only flags or mailboxes never
+/// moves a file in the Files list or breaks a page position; only their
+/// date and, if the sender or subject changed, their index rows are
+/// refreshed. Otherwise the list is replaced (the trigger drops the old
+/// index rows). Every non-inline attachment is indexed, named or not, so
+/// an unnamed file is still found by sender and subject.
+fn write_attachments(tx: &Transaction<'_>, id: i64, m: &FetchedMessage, sender: &str, reindex: bool) -> Result<()> {
+    type Stored = (i64, String, Option<String>, String, i64, bool);
+    let stored: Vec<Stored> = tx
+        .prepare_cached(
+            "SELECT id, remote_ref, name, mime_type, size, inline FROM attachments WHERE message_id = ?1 ORDER BY id",
+        )?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let same = stored.len() == m.attachments.len()
+        && stored.iter().zip(&m.attachments).all(|(s, a)| {
+            s.1 == a.remote_ref
+                && s.2 == a.name
+                && s.3 == a.mime_type
+                && s.4 == i64::try_from(a.size).unwrap_or(i64::MAX)
+                && s.5 == a.inline
+        });
+    let index = |row: i64, name: Option<&str>| -> Result<()> {
+        tx.prepare_cached("INSERT INTO attachment_fts (rowid, name, sender, subject) VALUES (?1, ?2, ?3, ?4)")?
+            .execute(params![row, name.unwrap_or(""), sender, m.subject])?;
+        Ok(())
+    };
+    if same {
+        tx.prepare_cached("UPDATE attachments SET received_at = ?2 WHERE message_id = ?1 AND received_at != ?2")?
+            .execute(params![id, m.received_at])?;
+        if reindex {
+            for (row, _, name, _, _, inline) in &stored {
+                if !inline {
+                    tx.prepare_cached("DELETE FROM attachment_fts WHERE rowid = ?1")?.execute([row])?;
+                    index(*row, name.as_deref())?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    tx.prepare_cached("DELETE FROM attachments WHERE message_id = ?1")?
+        .execute([id])?;
+    for a in &m.attachments {
+        tx.prepare_cached(
+            "INSERT INTO attachments (message_id, received_at, remote_ref, name, mime_type, size, inline)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?
+        .execute(params![
+            id,
+            m.received_at,
+            a.remote_ref,
+            a.name,
+            a.mime_type,
+            i64::try_from(a.size).unwrap_or(i64::MAX),
+            a.inline
+        ])?;
+        if !a.inline {
+            index(tx.last_insert_rowid(), a.name.as_deref())?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn refresh_role(conn: &Connection, id: MessageId) -> Result<()> {
@@ -409,6 +485,61 @@ pub(crate) fn mailbox_with_role(conn: &Connection, account: AccountId, role: Rol
         .ok_or(StoreError::MissingMailbox { account, role })
 }
 
+/// Replaces a stored message's readable text, preview and links (the rest
+/// of `body` is ignored) and rewrites its rows in both full-text indexes,
+/// leaving its id, mailboxes, markers, attachments and queued actions
+/// alone. Returns whether anything changed.
+pub(crate) fn rewrite_text(tx: &Transaction<'_>, id: MessageId, body: &Body<'_>) -> Result<bool> {
+    type Row = (String, i64, String, String, String, String, String, String, Option<String>);
+    let row: Option<Row> = tx
+        .prepare_cached(
+            "SELECT m.subject, m.fts_hash, m.preview, d.body_text, d.links,
+                    d.from_addrs, d.to_addrs, d.cc_addrs, d.delivered_to
+             FROM messages m JOIN message_details d ON d.message_id = m.id WHERE m.id = ?1",
+        )?
+        .query_row([id.0], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
+        })
+        .optional()?;
+    let Some((subject, old_hash, old_preview, old_text, old_links, from, to, cc, delivered_to)) = row else {
+        return Ok(false);
+    };
+    let preview = body.preview.map_or_else(|| preview(body.text), str::to_owned);
+    let links = json_links(body.links);
+    if old_text == body.text && old_preview == preview && old_links == links {
+        return Ok(false);
+    }
+    let files: Vec<(i64, Option<String>)> = tx
+        .prepare_cached("SELECT id, name FROM attachments WHERE message_id = ?1 AND inline = 0 ORDER BY id")?
+        .query_map([id.0], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let names: Vec<&str> = files.iter().filter_map(|(_, n)| n.as_deref()).collect();
+    let (from, to, cc) = (parse_addresses(&from)?, parse_addresses(&to)?, parse_addresses(&cc)?);
+    let index = IndexText::parts(&subject, body.text, &from, &to, &cc, delivered_to.as_deref(), &names);
+    let hash = index.hash();
+
+    tx.prepare_cached("UPDATE message_details SET body_text = ?2, links = ?3 WHERE message_id = ?1")?
+        .execute(params![id.0, body.text, links])?;
+    tx.prepare_cached("UPDATE messages SET preview = ?2, fts_hash = ?3 WHERE id = ?1")?
+        .execute(params![id.0, preview, hash])?;
+    if hash != old_hash {
+        tx.prepare_cached("DELETE FROM message_fts WHERE rowid = ?1")?.execute([id.0])?;
+        tx.prepare_cached(
+            "INSERT INTO message_fts (rowid, subject, sender, recipients, body, attachments)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?
+        .execute(params![id.0, subject, index.sender, index.recipients, body.text, index.files])?;
+    }
+    // The Files index holds name, sender and subject: rebuilt from what is
+    // stored, so both indexes are consistent with the rewrite.
+    for (row, name) in &files {
+        tx.prepare_cached("DELETE FROM attachment_fts WHERE rowid = ?1")?.execute([row])?;
+        tx.prepare_cached("INSERT INTO attachment_fts (rowid, name, sender, subject) VALUES (?1, ?2, ?3, ?4)")?
+            .execute(params![row, name.as_deref().unwrap_or(""), index.sender, subject])?;
+    }
+    Ok(true)
+}
+
 /// The searchable text of a message beyond subject and body.
 struct IndexText<'a> {
     subject: &'a str,
@@ -420,18 +551,27 @@ struct IndexText<'a> {
 
 impl<'a> IndexText<'a> {
     fn new(m: &'a FetchedMessage, body: &'a str, files: &[&str]) -> Self {
-        let recipients = {
-            let mut s = addresses_text(m.to.iter().chain(&m.cc));
-            if let Some(d) = &m.delivered_to {
-                s.push(' ');
-                s.push_str(d);
-            }
-            s
-        };
+        Self::parts(&m.subject, body, &m.from, &m.to, &m.cc, m.delivered_to.as_deref(), files)
+    }
+
+    fn parts(
+        subject: &'a str,
+        body: &'a str,
+        from: &[Address],
+        to: &[Address],
+        cc: &[Address],
+        delivered_to: Option<&str>,
+        files: &[&str],
+    ) -> Self {
+        let mut recipients = addresses_text(to.iter().chain(cc));
+        if let Some(d) = delivered_to {
+            recipients.push(' ');
+            recipients.push_str(d);
+        }
         IndexText {
-            subject: &m.subject,
+            subject,
             body,
-            sender: addresses_text(&m.from),
+            sender: addresses_text(from),
             recipients,
             files: files.join(" "),
         }

@@ -4,6 +4,7 @@
 
 mod bench;
 mod out;
+mod scratch;
 
 use std::io::{BufWriter, IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -32,6 +33,8 @@ Mail
   sync [--verify]       send queued actions, then fetch what changed; with
                         --verify also compare everything with the server
   flush                 send queued actions only
+  reconvert             rebuild every message's readable text from its
+                        stored originals with this build's converter
   list [inbox|junk|kept] [-n N]
   show <id>             headers, readable text, numbered links
   dismiss <id>...       out of the inbox, kept forever (archive)
@@ -48,7 +51,8 @@ Measurement
                         doormat-text's eval harness
 
 Actions apply at once locally and reach the server at the next sync or
-flush. The database is ~/Library/Application Support/Doormat/doormat.db
+flush. Sync, flush, reconvert and account changes wait while another sync
+runs on the database (Ctrl-C or --no-wait to give up). The database is ~/Library/Application Support/Doormat/doormat.db
 unless --db or DOORMAT_DB says otherwise. Passwords live in the default
 keychain (service \"doormat\", account = the address); DOORMAT_KEYCHAIN
 names another keychain file.";
@@ -168,7 +172,7 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(f) => {
-            eprintln!("doormat: {}", f.message);
+            eprintln!("doormat: {}", out::line(&f.message));
             if f.usage {
                 eprintln!("Run `doormat --help` for usage.");
                 ExitCode::from(2)
@@ -194,15 +198,38 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
             println!("{USAGE}");
             Ok(())
         }
-        "account" => account(args, &open()?),
+        "account" => {
+            let wait = !args.flag("--no-wait");
+            account(args, &open()?, wait)
+        }
         "sync" => {
             let verify = args.flag("--verify");
+            let wait = !args.flag("--no-wait");
             args.done()?;
-            sync(&open()?, verify)
+            sync(&open()?, verify, wait)
         }
         "flush" => {
+            let wait = !args.flag("--no-wait");
             args.done()?;
-            report_outcomes(&open()?.flush()?, "flush")
+            let core = open()?;
+            report_outcomes(&waiting(wait, || core.flush())?, "flush")
+        }
+        "reconvert" => {
+            let wait = !args.flag("--no-wait");
+            args.done()?;
+            let core = open()?;
+            let r = waiting(wait, || core.reconvert())?;
+            println!(
+                "reconverted {} messages with converter version {}: {} changed in {:.2} s",
+                r.examined,
+                r.version,
+                r.changed,
+                r.duration.as_secs_f64()
+            );
+            if r.need_refetch > 0 {
+                println!("{} messages have no stored originals and need a refetch to be rebuilt", r.need_refetch);
+            }
+            Ok(())
         }
         "list" => {
             let n = args.number("-n", 50)?;
@@ -230,10 +257,8 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
                 _ => UserAction::MarkUnseen,
             };
             let ids = args.ids()?;
-            let core = open()?;
-            for id in &ids {
-                core.apply(*id, action)?;
-            }
+            // All or none: one transaction, refused whole if any id is unknown.
+            open()?.apply_all(&ids, action)?;
             let what = match action {
                 UserAction::Dismiss => "dismissed",
                 UserAction::Trash => "moved to Trash",
@@ -244,7 +269,8 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
                 UserAction::MarkUnseen => "marked unread",
             };
             let list: Vec<String> = ids.iter().map(i64::to_string).collect();
-            println!("{} {what}; the server hears of it at the next sync", list.join(", "));
+            let noun = if ids.len() == 1 { "message" } else { "messages" };
+            println!("{noun} {} {what}; the server hears of it at the next sync", list.join(", "));
             Ok(())
         }
         "search" => {
@@ -282,6 +308,29 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
     }
 }
 
+/// Runs a call that needs the single-syncer lock. If another sync holds it
+/// (the app, or another terminal), says so once and tries again every
+/// quarter second until it is free; Ctrl-C gives up, and so does `wait`
+/// false (`--no-wait`).
+fn waiting<T>(wait: bool, mut call: impl FnMut() -> doormat_core::CoreResult<T>) -> Res<T> {
+    let mut told = false;
+    loop {
+        match call() {
+            Err(doormat_core::CoreError::Busy) if wait => {
+                if !told {
+                    eprintln!("another sync is running on this database; waiting for it (Ctrl-C to give up)");
+                    told = true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+            Err(doormat_core::CoreError::Busy) => {
+                return Err(Fail::from("another sync is running on this database; try again later"));
+            }
+            other => return other.map_err(Fail::from),
+        }
+    }
+}
+
 fn read_password(address: &str) -> Res<Secret> {
     let mut password = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(format!("Password for {address}: "))?
@@ -304,7 +353,7 @@ fn read_password(address: &str) -> Res<Secret> {
     Ok(Secret::new(password))
 }
 
-fn account(args: &mut Args, core: &Doormat) -> Res {
+fn account(args: &mut Args, core: &Doormat, wait: bool) -> Res {
     match args.next().as_deref() {
         Some("add") => {
             let address = args.value("--address")?.ok_or_else(|| usage("account add needs --address"))?;
@@ -316,17 +365,15 @@ fn account(args: &mut Args, core: &Doormat) -> Res {
             } else {
                 SecretSource::New(read_password(&address)?)
             };
-            let info = core.add_account(
-                AccountSetup {
-                    kind: AccountKind::Jmap,
-                    address,
-                    server_url: url,
-                },
-                secret,
-            )?;
+            let setup = AccountSetup {
+                kind: AccountKind::Jmap,
+                address,
+                server_url: url,
+            };
+            let info = waiting(wait, || core.add_account(setup.clone(), secret.clone()))?;
             println!(
                 "added account {} ({}); run `doormat sync` to fetch its mail",
-                info.id, info.address
+                info.id, out::line(&info.address)
             );
             Ok(())
         }
@@ -355,8 +402,8 @@ fn account(args: &mut Args, core: &Doormat) -> Res {
                     "{:>3}  {:<5} {}  {}  ({})",
                     a.id,
                     a.kind.as_str(),
-                    a.address,
-                    a.server_url.as_deref().unwrap_or("-"),
+                    out::line(&a.address),
+                    out::line(a.server_url.as_deref().unwrap_or("-")),
                     notes.join(", ")
                 );
             }
@@ -369,7 +416,7 @@ fn account(args: &mut Args, core: &Doormat) -> Res {
                 .and_then(|s| s.parse().ok())
                 .ok_or_else(|| usage("account remove needs an account id"))?;
             args.done()?;
-            core.remove_account(id, forget)?;
+            waiting(wait, || core.remove_account(id, forget))?;
             println!("removed account {id} and its local mail{}", if forget { " and password" } else { "" });
             Ok(())
         }
@@ -406,11 +453,11 @@ fn report_outcomes(outcomes: &[SyncOutcome], what: &str) -> Res {
     let mut failed = false;
     for o in outcomes {
         match &o.result {
-            Ok(r) => println!("{}: {}", o.address, pass_line(r)),
+            Ok(r) => println!("{}: {}", out::line(&o.address), out::line(&pass_line(r))),
             Err(e) => {
                 failed = true;
                 let hint = if e.needs_attention { " (needs your attention: check the password or the URL)" } else { "" };
-                eprintln!("{}: {what} failed: {}{hint}", o.address, e.message);
+                eprintln!("{}: {what} failed: {}{hint}", out::line(&o.address), out::line(&e.message));
             }
         }
     }
@@ -424,13 +471,13 @@ fn report_outcomes(outcomes: &[SyncOutcome], what: &str) -> Res {
     }
 }
 
-fn sync(core: &Doormat, verify: bool) -> Res {
+fn sync(core: &Doormat, verify: bool, wait: bool) -> Res {
     if core.accounts()?.is_empty() {
         return Err(usage("no accounts yet; add one with `doormat account add`"));
     }
-    let outcome = report_outcomes(&core.sync()?, "sync");
+    let outcome = report_outcomes(&waiting(wait, || core.sync())?, "sync");
     if verify {
-        for v in core.verify()? {
+        for v in waiting(wait, || core.verify())? {
             match v.result {
                 Ok(r) => println!(
                     "{}: verify: server {}, local {}; fetched {} missing, removed {} extra, {} confirmed by id, {} kept for a queued action{} in {:.2} s",
@@ -444,7 +491,7 @@ fn sync(core: &Doormat, verify: bool) -> Res {
                     if r.unfetched > 0 { format!(", {} not fetchable", r.unfetched) } else { String::new() },
                     r.duration.as_secs_f64()
                 ),
-                Err(e) => eprintln!("{}: verify failed: {}", v.address, e.message),
+                Err(e) => eprintln!("{}: verify failed: {}", out::line(&v.address), out::line(&e.message)),
             }
         }
     }
@@ -549,7 +596,7 @@ fn show(core: &Doormat, ids: &[i64]) -> Res {
             writeln!(w, "Reply-To: {}", names(&m.reply_to))?;
         }
         writeln!(w, "Date:     {}", out::long_date(m.sent_at.unwrap_or(m.summary.received_at)))?;
-        writeln!(w, "Subject:  {}", m.summary.subject)?;
+        writeln!(w, "Subject:  {}", out::line(&m.summary.subject))?;
         let mut state = vec![out::location(m.summary.location).to_owned()];
         if m.summary.kept {
             state.push("kept".into());
@@ -561,14 +608,14 @@ fn show(core: &Doormat, ids: &[i64]) -> Res {
             .delivered_to
             .as_deref()
             .filter(|d| *d != m.account_address)
-            .map(|d| format!(", to {d}"))
+            .map(|d| format!(", to {}", out::line(d)))
             .unwrap_or_default();
-        writeln!(w, "Account:  {}{delivered} · {}", m.account_address, state.join(" · "))?;
+        writeln!(w, "Account:  {}{delivered} · {}", out::line(&m.account_address), state.join(" · "))?;
         let files: Vec<String> = m
             .files
             .iter()
             .filter(|f| !f.inline)
-            .map(|f| format!("{} ({})", f.name.as_deref().unwrap_or("(unnamed)"), out::size(f.size)))
+            .map(|f| format!("{} ({})", f.name.as_deref().map_or_else(|| "(unnamed)".to_owned(), out::line), out::size(f.size)))
             .collect();
         if !files.is_empty() {
             writeln!(w, "Files:    {}", files.join(", "))?;
@@ -577,16 +624,16 @@ fn show(core: &Doormat, ids: &[i64]) -> Res {
             writeln!(w, "Unsubscribe: offered by the sender")?;
         }
         if let (doormat_core::Location::Junk, Some(r)) = (m.summary.location, &m.spam_report) {
-            writeln!(w, "Spam report: {}", out::cut(r.trim(), 300))?;
+            writeln!(w, "Spam report: {}", out::cut(&out::line(r.trim()), 300))?;
         }
         let (text, urls) = numbered_links(&m.text, &m.links);
         writeln!(w)?;
-        writeln!(w, "{}", text.trim_end())?;
+        writeln!(w, "{}", out::safe(text.trim_end(), out::Lines::Keep))?;
         if !urls.is_empty() {
             writeln!(w, "\nLinks:")?;
             let nw = urls.len().to_string().len();
             for (n, u) in urls.iter().enumerate() {
-                writeln!(w, "  [{:>nw$}] {u}", n + 1)?;
+                writeln!(w, "  [{:>nw$}] {}", n + 1, out::line(u))?;
             }
         }
     }

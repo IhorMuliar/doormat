@@ -21,6 +21,9 @@ use crate::{Result, StoreError};
 ///   gives all three spellings the same tokens.
 pub(crate) const TOKENIZE: &str = "unicode61 remove_diacritics 2 separators 'ʼ'";
 
+/// The extra separators in [`TOKENIZE`]; the query builder must agree.
+pub(crate) const SEPARATORS: &str = "ʼ";
+
 /// Prefix lengths with their own index. The benchmark (`examples/bench`)
 /// measured, at 250,000 messages: without a prefix index a common 2-letter
 /// prefix takes 50 ms p50 and 1 letter 240 ms; with `'1 2 3'` every 1 to 3
@@ -32,7 +35,7 @@ pub(crate) const PREFIX: &str = "1 2 3";
 pub(crate) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// The migrations, in order. Never edit one that has shipped; append.
-const MIGRATIONS: &[&str] = &[V1, V2];
+const MIGRATIONS: &[&str] = &[V1, V2, V3];
 
 /// Version 1. (Its accounts and message details gained columns in version
 /// 2.)
@@ -213,23 +216,78 @@ CREATE TABLE settings (
 ) WITHOUT ROWID;
 "#;
 
+/// Version 3: account ids are never reused, and every account carries a
+/// write generation.
+///
+/// - `accounts.id` becomes `AUTOINCREMENT`, so an id once removed never
+///   names another account (anything that cached "account 3" cannot end up
+///   acting on a different account). SQLite cannot add `AUTOINCREMENT` to an
+///   existing column, so the table is rebuilt with its rows and ids; the
+///   other tables refer to it by name and keep working. `migrate` runs this
+///   with foreign keys off, as SQLite's table-rebuild procedure requires.
+/// - `accounts.sync_gen` counts the account's sync writes (pages, mailbox
+///   lists, relistings, repairs). A sync step reads it before fetching from
+///   the server and writes its snapshot only if it is unchanged, so a
+///   snapshot can never overwrite state another writer stored after it was
+///   fetched.
+/// - Unnamed attachments that are not inline images join the Files index
+///   (by sender and subject), as new syncs now index them.
+const V3: &str = r#"
+CREATE TABLE accounts_v3 (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT NOT NULL,
+    address     TEXT NOT NULL,
+    cursor      TEXT,
+    server_url  TEXT,
+    relisting   INTEGER NOT NULL DEFAULT 0,
+    sync_gen    INTEGER NOT NULL DEFAULT 0
+);
+INSERT INTO accounts_v3 (id, kind, address, cursor, server_url, relisting)
+    SELECT id, kind, address, cursor, server_url, relisting FROM accounts;
+DROP TABLE accounts;
+ALTER TABLE accounts_v3 RENAME TO accounts;
+
+-- Unnamed non-inline attachments were left out of the Files index before;
+-- index them by sender and subject.
+INSERT INTO attachment_fts (rowid, name, sender, subject)
+    SELECT a.id, '', coalesce(m.sender_name, '') || ' ' || coalesce(m.sender_email, ''), m.subject
+    FROM attachments a JOIN messages m ON m.id = a.message_id
+    WHERE a.inline = 0 AND a.name IS NULL;
+"#;
+
 /// Brings the schema up to [`VERSION`].
+///
+/// Each step runs in an immediate (write-locked) transaction that reads the
+/// version again after taking the lock, so two processes opening an old
+/// file at once never run the same step twice: the second one waits, then
+/// sees the step done. The caller runs this with foreign keys off (see
+/// [`V3`]).
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
-    let found: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if found > VERSION {
-        return Err(StoreError::TooNew {
-            found,
-            supported: VERSION,
-        });
+    let version = |c: &Connection| -> Result<i64> { Ok(c.query_row("PRAGMA user_version", [], |r| r.get(0))?) };
+    // Fast path without a write lock: the file is current.
+    if version(conn)? == VERSION {
+        return Ok(());
     }
-    for (index, sql) in MIGRATIONS.iter().enumerate().skip(found as usize) {
-        let sql = sql.replace("{TOKENIZE}", TOKENIZE).replace("{PREFIX}", PREFIX);
+    loop {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found = version(&tx)?;
+        if found > VERSION {
+            return Err(StoreError::TooNew {
+                found,
+                supported: VERSION,
+            });
+        }
+        if found == VERSION {
+            tx.commit()?;
+            return Ok(());
+        }
+        let sql = MIGRATIONS[found as usize]
+            .replace("{TOKENIZE}", TOKENIZE)
+            .replace("{PREFIX}", PREFIX);
         tx.execute_batch(&sql)?;
-        tx.pragma_update(None, "user_version", index as i64 + 1)?;
+        tx.pragma_update(None, "user_version", found + 1)?;
         tx.commit()?;
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -256,5 +314,42 @@ mod tests {
             })
             .unwrap();
         assert_eq!((cursor.as_str(), url, relisting), ("c1", None, 0));
+
+        // The rebuilt table still anchors the cascades, and ids are not reused.
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute("INSERT INTO mailboxes (account_id, remote_id, name, role) VALUES (1, 'm', 'm', 2)", [])
+            .unwrap();
+        conn.execute("DELETE FROM accounts WHERE id = 1", []).unwrap();
+        let left: i64 = conn.query_row("SELECT count(*) FROM mailboxes", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        conn.execute("INSERT INTO accounts (kind, address) VALUES ('jmap', 'c@d')", []).unwrap();
+        assert_eq!(conn.last_insert_rowid(), 2);
+    }
+
+    /// Several processes opening an old file at the same moment: every one
+    /// succeeds and each step ran once.
+    #[test]
+    fn concurrent_opens_of_an_old_file_migrate_it_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0)).unwrap();
+            let v1 = V1.replace("{TOKENIZE}", TOKENIZE).replace("{PREFIX}", PREFIX);
+            conn.execute_batch(&v1).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+        }
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || crate::Store::open(&path).map(|_| ()))
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
+        let conn = Connection::open(&path).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, VERSION);
     }
 }

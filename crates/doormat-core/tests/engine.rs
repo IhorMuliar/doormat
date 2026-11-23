@@ -29,7 +29,13 @@ enum Fault {
     Fail(fn() -> BackendError),
     /// Never completes, as if the process died while waiting.
     Hang,
+    /// Does the work (an `apply` reaches the server), then never answers:
+    /// a crash between the server's confirmation and the queue update.
+    HangAfter,
 }
+
+/// Code run inside a backend call, e.g. another writer acting meanwhile.
+type Hook = Box<dyn FnMut() + Send>;
 
 #[derive(Default)]
 struct Server {
@@ -41,6 +47,10 @@ struct Server {
     generation: u32,
     /// Fetching these fails with a protocol error.
     unfetchable: HashSet<RemoteId>,
+    /// Left out of full listings (a server quirk) though they exist.
+    hidden: HashSet<RemoteId>,
+    /// Applying an action to these never gets an answer.
+    timeouts: HashSet<RemoteId>,
     next_id: u64,
 }
 
@@ -53,6 +63,9 @@ struct Fake {
     /// Every id passed to `fetch`, across calls.
     fetched: Mutex<Vec<RemoteId>>,
     applied: Mutex<Vec<(RemoteId, Action)>>,
+    /// Run at the start of every `apply` / `fetch`.
+    apply_hook: Mutex<Option<Hook>>,
+    fetch_hook: Mutex<Option<Hook>>,
 }
 
 const INBOX: &str = "mb-inbox";
@@ -142,7 +155,27 @@ impl Fake {
         self.calls.lock().unwrap().get(&method).copied().unwrap_or(0)
     }
 
-    async fn enter(&self, method: Method) -> BackendResult<()> {
+    fn on_apply(&self, hook: impl FnMut() + Send + 'static) {
+        *self.apply_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn on_fetch(&self, hook: impl FnMut() + Send + 'static) {
+        *self.fetch_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
+    fn run_hook(slot: &Mutex<Option<Hook>>) {
+        let taken = slot.lock().unwrap().take();
+        if let Some(mut hook) = taken {
+            hook();
+            let mut slot = slot.lock().unwrap();
+            if slot.is_none() {
+                *slot = Some(hook);
+            }
+        }
+    }
+
+    /// Returns whether the call should hang after doing its work.
+    async fn enter(&self, method: Method) -> BackendResult<bool> {
         let n = {
             let mut calls = self.calls.lock().unwrap();
             let n = calls.entry(method).or_default();
@@ -151,9 +184,10 @@ impl Fake {
         };
         let fault = self.faults.lock().unwrap().remove(&(method, n));
         match fault {
-            None => Ok(()),
+            None => Ok(false),
             Some(Fault::Fail(e)) => Err(e()),
             Some(Fault::Hang) => std::future::pending().await,
+            Some(Fault::HangAfter) => Ok(true),
         }
     }
 }
@@ -207,6 +241,7 @@ impl Backend for Fake {
 
     async fn fetch(&self, ids: &[RemoteId]) -> BackendResult<Vec<FetchedMessage>> {
         self.enter(Method::Fetch).await?;
+        Fake::run_hook(&self.fetch_hook);
         let s = self.lock();
         if ids.iter().any(|id| s.unfetchable.contains(id)) {
             return Err(BackendError::Protocol("body truncated".into()));
@@ -216,7 +251,21 @@ impl Backend for Fake {
     }
 
     async fn apply(&self, id: &RemoteId, action: &Action) -> BackendResult<()> {
-        self.enter(Method::Apply).await?;
+        let hang_after = self.enter(Method::Apply).await?;
+        Fake::run_hook(&self.apply_hook);
+        if self.lock().timeouts.contains(id) {
+            return Err(BackendError::Network("timed out".into()));
+        }
+        self.apply_now(id, action)?;
+        if hang_after {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
+    }
+}
+
+impl Fake {
+    fn apply_now(&self, id: &RemoteId, action: &Action) -> BackendResult<()> {
         let mut s = self.lock();
         let m = s
             .messages
@@ -236,7 +285,7 @@ impl Backend for Fake {
 }
 
 fn list_page(s: &Server, offset: usize, at: usize, page: usize) -> Changes {
-    let mut all: Vec<&FetchedMessage> = s.messages.values().collect();
+    let mut all: Vec<&FetchedMessage> = s.messages.values().filter(|m| !s.hidden.contains(&m.remote_id)).collect();
     all.sort_by(|a, b| b.received_at.cmp(&a.received_at).then(b.remote_id.cmp(&a.remote_id)));
     let ids: Vec<RemoteId> = all.iter().skip(offset).take(page).map(|m| m.remote_id.clone()).collect();
     if ids.len() < page {
@@ -276,6 +325,16 @@ fn options() -> SyncOptions {
         clock,
         ..SyncOptions::default()
     }
+}
+
+/// A store in a file, so a second connection (the window, or another
+/// writer) can act on it while a pass runs.
+fn setup_file() -> (tempfile::TempDir, std::path::PathBuf, Store, AccountId) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d.db");
+    let mut store = Store::open(&path).unwrap();
+    let a = store.add_account(AccountKind::Jmap, "me@example.com", None).unwrap();
+    (dir, path, store, a)
 }
 
 fn setup() -> (Store, AccountId) {
@@ -425,10 +484,10 @@ async fn network_error_on_an_action_reschedules_it_with_backoff() {
     store.apply_action(local(&store, a, &ids[0]), &Action::Dismiss).unwrap();
     fake.fault(Method::Apply, 1, Fault::Fail(|| BackendError::Network("timeout".into())));
 
-    assert!(matches!(
-        pass(&mut store, a, &fake).await,
-        Err(SyncError::Backend(BackendError::Network(_)))
-    ));
+    // One unanswered action is deferred; the pass goes on.
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!((r.actions_sent, r.actions_deferred), (0, 1));
+    assert!(!r.is_clean());
     let op = &store.pending_operations().unwrap()[0];
     assert_eq!(op.attempts, 1);
     assert_eq!(op.not_before, clock() + 30);
@@ -630,4 +689,269 @@ async fn a_local_action_survives_a_pull_that_runs_before_it_is_sent() {
     assert_eq!(fake.mailbox_of(&ids[1]), [ARCHIVE]);
     assert_eq!(store.count(ListKind::Inbox).unwrap(), 1);
     assert_eq!(store.pending_operation_count().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_newer_action_queued_while_one_is_being_sent_stays_queued_and_goes_next() {
+    let fake = Fake::new(10);
+    let ids = fake.deliver(1);
+    let (_dir, path, mut store, a) = setup_file();
+    pass(&mut store, a, &fake).await.unwrap();
+    let m = local(&store, a, &ids[0]);
+    store.apply_action(m, &Action::Trash).unwrap();
+
+    // While Trash is on the wire, the owner restores the message from the
+    // window (another connection). Restore's own send then goes unanswered.
+    let window_path = path.clone();
+    let mut once = Some(());
+    fake.on_apply(move || {
+        if once.take().is_some() {
+            let mut window = Store::open(&window_path).unwrap();
+            window.apply_action(m, &Action::Restore).unwrap();
+        }
+    });
+    fake.fault(Method::Apply, 2, Fault::Fail(|| BackendError::Network("timeout".into())));
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!((r.actions_sent, r.actions_deferred), (1, 1));
+    assert_eq!(fake.mailbox_of(&ids[0]), [TRASH], "Trash reached the server");
+    let queued = store.pending_operations().unwrap();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].action, Action::Restore, "completing Trash left Restore queued");
+    assert_eq!(store.message(m).unwrap().unwrap().role, Some(Role::Inbox), "the screen shows the restore");
+
+    advance(31);
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!(r.actions_sent, 1);
+    assert_eq!(fake.mailbox_of(&ids[0]), [INBOX]);
+    assert_eq!(store.pending_operation_count().unwrap(), 0);
+    assert_eq!(store.count(ListKind::Inbox).unwrap(), 1);
+}
+
+#[tokio::test]
+async fn not_found_for_a_spared_message_removes_it_once_a_fetch_confirms() {
+    let fake = Fake::new(4);
+    let ids = fake.deliver(6);
+    let (mut store, a) = setup();
+    pass(&mut store, a, &fake).await.unwrap();
+    // Gone on the server without a trace; an action for it is queued and
+    // not due, so the relisting spares the local row.
+    fake.destroy(&ids[1], false);
+    let op = store.apply_action(local(&store, a, &ids[1]), &Action::Dismiss).unwrap();
+    store.fail_operation(op, "later", Some(clock() + 100)).unwrap();
+    fake.expire_cursors();
+    pass(&mut store, a, &fake).await.unwrap();
+    assert!(store.find_message(a, &ids[1]).unwrap().is_some(), "spared for its action");
+
+    advance(101);
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!((r.actions_gone, r.removed), (1, 1));
+    assert!(store.find_message(a, &ids[1]).unwrap().is_none(), "no phantom left");
+    assert_eq!(store.pending_operation_count().unwrap(), 0);
+    assert_eq!(local_ids(&store, a), fake.ids());
+}
+
+#[tokio::test]
+async fn not_found_for_a_message_the_server_still_returns_is_retried_not_dropped() {
+    let fake = Fake::new(10);
+    let ids = fake.deliver(1);
+    let (mut store, a) = setup();
+    pass(&mut store, a, &fake).await.unwrap();
+    store.apply_action(local(&store, a, &ids[0]), &Action::Dismiss).unwrap();
+    fake.fault(Method::Apply, 1, Fault::Fail(|| BackendError::NotFound("m0001".into())));
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!((r.actions_gone, r.actions_deferred), (0, 1));
+    assert!(store.find_message(a, &ids[0]).unwrap().is_some());
+    assert_eq!(store.pending_operation_count().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn a_relisting_confirmation_that_fails_is_kept_for_retry_and_not_clean() {
+    let fake = Fake::new(4);
+    let ids = fake.deliver(6);
+    let (mut store, a) = setup();
+    pass(&mut store, a, &fake).await.unwrap();
+    // The server leaves one message out of listings and cannot deliver it.
+    fake.lock().hidden.insert(ids[2].clone());
+    fake.lock().unfetchable.insert(ids[2].clone());
+    fake.expire_cursors();
+
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert!(r.relisted);
+    assert_eq!((r.removed, r.unconfirmed), (0, 1));
+    assert!(!r.is_clean());
+    assert!(store.find_message(a, &ids[2]).unwrap().is_some(), "not removed");
+    assert_eq!(store.unfetched(a).unwrap()[0].0, ids[2]);
+
+    // Fetchable again: the retry confirms it and the record goes.
+    fake.lock().unfetchable.clear();
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert!(r.is_clean());
+    assert!(store.unfetched(a).unwrap().is_empty());
+
+    // Unconfirmed again, then really gone: the retry removes it.
+    fake.lock().unfetchable.insert(ids[2].clone());
+    fake.expire_cursors();
+    pass(&mut store, a, &fake).await.unwrap();
+    fake.lock().unfetchable.clear();
+    fake.destroy(&ids[2], false);
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!(r.removed, 1);
+    assert!(store.find_message(a, &ids[2]).unwrap().is_none());
+    assert!(store.unfetched(a).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_verify_confirmation_that_fails_is_unconfirmed_not_confirmed() {
+    let fake = Fake::new(4);
+    let ids = fake.deliver(5);
+    let (mut store, a) = setup();
+    pass(&mut store, a, &fake).await.unwrap();
+    fake.lock().hidden.insert(ids[0].clone());
+    fake.lock().unfetchable.insert(ids[0].clone());
+    let opts = options();
+    let r = AccountSync::new(&mut store, a, &fake, &opts).verify().await.unwrap();
+    assert_eq!((r.confirmed, r.removed, r.unconfirmed), (0, 0, 1));
+    assert!(!r.is_clean());
+    assert!(store.find_message(a, &ids[0]).unwrap().is_some());
+    assert_eq!(store.unfetched(a).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_action_that_keeps_timing_out_does_not_hold_back_other_messages() {
+    let fake = Fake::new(10);
+    let ids = fake.deliver(3);
+    let (mut store, a) = setup();
+    pass(&mut store, a, &fake).await.unwrap();
+    fake.lock().timeouts.insert(ids[0].clone());
+    store.apply_action(local(&store, a, &ids[0]), &Action::Dismiss).unwrap();
+    store.apply_action(local(&store, a, &ids[1]), &Action::Dismiss).unwrap();
+    store.apply_action(local(&store, a, &ids[0]), &Action::SetFlagged(true)).unwrap();
+    store.apply_action(local(&store, a, &ids[2]), &Action::Dismiss).unwrap();
+
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!((r.actions_sent, r.actions_deferred), (2, 1));
+    assert_eq!(fake.mailbox_of(&ids[1]), [ARCHIVE]);
+    assert_eq!(fake.mailbox_of(&ids[2]), [ARCHIVE]);
+    // The timed-out message's other action waits for the next push untried.
+    let left = store.pending_operations().unwrap();
+    assert_eq!(left.len(), 2);
+    assert!(left.iter().all(|o| o.remote_id == ids[0]));
+    assert_eq!(left.iter().find(|o| o.action == Action::SetFlagged(true)).unwrap().attempts, 0);
+
+    // Two different messages unanswered in a row: the server is out of
+    // reach and the push stops.
+    fake.lock().timeouts.insert(ids[1].clone());
+    store.apply_action(local(&store, a, &ids[1]), &Action::Restore).unwrap();
+    advance(3600);
+    assert!(matches!(
+        pass(&mut store, a, &fake).await,
+        Err(SyncError::Backend(BackendError::Network(_)))
+    ));
+}
+
+#[tokio::test]
+async fn backoff_counts_from_the_moment_the_attempt_failed() {
+    let fake = Fake::new(10);
+    let ids = fake.deliver(1);
+    let (mut store, a) = setup();
+    pass(&mut store, a, &fake).await.unwrap();
+    store.apply_action(local(&store, a, &ids[0]), &Action::Dismiss).unwrap();
+    fake.lock().timeouts.insert(ids[0].clone());
+    // The attempt takes 100 seconds before it fails.
+    fake.on_apply(|| advance(100));
+    let before = clock();
+    pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!(store.pending_operations().unwrap()[0].not_before, before + 100 + 30);
+}
+
+#[tokio::test]
+async fn a_failing_retry_of_old_unfetched_mail_does_not_block_new_mail() {
+    let fake = Fake::new(10);
+    let ids = fake.deliver(2);
+    fake.lock().unfetchable.insert(ids[0].clone());
+    let (mut store, a) = setup();
+    pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!(store.unfetched(a).unwrap().len(), 1);
+
+    fake.deliver(3);
+    // The pull's fetch is call n+1; the retry's (after it) fails outright.
+    let n = fake.calls(Method::Fetch);
+    fake.fault(Method::Fetch, n + 2, Fault::Fail(|| BackendError::Network("reset".into())));
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!(r.added, 3, "new mail first");
+    assert!(r.retry_error.is_some());
+    assert!(!r.is_clean());
+    assert_eq!(store.unfetched(a).unwrap().len(), 1, "still recorded");
+}
+
+#[tokio::test]
+async fn a_crash_after_the_server_confirmed_an_action_replays_it_harmlessly() {
+    let fake = Fake::new(10);
+    let ids = fake.deliver(2);
+    let (mut store, a) = setup();
+    pass(&mut store, a, &fake).await.unwrap();
+    store.apply_action(local(&store, a, &ids[0]), &Action::Trash).unwrap();
+    store.apply_action(local(&store, a, &ids[1]), &Action::SetFlagged(true)).unwrap();
+
+    // The server applies Trash, then the process dies before the queue
+    // row is removed.
+    fake.fault(Method::Apply, 1, Fault::HangAfter);
+    let opts = options();
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(200),
+        AccountSync::new(&mut store, a, &fake, &opts).pass(),
+    )
+    .await;
+    assert!(dropped.is_err());
+    assert_eq!(fake.mailbox_of(&ids[0]), [TRASH]);
+    assert_eq!(store.pending_operation_count().unwrap(), 2, "both still queued");
+
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!(r.actions_sent, 2);
+    let applied = fake.applied.lock().unwrap().clone();
+    assert_eq!(applied.iter().filter(|(id, act)| id == &ids[0] && *act == Action::Trash).count(), 2);
+    assert_eq!(fake.mailbox_of(&ids[0]), [TRASH], "sent twice, same end state");
+    assert_eq!(store.pending_operation_count().unwrap(), 0);
+    let m = store.message(local(&store, a, &ids[0])).unwrap().unwrap();
+    assert_eq!(m.role, Some(Role::Trash));
+    assert!(store.message(local(&store, a, &ids[1])).unwrap().unwrap().flagged);
+}
+
+#[tokio::test]
+async fn a_page_written_by_someone_else_meanwhile_is_dropped_and_pulled_again() {
+    let fake = Fake::new(10);
+    fake.deliver(3);
+    let (_dir, path, mut store, a) = setup_file();
+    // While the first page is being fetched, another writer commits a sync
+    // write for the account (as a second syncer would).
+    let other_path = path.clone();
+    let mut once = Some(());
+    fake.on_fetch(move || {
+        if once.take().is_some() {
+            let mut other = Store::open(&other_path).unwrap();
+            other.set_cursor(a, Some(&Cursor("someone-else".into()))).unwrap();
+            let batch = other.begin_sync(a).unwrap();
+            batch.commit().unwrap();
+        }
+    });
+    // Someone else's cursor is unusable to this backend: the restarted pull
+    // must start from it (and so relist), never commit the stale page.
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert!(r.relisted);
+    assert_eq!(local_ids(&store, a), fake.ids());
+    assert_eq!(fake.fetched.lock().unwrap().len(), 6, "the first page was fetched again");
+}
+
+#[tokio::test]
+async fn a_writer_that_never_stops_makes_the_step_give_up_instead_of_overwriting() {
+    let fake = Fake::new(10);
+    fake.deliver(2);
+    let (_dir, path, mut store, a) = setup_file();
+    let other_path = path.clone();
+    fake.on_fetch(move || {
+        let mut other = Store::open(&other_path).unwrap();
+        other.begin_sync(a).unwrap().commit().unwrap();
+    });
+    assert!(matches!(pass(&mut store, a, &fake).await, Err(SyncError::Concurrent)));
+    assert!(store.remote_ids(a).unwrap().is_empty(), "nothing stale was written");
 }

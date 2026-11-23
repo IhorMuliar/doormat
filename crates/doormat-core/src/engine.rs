@@ -1,7 +1,7 @@
 //! The sync engine: moves one account's mail between a [`Backend`] and the
 //! [`Store`].
 //!
-//! A pass ([`AccountSync::pass`]) runs three steps in order:
+//! A pass ([`AccountSync::pass`]) runs four steps in order:
 //!
 //! 1. **Push**: send queued local actions. Done first so the pull that
 //!    follows reads a server that already has them.
@@ -9,6 +9,19 @@
 //!    decide which list a message is in).
 //! 3. **Pull**: follow the change feed from the stored cursor until the
 //!    server has nothing more.
+//! 4. **Retry**: fetch messages earlier passes could not fetch. Last, so a
+//!    message that keeps failing never delays new mail, and its failure
+//!    does not fail the pass.
+//!
+//! # One syncer per database
+//!
+//! The engine assumes it is the only writer of server state for the
+//! account; the facade guarantees it with a lock file shared by every
+//! process. As a second line of defence every write of fetched data checks
+//! the account's write generation (`Store::sync_generation`), and every page
+//! the cursor it was pulled from: if anything else wrote meanwhile, the
+//! fetched data is discarded and fetched again, never written over newer
+//! state.
 //!
 //! # Why a crash cannot lose mail or an action
 //!
@@ -19,18 +32,22 @@
 //!   it never re-reads a committed page. No transaction is ever open across
 //!   an `.await`, so the window's own writes (a dismiss) are never blocked
 //!   behind network I/O.
-//! - An action leaves the queue only when the server confirmed it (or
-//!   reported the message gone). A crash between the server's answer and
-//!   the queue update sends it again, which `Backend::apply` makes safe.
+//! - An action leaves the queue only when the server confirmed it (or the
+//!   server reported the message gone and a fetch by id confirmed it). A
+//!   crash between the server's answer and the queue update sends it again,
+//!   which `Backend::apply` makes safe. Completing an action clears only that
+//!   action: one the owner queued for the same message meanwhile is sent
+//!   after it.
 //! - An action queued while a page is in flight is re-applied by the store
 //!   on top of that page's upsert, so the screen never reverts.
-//! - A listed message that cannot be fetched in a usable form is recorded
-//!   in the page's transaction and retried on every pass (see
-//!   `Store::unfetched`), instead of stalling the feed or being dropped.
+//! - A listed message that cannot be fetched in a usable form, or a local
+//!   message whose existence could not be confirmed, is recorded with its
+//!   page and retried on every pass (see `Store::unfetched`), instead of
+//!   stalling the feed, being dropped, or being counted as checked.
 //! - An expired cursor starts a relisting whose progress is stored with each
 //!   page; local messages the full listing did not name are removed only
-//!   after the server confirms, message by message, that it no longer has
-//!   them, and never while an action for them is queued.
+//!   after the server, asked for each by id, does not return it, and never
+//!   while an action for them is queued.
 //!
 //! # Where the store lives
 //!
@@ -45,7 +62,7 @@ use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use doormat_model::{Backend, BackendError, FetchedMessage, Link, RemoteId, Timestamp};
-use doormat_store::{AccountId, Body, PendingOperation, Store, StoreError};
+use doormat_store::{AccountId, Body, PendingOperation, Store, StoreError, SyncBatch};
 
 /// How a sync behaves. [`SyncOptions::default`] is what the app uses.
 #[derive(Debug, Clone)]
@@ -92,9 +109,10 @@ pub struct PassReport {
     pub removed: u64,
     /// Queued actions the server confirmed.
     pub actions_sent: u64,
-    /// Queued actions whose message the server no longer has; done.
+    /// Queued actions whose message the server no longer has; done, and
+    /// the message removed locally.
     pub actions_gone: u64,
-    /// Queued actions the server refused for now; retried later.
+    /// Queued actions the server refused or did not answer; retried later.
     pub actions_deferred: u64,
     /// Pages of changes committed.
     pub pages: u64,
@@ -103,8 +121,22 @@ pub struct PassReport {
     /// Listed messages that could not be fetched in this pass; kept for
     /// retry (see `Store::unfetched`).
     pub unfetched: u64,
+    /// Local messages a relisting could not confirm or rule out because
+    /// fetching them failed; kept, and retried like unfetched ones. A pass
+    /// with any is not a clean one.
+    pub unconfirmed: u64,
+    /// Why the retry of earlier unfetched messages stopped, if it did. The
+    /// pass itself still counts as done.
+    pub retry_error: Option<String>,
     /// Wall time of the pass (or step).
     pub duration: Duration,
+}
+
+impl PassReport {
+    /// True when nothing in the pass is left uncertain or failing.
+    pub fn is_clean(&self) -> bool {
+        self.unfetched == 0 && self.unconfirmed == 0 && self.actions_deferred == 0 && self.retry_error.is_none()
+    }
 }
 
 /// What [`AccountSync::verify`] found and repaired.
@@ -125,8 +157,19 @@ pub struct VerifyReport {
     pub kept_pending: u64,
     /// Missing locally and not fetchable now; kept for retry.
     pub unfetched: u64,
+    /// Stored locally, not in the listing, and the fetch that would have
+    /// confirmed or ruled them out failed; kept for retry. A verify with any
+    /// is not a clean one.
+    pub unconfirmed: u64,
     /// Wall time of the verify pass.
     pub duration: Duration,
+}
+
+impl VerifyReport {
+    /// True when every difference was resolved.
+    pub fn is_clean(&self) -> bool {
+        self.unfetched == 0 && self.unconfirmed == 0
+    }
 }
 
 /// A failed sync step.
@@ -136,6 +179,11 @@ pub enum SyncError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Backend(#[from] BackendError),
+    /// Something else kept writing this account's sync state while the
+    /// step ran, so what it fetched could not be written safely. Only
+    /// possible if a writer bypasses the facade's lock; retry later.
+    #[error("another sync keeps writing this account; try again when it is done")]
+    Concurrent,
 }
 
 impl SyncError {
@@ -162,22 +210,14 @@ struct Prepared {
 
 impl Prepared {
     fn new(mut message: FetchedMessage, keep_originals: bool) -> Self {
-        let r = doormat_text::readable(message.text_plain.as_deref(), message.html.as_deref());
+        let r = crate::reconvert::current(message.text_plain.as_deref(), message.html.as_deref());
         if !keep_originals {
             message.html = None;
             message.text_plain = None;
         }
         Prepared {
             message,
-            links: r
-                .links
-                .into_iter()
-                .map(|l| Link {
-                    start: l.start,
-                    end: l.end,
-                    url: l.url,
-                })
-                .collect(),
+            links: r.links,
             text: r.text,
             preview: r.preview,
         }
@@ -202,9 +242,45 @@ struct Fetched {
     failed: Vec<(RemoteId, String)>,
 }
 
+impl Fetched {
+    /// Ids of `asked` that neither came back nor failed: the server does not
+    /// have them.
+    fn gone(&self, asked: &[RemoteId]) -> Vec<RemoteId> {
+        let answered: HashSet<&str> = self
+            .ok
+            .iter()
+            .map(|p| p.message.remote_id.as_str())
+            .chain(self.failed.iter().map(|(id, _)| id.as_str()))
+            .collect();
+        asked
+            .iter()
+            .filter(|id| !answered.contains(id.as_str()))
+            .cloned()
+            .collect()
+    }
+}
+
 /// How many times one pass may start a relisting. A server that expires a
 /// fresh listing's cursor again and again is broken, not slow.
 const MAX_RELISTS: u32 = 2;
+
+/// How often a step fetches again because another writer changed the
+/// account between its fetch and its write, before giving up.
+const MAX_STALE: u32 = 5;
+
+/// How many actions in a row may go unanswered (network errors) before the
+/// push stops: one may be a single message timing out, two in a row mean
+/// the server is out of reach.
+const MAX_NETWORK_FAILURES: u32 = 2;
+
+/// What became of one sent action, besides an error.
+enum Sent {
+    Done,
+    /// The message is gone; this many local copies were removed (0 or 1).
+    Gone(usize),
+    /// Not taken this time, for this reason; retried later.
+    Refused(String),
+}
 
 /// One account's sync, over a borrowed store connection and backend.
 pub struct AccountSync<'a, B: Backend> {
@@ -225,56 +301,102 @@ impl<'a, B: Backend> AccountSync<'a, B> {
         }
     }
 
-    /// One full pass: push, mailboxes, pull (see the module docs). Stops at
-    /// the first error; everything committed before it stays, and the next
-    /// pass continues from there.
+    /// One full pass: push, mailboxes, pull, retry (see the module docs).
+    /// Stops at the first error of the first three; everything committed
+    /// before it stays, and the next pass continues from there.
     pub async fn pass(&mut self) -> SyncResult<PassReport> {
         let started = Instant::now();
         let mut report = PassReport::default();
+        // What earlier passes could not fetch; this pass's own failures wait
+        // for the next one.
+        let earlier: Vec<RemoteId> = self
+            .store
+            .unfetched(self.account)?
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
         self.push(&mut report).await?;
         self.refresh_mailboxes().await?;
         self.pull(&mut report).await?;
+        match self.retry_unfetched(&earlier, &mut report).await {
+            Ok(()) => {}
+            Err(SyncError::Backend(e)) => report.retry_error = Some(e.to_string()),
+            Err(e) => return Err(e),
+        }
         report.duration = started.elapsed();
         Ok(report)
     }
 
-    /// Sends the account's queued actions whose time has come.
+    /// Sends the account's queued actions whose time has come, oldest
+    /// first, each exactly once per push.
     ///
-    /// - Confirmed, or the message is gone (`NotFound`): the action is done.
-    /// - `Network` or `RateLimited`: rescheduled with backoff, and the step
-    ///   stops with the error, since the server is unreachable or wants less
-    ///   traffic.
-    /// - `Auth` or `Config`: the step stops with the error and the action
-    ///   stays as it was; only the owner can fix that.
-    /// - Anything else (the server refused this one action): rescheduled
-    ///   with backoff, and the next action is tried. An action is never
-    ///   given up on: its effect stays on screen and it is retried until the
-    ///   server takes it, with the last error kept for display.
+    /// - Confirmed: the action is done.
+    /// - `NotFound`: the message is asked for by id; if the server returns
+    ///   nothing it is gone, and the message is removed locally with its
+    ///   queued actions. If the server still returns it, the action is
+    ///   retried later.
+    /// - `Network`: that action is rescheduled with backoff and the rest of
+    ///   its message's actions wait for the next push; other messages'
+    ///   actions are still sent. Two unanswered in a row stop the push with
+    ///   the error: the server is out of reach.
+    /// - `RateLimited`: rescheduled, and the push stops at once.
+    /// - `Auth` or `Config`: the push stops and the action stays as it was;
+    ///   only the owner can fix that.
+    /// - Anything else (the server refused this one action): rescheduled.
+    ///
+    /// An action is never given up on: its effect stays on screen and it is
+    /// retried until the server takes it, with the last error kept for
+    /// display. Backoff counts from the moment the attempt failed.
     pub async fn push(&mut self, report: &mut PassReport) -> SyncResult<()> {
-        let now = (self.options.clock)();
-        let mut tried = HashSet::new();
-        while let Some(op) = self.store.next_operation_for(self.account, now)? {
-            // A deferred action is scheduled after `now` and not offered
-            // again; this only guards against a clock that runs backwards.
-            if !tried.insert(op.id) {
+        let mut after = None;
+        let mut unanswered = 0;
+        let mut waiting: HashSet<RemoteId> = HashSet::new();
+        loop {
+            let now = (self.options.clock)();
+            let Some(op) = self.store.next_operation_for(self.account, now, after)? else {
                 break;
+            };
+            after = Some(op.id);
+            if waiting.contains(&op.remote_id) {
+                continue;
             }
-            match self.backend.apply(&op.remote_id, &op.action).await {
-                Ok(()) => {
+            let outcome = match self.backend.apply(&op.remote_id, &op.action).await {
+                Ok(()) => Ok(Sent::Done),
+                Err(BackendError::NotFound(_)) => self.confirm_gone(&op).await?,
+                Err(e) => Err(e),
+            };
+            match outcome {
+                Ok(Sent::Done) => {
                     self.store.complete_operation(op.id)?;
                     report.actions_sent += 1;
+                    unanswered = 0;
                 }
-                Err(BackendError::NotFound(_)) => {
-                    self.store.complete_operation(op.id)?;
+                Ok(Sent::Gone(removed)) => {
                     report.actions_gone += 1;
+                    report.removed += removed as u64;
+                    unanswered = 0;
                 }
-                Err(e @ (BackendError::Network(_) | BackendError::RateLimited)) => {
-                    self.defer(&op, &e, now)?;
+                Ok(Sent::Refused(why)) => {
+                    self.defer(&op, &why)?;
+                    report.actions_deferred += 1;
+                }
+                Err(e @ BackendError::Network(_)) => {
+                    self.defer(&op, &e.to_string())?;
+                    report.actions_deferred += 1;
+                    waiting.insert(op.remote_id.clone());
+                    unanswered += 1;
+                    if unanswered >= MAX_NETWORK_FAILURES {
+                        return Err(e.into());
+                    }
+                }
+                Err(e @ BackendError::RateLimited) => {
+                    self.defer(&op, &e.to_string())?;
+                    report.actions_deferred += 1;
                     return Err(e.into());
                 }
                 Err(e @ (BackendError::Auth(_) | BackendError::Config(_))) => return Err(e.into()),
                 Err(e) => {
-                    self.defer(&op, &e, now)?;
+                    self.defer(&op, &e.to_string())?;
                     report.actions_deferred += 1;
                 }
             }
@@ -282,12 +404,34 @@ impl<'a, B: Backend> AccountSync<'a, B> {
         Ok(())
     }
 
-    fn defer(&mut self, op: &PendingOperation, error: &BackendError, now: Timestamp) -> SyncResult<()> {
+    /// After `NotFound` for an action: asks for the message by id. Nothing
+    /// back means it is gone, and it is removed locally together with every
+    /// action queued for it (there is nothing left to apply them to), so a
+    /// message a relisting spared for its queued action cannot linger.
+    /// The outer error is the store's; the inner one the fetch's.
+    async fn confirm_gone(&mut self, op: &PendingOperation) -> SyncResult<Result<Sent, BackendError>> {
+        let found = match self.backend.fetch(std::slice::from_ref(&op.remote_id)).await {
+            Ok(found) => found,
+            Err(e) => return Ok(Err(e)),
+        };
+        if !found.is_empty() {
+            return Ok(Ok(Sent::Refused(
+                "the server reported the message missing but still returns it".into(),
+            )));
+        }
+        let mut batch = self.store.begin_sync(self.account)?;
+        let removed = batch.remove(std::slice::from_ref(&op.remote_id))?;
+        batch.commit()?;
+        Ok(Ok(Sent::Gone(removed)))
+    }
+
+    fn defer(&mut self, op: &PendingOperation, error: &str) -> SyncResult<()> {
         let base = self.options.retry_base.as_secs().max(1);
         let max = self.options.retry_max.as_secs().max(base);
         let wait = base.saturating_mul(1u64 << op.attempts.min(20)).min(max);
-        let at = now.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX));
-        self.store.fail_operation(op.id, &error.to_string(), Some(at))?;
+        let failed_at = (self.options.clock)();
+        let at = failed_at.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX));
+        self.store.fail_operation(op.id, error, Some(at))?;
         Ok(())
     }
 
@@ -298,13 +442,28 @@ impl<'a, B: Backend> AccountSync<'a, B> {
         Ok(())
     }
 
+    /// Starts a write of data fetched when the account's write generation
+    /// was `generation`; `None` (and nothing written) if anything wrote to
+    /// the account since, so the caller fetches again.
+    fn begin_if_current(&mut self, generation: i64) -> SyncResult<Option<SyncBatch<'_>>> {
+        let batch = self.store.begin_sync(self.account)?;
+        if batch.generation()? == generation {
+            Ok(Some(batch))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Follows the change feed from the stored cursor until `has_more` is
-    /// false, one transaction per page; retries earlier unfetched messages
-    /// first; handles an expired cursor by relisting (see the module docs).
+    /// false, one transaction per page; handles an expired cursor by
+    /// relisting (see the module docs). A page is committed only if the
+    /// stored cursor is still the one it was pulled from and nothing else
+    /// wrote to the account meanwhile; otherwise it is dropped and the pull
+    /// starts again from what is stored.
     pub async fn pull(&mut self, report: &mut PassReport) -> SyncResult<()> {
         let started = Instant::now();
-        self.retry_unfetched(report).await?;
         let mut relists = 0;
+        let mut stale = 0;
         loop {
             let account = self
                 .store
@@ -312,6 +471,7 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                 .ok_or(StoreError::UnknownAccount(self.account))?;
             report.relisted |= account.relisting;
             let cursor = account.cursor;
+            let generation = self.store.sync_generation(self.account)?;
             let changes = match self.backend.changes(cursor.as_ref()).await {
                 Ok(c) => c,
                 Err(BackendError::CursorExpired) if cursor.is_some() && relists < MAX_RELISTS => {
@@ -331,6 +491,14 @@ impl<'a, B: Backend> AccountSync<'a, B> {
 
             let fetched = self.fetch(&changes.upserted).await?;
             let mut batch = self.store.begin_sync(self.account)?;
+            if batch.cursor()? != cursor || batch.generation()? != generation {
+                drop(batch);
+                stale += 1;
+                if stale > MAX_STALE {
+                    return Err(SyncError::Concurrent);
+                }
+                continue;
+            }
             for p in &fetched.ok {
                 if batch.upsert(&p.message, &p.body())?.created {
                     report.added += 1;
@@ -374,34 +542,42 @@ impl<'a, B: Backend> AccountSync<'a, B> {
 
     /// The end of a relisting: local messages the listing did not name are
     /// asked for directly. What the server still returns is stored again
-    /// and kept; the rest is removed. Messages with a queued action are not
-    /// candidates at all. Each batch commits on its own and is marked, so a
-    /// crash here only repeats the unfinished part.
+    /// and kept; what it does not return is removed; what could not be
+    /// fetched is kept and recorded for retry, not counted as checked.
+    /// Messages with a queued action are not candidates at all. Each batch
+    /// commits on its own and is marked, so a crash here only repeats the
+    /// unfinished part.
     async fn finish_relist(&mut self, report: &mut PassReport) -> SyncResult<()> {
         let unseen = self.store.relist_unseen(self.account)?;
         for chunk in unseen.chunks(self.options.fetch_batch.max(1)) {
-            let fetched = self.fetch(chunk).await?;
-            let present: HashSet<&str> = fetched
-                .ok
-                .iter()
-                .map(|p| p.message.remote_id.as_str())
-                .chain(fetched.failed.iter().map(|(id, _)| id.as_str()))
-                .collect();
-            let gone: Vec<RemoteId> = chunk
-                .iter()
-                .filter(|id| !present.contains(id.as_str()))
-                .cloned()
-                .collect();
-            let mut batch = self.store.begin_sync(self.account)?;
-            for p in &fetched.ok {
-                batch.upsert(&p.message, &p.body())?;
-                report.updated += 1;
+            let mut stale = 0;
+            loop {
+                let generation = self.store.sync_generation(self.account)?;
+                let fetched = self.fetch(chunk).await?;
+                let gone = fetched.gone(chunk);
+                let Some(mut batch) = self.begin_if_current(generation)? else {
+                    stale += 1;
+                    if stale > MAX_STALE {
+                        return Err(SyncError::Concurrent);
+                    }
+                    continue;
+                };
+                let mut answered = Vec::new();
+                for p in &fetched.ok {
+                    batch.upsert(&p.message, &p.body())?;
+                    answered.push(p.message.remote_id.clone());
+                }
+                for (id, error) in &fetched.failed {
+                    batch.note_unfetched(id, &format!("could not confirm it still exists: {error}"))?;
+                    answered.push(id.clone());
+                }
+                report.updated += fetched.ok.len() as u64;
+                report.unconfirmed += fetched.failed.len() as u64;
+                batch.mark_listed(&answered)?;
+                report.removed += batch.remove(&gone)? as u64;
+                batch.commit()?;
+                break;
             }
-            let mut listed: Vec<RemoteId> = present.iter().map(|s| (*s).to_owned()).collect();
-            listed.sort();
-            batch.mark_listed(&listed)?;
-            report.removed += batch.remove(&gone)? as u64;
-            batch.commit()?;
         }
         let mut batch = self.store.begin_sync(self.account)?;
         batch.finish_relist()?;
@@ -409,41 +585,42 @@ impl<'a, B: Backend> AccountSync<'a, B> {
         Ok(())
     }
 
-    /// Fetches messages recorded as unfetched by earlier passes: stored
-    /// when they come back, forgotten when the server no longer has them.
-    async fn retry_unfetched(&mut self, report: &mut PassReport) -> SyncResult<()> {
-        let ids: Vec<RemoteId> = self
-            .store
-            .unfetched(self.account)?
-            .into_iter()
-            .map(|(id, _, _)| id)
-            .collect();
+    /// Fetches `ids`, messages recorded as unfetched by earlier passes: stored
+    /// when they come back, recorded again when they fail again. Those the
+    /// server does not return are gone: forgotten, and removed locally if a
+    /// copy is stored and no action is queued for it (a queued action is
+    /// settled by its own `NotFound`).
+    async fn retry_unfetched(&mut self, ids: &[RemoteId], report: &mut PassReport) -> SyncResult<()> {
         for chunk in ids.chunks(self.options.fetch_batch.max(1)) {
-            let fetched = self.fetch(chunk).await?;
-            let answered: HashSet<&str> = fetched
-                .ok
-                .iter()
-                .map(|p| p.message.remote_id.as_str())
-                .chain(fetched.failed.iter().map(|(id, _)| id.as_str()))
-                .collect();
-            let gone: Vec<RemoteId> = chunk
-                .iter()
-                .filter(|id| !answered.contains(id.as_str()))
-                .cloned()
-                .collect();
-            let mut batch = self.store.begin_sync(self.account)?;
-            for p in &fetched.ok {
-                if batch.upsert(&p.message, &p.body())?.created {
-                    report.added += 1;
-                } else {
-                    report.updated += 1;
+            let mut stale = 0;
+            loop {
+                let generation = self.store.sync_generation(self.account)?;
+                let fetched = self.fetch(chunk).await?;
+                let pending = self.store.pending_remote_ids(self.account)?;
+                let gone = fetched.gone(chunk);
+                let removable: Vec<RemoteId> = gone.iter().filter(|id| !pending.contains(*id)).cloned().collect();
+                let Some(mut batch) = self.begin_if_current(generation)? else {
+                    stale += 1;
+                    if stale > MAX_STALE {
+                        return Err(SyncError::Concurrent);
+                    }
+                    continue;
+                };
+                for p in &fetched.ok {
+                    if batch.upsert(&p.message, &p.body())?.created {
+                        report.added += 1;
+                    } else {
+                        report.updated += 1;
+                    }
                 }
+                for (id, error) in &fetched.failed {
+                    batch.note_unfetched(id, error)?;
+                }
+                batch.forget_unfetched(&gone)?;
+                report.removed += batch.remove(&removable)? as u64;
+                batch.commit()?;
+                break;
             }
-            for (id, error) in &fetched.failed {
-                batch.note_unfetched(id, error)?;
-            }
-            batch.forget_unfetched(&gone)?;
-            batch.commit()?;
         }
         Ok(())
     }
@@ -481,21 +658,23 @@ impl<'a, B: Backend> AccountSync<'a, B> {
         Ok(out)
     }
 
-    /// The safety net against any server quirk: lists every message on the
-    /// server from scratch (ids only), compares with the store, fetches what
-    /// is missing and removes what is gone, and reports the counts.
+    /// The safety net against any server quirk: refreshes the mailboxes,
+    /// lists every message on the server from scratch (ids only), compares
+    /// with the store, fetches what is missing and removes what is gone,
+    /// and reports the counts.
     ///
     /// It never reads or writes the stored change cursor, so the next
-    /// incremental pass continues exactly where it would have: whatever
-    /// verify stored early is upserted again by the feed, and nothing it
-    /// removes can come back (servers do not reuse ids). A local message
-    /// the listing does not contain is removed only after the server, asked
-    /// for it by id, does not return it, which also protects against a
-    /// concurrent sync that stored a message after the listing was read.
+    /// incremental pass continues exactly where it would have. Each batch
+    /// it writes was fetched after the mailbox refresh and is written only
+    /// if nothing else wrote to the account since its fetch. A local
+    /// message the listing does not contain is removed only after the
+    /// server, asked for it by id, does not return it; if that fetch fails
+    /// the message is kept, recorded for retry and reported as unconfirmed.
     /// Messages with a queued action are kept.
     pub async fn verify(&mut self) -> SyncResult<VerifyReport> {
         let started = Instant::now();
         let mut report = VerifyReport::default();
+        self.refresh_mailboxes().await?;
         let mut server: HashSet<RemoteId> = HashSet::new();
         let mut cursor = None;
         loop {
@@ -537,40 +716,56 @@ impl<'a, B: Backend> AccountSync<'a, B> {
         }
 
         for chunk in missing.chunks(self.options.fetch_batch.max(1)) {
-            let fetched = self.fetch(chunk).await?;
-            let mut batch = self.store.begin_sync(self.account)?;
-            for p in &fetched.ok {
-                if batch.upsert(&p.message, &p.body())?.created {
-                    report.fetched += 1;
+            let mut stale = 0;
+            loop {
+                let generation = self.store.sync_generation(self.account)?;
+                let fetched = self.fetch(chunk).await?;
+                let Some(mut batch) = self.begin_if_current(generation)? else {
+                    stale += 1;
+                    if stale > MAX_STALE {
+                        return Err(SyncError::Concurrent);
+                    }
+                    continue;
+                };
+                for p in &fetched.ok {
+                    if batch.upsert(&p.message, &p.body())?.created {
+                        report.fetched += 1;
+                    }
                 }
+                for (id, error) in &fetched.failed {
+                    batch.note_unfetched(id, error)?;
+                }
+                report.unfetched += fetched.failed.len() as u64;
+                batch.commit()?;
+                break;
             }
-            for (id, error) in &fetched.failed {
-                batch.note_unfetched(id, error)?;
-            }
-            report.unfetched += fetched.failed.len() as u64;
-            batch.commit()?;
         }
 
         for chunk in extra.chunks(self.options.fetch_batch.max(1)) {
-            let fetched = self.fetch(chunk).await?;
-            let present: HashSet<&str> = fetched
-                .ok
-                .iter()
-                .map(|p| p.message.remote_id.as_str())
-                .chain(fetched.failed.iter().map(|(id, _)| id.as_str()))
-                .collect();
-            let gone: Vec<RemoteId> = chunk
-                .iter()
-                .filter(|id| !present.contains(id.as_str()))
-                .cloned()
-                .collect();
-            let mut batch = self.store.begin_sync(self.account)?;
-            for p in &fetched.ok {
-                batch.upsert(&p.message, &p.body())?;
+            let mut stale = 0;
+            loop {
+                let generation = self.store.sync_generation(self.account)?;
+                let fetched = self.fetch(chunk).await?;
+                let gone = fetched.gone(chunk);
+                let Some(mut batch) = self.begin_if_current(generation)? else {
+                    stale += 1;
+                    if stale > MAX_STALE {
+                        return Err(SyncError::Concurrent);
+                    }
+                    continue;
+                };
+                for p in &fetched.ok {
+                    batch.upsert(&p.message, &p.body())?;
+                }
+                for (id, error) in &fetched.failed {
+                    batch.note_unfetched(id, &format!("could not confirm it still exists: {error}"))?;
+                }
+                report.confirmed += fetched.ok.len() as u64;
+                report.unconfirmed += fetched.failed.len() as u64;
+                report.removed += batch.remove(&gone)? as u64;
+                batch.commit()?;
+                break;
             }
-            report.confirmed += present.len() as u64;
-            report.removed += batch.remove(&gone)? as u64;
-            batch.commit()?;
         }
         report.duration = started.elapsed();
         Ok(report)

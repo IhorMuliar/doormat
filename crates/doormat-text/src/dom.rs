@@ -250,7 +250,7 @@ pub(crate) struct Dom {
     pub nodes: Vec<Node>,
     pub attrs: Vec<Attrs>,
     pub pool: String,
-    /// Contents of every `<style>` element, for [`css::hidden_classes`].
+    /// Contents of every `<style>` element, for [`css::sheet`].
     pub css: String,
     /// True when a cap stopped parsing early.
     pub truncated: bool,

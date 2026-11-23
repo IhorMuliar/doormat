@@ -69,6 +69,8 @@ golden_html!(
     reply_gmail,
     reply_outlook,
     malformed,
+    promo_zero_font,
+    order_layout,
 );
 
 #[test]

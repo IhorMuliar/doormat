@@ -103,6 +103,14 @@ pub struct ListPosition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OperationId(pub i64);
 
+/// A message's stored original bodies (see [`Store::originals_after`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredOriginals {
+    pub id: MessageId,
+    pub text_plain: Option<String>,
+    pub html: Option<String>,
+}
+
 /// One account as the store knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
@@ -181,13 +189,17 @@ impl Store {
         // synchronous=NORMAL is durable against crashes in WAL mode; a power
         // cut may lose the last commits, which a sync re-fetches.
         conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0))?;
+        // Foreign keys stay off while migrating: SQLite's table-rebuild
+        // procedure (schema version 3) needs them off, and the pragma cannot
+        // change inside a transaction.
         conn.execute_batch(
             "PRAGMA synchronous = NORMAL;
-             PRAGMA foreign_keys = ON;
+             PRAGMA foreign_keys = OFF;
              PRAGMA temp_store = MEMORY;",
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         schema::migrate(&mut conn)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         Ok(Store { conn })
     }
 
@@ -341,6 +353,7 @@ impl Store {
             return Err(StoreError::UnknownAccount(account));
         }
         tx.execute("DELETE FROM relist_seen WHERE account_id = ?1", [account.0])?;
+        sync::bump_generation(&tx, account)?;
         tx.commit()?;
         Ok(())
     }
@@ -391,6 +404,17 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The account's write generation: a counter every sync write advances
+    /// (a committed [`SyncBatch`], [`Store::set_mailboxes`],
+    /// [`Store::begin_relist`]). A sync step reads it before fetching from the
+    /// server and checks [`SyncBatch::generation`] before writing what it
+    /// fetched: if another writer stored anything for the account meanwhile,
+    /// the snapshot may be older than what is stored and is not written.
+    /// Local actions do not advance it; a sync upsert re-applies them.
+    pub fn sync_generation(&self, account: AccountId) -> Result<i64> {
+        sync::generation(&self.conn, account)
+    }
+
     /// Whether a sync stores each message's original HTML and `text/plain`
     /// part next to the readable text. On by default: measuring the text
     /// conversion on real mail needs the originals. Turning it off affects
@@ -403,6 +427,64 @@ impl Store {
     /// Sets [`keep_original_bodies`](Store::keep_original_bodies).
     pub fn set_keep_original_bodies(&mut self, on: bool) -> Result<()> {
         self.set_setting("keep_original_bodies", if on { "1" } else { "0" })
+    }
+
+    /// Messages after `after` (in id order) that have a stored original
+    /// HTML or plain part, at most `limit`: what [`Store::rewrite_texts`]
+    /// can rebuild without the network.
+    pub fn originals_after(&self, after: Option<MessageId>, limit: usize) -> Result<Vec<StoredOriginals>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT message_id, text_plain, html FROM message_details
+             WHERE message_id > ?1 AND (html IS NOT NULL OR text_plain IS NOT NULL)
+             ORDER BY message_id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after.map_or(0, |m| m.0), limit as i64], |r| {
+            Ok(StoredOriginals {
+                id: MessageId(r.get(0)?),
+                text_plain: r.get(1)?,
+                html: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many messages have neither original part stored: their text can
+    /// only be rebuilt by fetching them again.
+    pub fn count_without_originals(&self) -> Result<u64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT count(*) FROM message_details WHERE html IS NULL AND text_plain IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as u64)
+    }
+
+    /// Rewrites the readable text, preview and links of these messages
+    /// (only those fields of each [`Body`] are used) and their rows in both
+    /// full-text indexes, in one transaction. Ids, mailboxes, markers,
+    /// attachments and queued actions are untouched. Returns how many
+    /// messages actually changed; unknown ids are skipped.
+    pub fn rewrite_texts(&mut self, rewrites: &[(MessageId, Body<'_>)]) -> Result<usize> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut changed = 0;
+        for (id, body) in rewrites {
+            if sync::rewrite_text(&tx, *id, body)? {
+                changed += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// The text converter version the stored readable text was made with
+    /// (see `doormat_text::CONVERTER_VERSION`), if recorded.
+    pub fn converter_version(&self) -> Result<Option<u32>> {
+        Ok(self.setting("converter_version")?.and_then(|v| v.parse().ok()))
+    }
+
+    /// Records the converter version the stored readable text is made with.
+    pub fn set_converter_version(&mut self, version: u32) -> Result<()> {
+        self.set_setting("converter_version", &version.to_string())
     }
 
     fn setting(&self, key: &str) -> Result<Option<String>> {

@@ -1,15 +1,18 @@
 ---
 type: Decision
 title: Mail bodies are converted to text by our own walker on the html5gum tokenizer
-description: doormat-text parses HTML with html5gum (a standards-compliant tokenizer with no dependencies) plus its own tree building, drops hidden content, reads tables row by row (short-cell rows become aligned lines, long cells become blocks) and keeps URLs out of the text in a separate link list; on 3,385 public HTML bodies it left 62 unreadable against 93 to 3,111 for the existing crates, with no panics.
+description: doormat-text parses HTML with html5gum (a standards-compliant tokenizer with no dependencies) plus its own tree building, drops hidden content, reads tables row by row (short-cell rows become aligned lines, long cells become blocks) and keeps URLs out of the text in a separate link list; on 3,385 public HTML bodies it left 85 flagged unreadable against 100 to 3,112 for the existing crates, with no panics, and a hand review of 140 of the owner's real messages found plain text enough for all but image-only mail (under 1%).
 tags: [text, html, reader, rendering, decision]
 status: stable
 stale_after: "2027-05-23T00:00:00Z"
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T11:20:35Z" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T12:07:08Z" }
 sources:
   - id: bakeoff
     resource: "Bake-off and harness runs with crates/doormat-text/examples/eval.rs and a scratch comparison binary in local/, on the public corpus fetched by crates/doormat-text/corpus/fetch.sh, 2026-11-23"
     title: Measurements of this decision (speed, flags, panics, output size)
+  - id: review
+    resource: "Hand review of the owner's mailbox export (947 messages) with crates/doormat-text/examples/eval.rs, 2026-11-23; review sheets kept locally under local/, not in the repo"
+    title: Hand review of the converter on real mail
   - id: spec
     resource: docs/spec.md
     title: Doormat spec, Stated item 8 ("text, codes, links") and design question 5 (reader rendering)
@@ -57,11 +60,13 @@ same unreadability flags (`doormat_text::assess_text`).[^bakeoff]
 
 | Converter | p50 µs | p95 µs | Unreadable | Panics | Chars/msg |
 |---|---|---|---|---|---|
-| doormat-text (own walker) | 158 | 614 | 62 | 0 | 1,561 |
-| html2text 0.17.4 | 457 | 2,479 | 93 | 2 | 17,261 |
-| mail-parser 0.11.9 `html_to_text` | 49 | 217 | 518 | 0 | 8,464 |
-| htmd 0.6.0 | 265 | 1,011 | 3,111 | 0 | 17,940 |
-| nanohtml2text 0.3.0 | 64 | 302 | 2,419 | 0 | 12,340 |
+| doormat-text (own walker) | 179 | 715 | 85 | 0 | 1,548 |
+| html2text 0.17.4 | 497 | 2,596 | 100 | 2 | 17,261 |
+| mail-parser 0.11.9 `html_to_text` | 53 | 252 | 540 | 0 | 8,464 |
+| htmd 0.6.0 | 300 | 1,115 | 3,112 | 0 | 17,940 |
+| nanohtml2text 0.3.0 | 70 | 294 | 2,419 | 0 | 12,340 |
+
+Times are from one run on a loaded machine; compare them within the table.
 
 What each existing crate got wrong:[^bakeoff]
 
@@ -104,8 +109,8 @@ is converted as HTML.
 
 Why: plain parts beside HTML are often a stub ("view this email in your
 browser"), stale, or generated with every tracking URL inline, while HTML is
-what the sender designed. On the corpus the plain part won in 31 of 2,202
-messages that had both.[^bakeoff]
+what the sender designed. On the public corpus the plain part won in 32 of
+2,202 messages that had both, and in 0 of 717 on the owner's mail.[^bakeoff][^review]
 
 ## Links
 
@@ -116,21 +121,64 @@ the full URL. Marketing URLs run to hundreds of characters and would bury
 the sentence around them; a separate list lets the window make the label
 clickable and copy the real target.
 
-## What remains unreadable
+## What the flags find on public mail
 
-The full harness run over all 3,547 messages flagged 60 (1.7%), 23 of the
-2,655 citp mails (0.9%):[^bakeoff]
+The full harness run over all 3,547 messages flags 77 (2.2%), 34 of the
+2,655 citp mails (1.3%); a message can carry more than one flag:[^bakeoff]
 
-| Class | Count | Cause |
+| Flag | Count | Cause |
 |---|---|---|
-| Near-empty | 22 | Image-only mail with no alt text |
-| Wrong charset | 23 | U+FFFD or mojibake from the sender or from decoding |
-| Leftover markup | 11 | Sender double-escaped `<br />` or entities into visible text |
-| False positives | 4 | 3 one-word-per-line flags (footer menus, templates), 1 long single-paragraph newsletter |
+| `image_only` | 28 | Two or more wide images without alt text and under 50 words of text; mostly image-only phishing |
+| `near_empty` | 21 | Image-only mail with almost no text |
+| `mojibake` | 23 | U+FFFD or mojibake from the sender or from decoding |
+| `leftover_markup` | 11 | Sender double-escaped `<br />` or entities into visible text |
+| `table_explosion`, `wall_of_text` | 3, 1 | False positives: footer menus and templates, one long single-paragraph newsletter |
 
-A text converter cannot recover image-only mail; reading those needs the
-original, so the "show original" question in the spec is not settled by
-text alone. Charset errors are fixed at MIME decoding, not here.
+A text converter cannot recover image-only mail; reading it needs the
+original. Charset errors are fixed at MIME decoding, not here.
+
+## Hand review on real mail
+
+The owner's personal mailbox, 947 messages: 140 read against their HTML,
+one per sender domain for the 120 domains with the most mail plus 20 at
+random.[^review] Classes after the fixes below: 122 GOOD (everything a
+reader needs, reading naturally), 17 USABLE (complete but awkward), 0 LOSSY,
+1 UNREADABLE. Every one-time code, order or tracking number, amount and
+action link in the sample is in the text.
+
+Defect classes found and fixed, each reproduced by a synthetic fixture
+(`tests/fixtures/promo_zero_font.html`, `order_layout.html`):
+
+- Alt text of images in `font-size:0` cells was dropped, and so was text
+  whose readable size comes back through a class rule; this lost a whole
+  image-built FAQ and a button that was the mail's only action.
+- Words were glued where an image or a zero-size space separated them.
+- Indented source made short cells count as long, so label/value rows and
+  order lines split into separate paragraphs.
+- Decorative alt text ("… icon", "logo", file names, template placeholders)
+  appeared as stray lines.
+- A line repeating the line before it (image alt, then the same name as
+  text) appeared twice.
+- Bullet and number cells stood apart from their item; quantity and price
+  cells sat on separate lines.
+
+What remains: the 1 UNREADABLE is image-only mail without alt text, which
+the `image_only` flag detects (the only message it flags among the 947).
+Of the 17 USABLE, 9 are CI notifications from the code host, which read as
+stacked lines with their facts complete; the rest are image-heavy promos, an
+order line with prices below the product name, a code block the sender
+double-spaced, and minor stray lines. Footer links whose size a tag rule
+(`.x a {…}`) restores under `font-size:0` are still dropped, a deliberate
+gap because only social links were affected.
+
+Previews: about 125 of the 140 are useful (the sender's hidden preview text
+or the first real sentence); "view in browser" lines never lead; about 8
+stay weak (a menu or phone number first, a bare brand line, the image-only
+mail).
+
+For the spec's reader-rendering question:[^spec] plain text is enough for
+this mailbox; a "show original" fallback is needed for under 1% of mail,
+the image-only kind, and `image_only` is the trigger.
 
 ## Corpus
 
@@ -153,9 +201,9 @@ plain text, and 112 are Cyrillic.
   hard-wrapped plain text is not unwrapped.
 - Column alignment assumes a monospace font; in a proportional font,
   table rows stay one line each with wide gaps but do not line up.
-- Speed and the flags have not yet been measured on the owner's mail.
 
 [^bakeoff]: Measurements of this decision (speed, flags, panics, output size)
+[^review]: Hand review of the converter on real mail
 [^spec]: Doormat spec, Stated item 8 and design question 5
 [^comparison]: Comparing 13 Rust crates for extracting text from HTML
 [^html5gum]: html5gum 0.9.2

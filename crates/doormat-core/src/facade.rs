@@ -38,6 +38,14 @@ pub enum CoreError {
     Invalid(String),
     #[error("cannot start the network runtime: {0}")]
     Runtime(std::io::Error),
+    /// Another sync, flush, verify or account change is running on this
+    /// database (in this process or another one, such as the CLI next to
+    /// the app). Nothing was done; try again when it has finished.
+    #[error("another sync is running on this database")]
+    Busy,
+    /// The sync lock file could not be opened or locked.
+    #[error("cannot lock {path}: {source}")]
+    Lock { path: String, source: std::io::Error },
 }
 
 /// The result of a facade call.
@@ -59,13 +67,37 @@ pub enum SecretSource {
 const JMAP_PAGE: usize = 200;
 
 /// The sync side: its own store connection, the network runtime and the
-/// backends, all created on first use. One lock, so passes, flushes and
-/// verifies of the same file never interleave in this process.
+/// backends, all created on first use.
 #[derive(Default)]
 struct SyncSide {
     store: Option<Store>,
     runtime: Option<Runtime>,
-    backends: HashMap<AccountId, JmapBackend>,
+    backends: HashMap<AccountId, CachedBackend>,
+}
+
+/// A backend with the account details it was built from: it is used only
+/// while the account row still says the same, so a changed address or
+/// server (or a removed account) never gets the old session.
+struct CachedBackend {
+    address: String,
+    server_url: Option<String>,
+    backend: JmapBackend,
+}
+
+/// The single-syncer lock: an exclusive advisory lock on a file beside the
+/// database, held for the whole of every operation that writes server
+/// state (sync, flush, verify, account add and remove), in whichever
+/// process runs it. Released when dropped, or by the system when the
+/// process ends however it ends. Reads and local actions never take it.
+struct SyncLock {
+    _file: std::fs::File,
+}
+
+/// The lock file of the database at `db`.
+pub fn sync_lock_path(db: &Path) -> PathBuf {
+    let mut p = db.as_os_str().to_owned();
+    p.push(".sync-lock");
+    PathBuf::from(p)
 }
 
 /// Doormat's core: the local store, the accounts and their sync.
@@ -105,6 +137,17 @@ fn people(v: Vec<doormat_model::Address>) -> Vec<Person> {
             email: a.email,
         })
         .collect()
+}
+
+fn sync_error(e: SyncError, address: &str) -> CoreError {
+    match e {
+        SyncError::Store(e) => CoreError::Store(e),
+        SyncError::Backend(source) => CoreError::Backend {
+            address: address.to_owned(),
+            source,
+        },
+        SyncError::Concurrent => CoreError::Busy,
+    }
 }
 
 fn outcome_error(e: &CoreError) -> OutcomeError {
@@ -151,7 +194,11 @@ impl Doormat {
             std::fs::create_dir_all(dir)
                 .map_err(|e| CoreError::Invalid(format!("cannot create {}: {e}", dir.display())))?;
         }
-        let store = Store::open(&path)?;
+        let mut store = Store::open(&path)?;
+        // A new, empty store's text is by definition this converter's.
+        if store.converter_version()?.is_none() && store.role_counts()?.is_empty() {
+            store.set_converter_version(doormat_text::CONVERTER_VERSION)?;
+        }
         Ok(Doormat {
             path,
             ui: Mutex::new(store),
@@ -206,6 +253,7 @@ impl Doormat {
                 setup.kind.as_str()
             )));
         }
+        let _sync = self.sync_lock()?;
         if lock(&self.ui).accounts()?.iter().any(|a| a.address.eq_ignore_ascii_case(&address)) {
             return Err(CoreError::Invalid(format!("{address} is already set up")));
         }
@@ -226,13 +274,21 @@ impl Doormat {
         if let SecretSource::New(s) = &secret {
             self.secrets.set(&address, s)?;
         }
+        let server_url = setup.server_url.trim().to_owned();
         let id = {
             let mut ui = lock(&self.ui);
-            let id = ui.add_account(setup.kind, &address, Some(setup.server_url.trim()))?;
+            let id = ui.add_account(setup.kind, &address, Some(&server_url))?;
             ui.set_mailboxes(id, &mailboxes)?;
             id
         };
-        side.backends.insert(id, backend);
+        side.backends.insert(
+            id,
+            CachedBackend {
+                address: address.clone(),
+                server_url: Some(server_url),
+                backend,
+            },
+        );
         drop(side);
         self.accounts()?
             .into_iter()
@@ -244,6 +300,7 @@ impl Doormat {
     /// server is not touched. With `forget_secret`, its password is removed
     /// from the secret store too.
     pub fn remove_account(&self, id: i64, forget_secret: bool) -> CoreResult<()> {
+        let _sync = self.sync_lock()?;
         let account = self.account(AccountId(id))?;
         let mut side = lock(&self.sync);
         side.backends.remove(&account.id);
@@ -364,6 +421,17 @@ impl Doormat {
         }
     }
 
+    /// Applies one action to several messages in one transaction: all of
+    /// them, or none if any id is unknown or anything fails.
+    pub fn apply_all(&self, ids: &[i64], action: UserAction) -> CoreResult<()> {
+        let messages: Vec<MessageId> = ids.iter().copied().map(MessageId).collect();
+        match lock(&self.ui).apply_actions(&messages, &action.action()) {
+            Ok(_) => Ok(()),
+            Err(StoreError::UnknownMessage(m)) => Err(CoreError::UnknownMessage(m.0)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Whether syncs store each message's original HTML and plain part (on
     /// by default; see `Store::keep_original_bodies`).
     pub fn keep_original_bodies(&self) -> CoreResult<bool> {
@@ -377,35 +445,48 @@ impl Doormat {
     }
 
     // ---- network --------------------------------------------------------
+    //
+    // Every call here takes the single-syncer lock for its whole duration
+    // and fails with `CoreError::Busy` at once if another holder has it.
 
     /// One sync pass for every account, one after another. An account that
     /// fails does not stop the others; each outcome says how it went.
     pub fn sync(&self) -> CoreResult<Vec<SyncOutcome>> {
-        self.each_account(|sync| Box::pin(async move { sync.pass().await }))
+        let held = self.sync_lock()?;
+        let accounts = self.ui_accounts()?;
+        Ok(accounts
+            .into_iter()
+            .map(|account| SyncOutcome {
+                account_id: account.id.0,
+                result: self
+                    .run(&held, account.id, |sync| Box::pin(async move { sync.pass().await }))
+                    .map_err(|e| outcome_error(&e)),
+                address: account.address,
+            })
+            .collect())
     }
 
     /// One sync pass for one account.
     pub fn sync_account(&self, id: i64) -> CoreResult<PassReport> {
-        let account = self.account(AccountId(id))?;
-        self.run(&account, |sync| Box::pin(async move { sync.pass().await }))
+        let held = self.sync_lock()?;
+        self.run(&held, AccountId(id), |sync| Box::pin(async move { sync.pass().await }))
     }
 
     /// Sends queued actions now, without pulling.
     pub fn flush(&self) -> CoreResult<Vec<SyncOutcome>> {
+        let held = self.sync_lock()?;
         let pending: Vec<AccountId> = lock(&self.ui)
             .pending_operations()?
             .into_iter()
             .map(|o| o.account)
             .collect();
-        // Collected first: the read lock must not be held across the network.
-        let accounts = lock(&self.ui).accounts()?;
         let mut out = Vec::new();
-        for account in accounts {
+        for account in self.ui_accounts()? {
             if !pending.contains(&account.id) {
                 continue;
             }
             let result = self
-                .run(&account, |sync| {
+                .run(&held, account.id, |sync| {
                     Box::pin(async move {
                         let mut report = PassReport::default();
                         sync.push(&mut report).await?;
@@ -424,11 +505,11 @@ impl Doormat {
 
     /// The verify pass for every account (see `AccountSync::verify`).
     pub fn verify(&self) -> CoreResult<Vec<VerifyOutcome>> {
-        let accounts = lock(&self.ui).accounts()?;
+        let held = self.sync_lock()?;
         let mut out = Vec::new();
-        for account in accounts {
+        for account in self.ui_accounts()? {
             let result = self
-                .run(&account, |sync| Box::pin(async move { sync.verify().await }))
+                .run(&held, account.id, |sync| Box::pin(async move { sync.verify().await }))
                 .map_err(|e| outcome_error(&e));
             out.push(VerifyOutcome {
                 account_id: account.id.0,
@@ -439,28 +520,75 @@ impl Doormat {
         Ok(out)
     }
 
-    fn each_account(
-        &self,
-        step: impl for<'s> Fn(&'s mut AccountSync<'_, JmapBackend>) -> StepFuture<'s, PassReport>,
-    ) -> CoreResult<Vec<SyncOutcome>> {
-        let accounts = lock(&self.ui).accounts()?;
-        Ok(accounts
-            .into_iter()
-            .map(|account| SyncOutcome {
-                account_id: account.id.0,
-                result: self.run(&account, &step).map_err(|e| outcome_error(&e)),
-                address: account.address,
-            })
-            .collect())
+    /// True when the stored readable text was made by another version of
+    /// the text converter than this build's (or by one too old to record
+    /// its version): [`reconvert`](Doormat::reconvert) should run.
+    pub fn text_is_stale(&self) -> CoreResult<bool> {
+        Ok(lock(&self.ui).converter_version()? != Some(doormat_text::CONVERTER_VERSION))
+    }
+
+    /// Rebuilds every message's readable text, preview, links and index
+    /// rows from its stored originals with this build's converter, in
+    /// bounded transactions, and records the converter version (see
+    /// [`crate::reconvert`]). No network. Takes the sync lock, because it
+    /// rewrites what syncs write: a sync running elsewhere (perhaps an
+    /// older build) makes it return [`CoreError::Busy`]. Reads and local
+    /// actions go on meanwhile.
+    pub fn reconvert(&self) -> CoreResult<crate::ReconvertReport> {
+        let _held = self.sync_lock()?;
+        let mut guard = lock(&self.sync);
+        let side = &mut *guard;
+        let store = match &mut side.store {
+            Some(s) => s,
+            slot @ None => slot.insert(Store::open(&self.path)?),
+        };
+        Ok(crate::reconvert::reconvert(
+            store,
+            &crate::reconvert::current,
+            doormat_text::CONVERTER_VERSION,
+        )?)
+    }
+
+    /// The accounts, read and released before any network work.
+    fn ui_accounts(&self) -> CoreResult<Vec<Account>> {
+        Ok(lock(&self.ui).accounts()?)
+    }
+
+    /// Takes the single-syncer lock, or reports [`CoreError::Busy`] at once.
+    /// A fresh open of the lock file each time: an advisory lock belongs to
+    /// the open file, so two threads of this process exclude each other
+    /// just as two processes do.
+    fn sync_lock(&self) -> CoreResult<SyncLock> {
+        let path = sync_lock_path(&self.path);
+        let io = |source| CoreError::Lock {
+            path: path.display().to_string(),
+            source,
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(SyncLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => Err(CoreError::Busy),
+            Err(std::fs::TryLockError::Error(e)) => Err(io(e)),
+        }
     }
 
     /// Runs one engine step for an account on the sync side: its own
-    /// connection, the runtime and the account's backend. A backend that
-    /// failed is dropped, so the next call starts with a fresh session and
+    /// connection, the runtime and the account's backend, with the sync
+    /// lock held (the `_lock` argument proves it). The account is read
+    /// afresh here; a cached backend built for another address or server,
+    /// or for an account that is gone, is dropped. A backend that failed is
+    /// dropped too, so the next call starts with a fresh session and
     /// re-reads the password.
     fn run<R>(
         &self,
-        account: &Account,
+        _lock: &SyncLock,
+        id: AccountId,
         step: impl for<'s> Fn(&'s mut AccountSync<'_, JmapBackend>) -> StepFuture<'s, R>,
     ) -> CoreResult<R> {
         let mut guard = lock(&self.sync);
@@ -473,27 +601,35 @@ impl Doormat {
             Some(s) => s,
             None => store.insert(Store::open(&self.path)?),
         };
+        let Some(account) = store.account(id)? else {
+            backends.remove(&id);
+            return Err(CoreError::UnknownAccount(id.0));
+        };
+        if backends
+            .get(&id)
+            .is_some_and(|c| c.address != account.address || c.server_url != account.server_url)
+        {
+            backends.remove(&id);
+        }
         let rt = match rt {
             Some(r) => r,
             None => rt.insert(new_runtime()?),
         };
         let result = {
-            let backend = match backends.entry(account.id) {
+            let cached = match backends.entry(id) {
                 Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(e) => e.insert(self.backend_for(account)?),
+                Entry::Vacant(e) => e.insert(CachedBackend {
+                    address: account.address.clone(),
+                    server_url: account.server_url.clone(),
+                    backend: self.backend_for(&account)?,
+                }),
             };
-            let mut sync = AccountSync::new(store, account.id, backend, &self.options);
+            let mut sync = AccountSync::new(store, id, &cached.backend, &self.options);
             rt.block_on(step(&mut sync))
         };
         result.map_err(|e| {
-            backends.remove(&account.id);
-            match e {
-                SyncError::Store(e) => CoreError::Store(e),
-                SyncError::Backend(source) => CoreError::Backend {
-                    address: account.address.clone(),
-                    source,
-                },
-            }
+            backends.remove(&id);
+            sync_error(e, &account.address)
         })
     }
 
@@ -557,4 +693,92 @@ fn jmap_backend(url: &str, address: &str, secret: &Secret) -> Result<JmapBackend
     JmapBackend::builder(url.trim(), Credentials::basic(address, secret.expose()))
         .page_size(JMAP_PAGE)
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::MemorySecrets;
+    use doormat_model::{FetchedMessage, Mailbox, Role};
+
+    const ADDRESS: &str = "me@doormat.test";
+
+    fn open(db: &Path) -> Doormat {
+        let secrets = MemorySecrets::new();
+        secrets.set(ADDRESS, &Secret::new("pw")).unwrap();
+        Doormat::open_with_secrets(db, Box::new(secrets)).unwrap()
+    }
+
+    fn busy<T: std::fmt::Debug>(r: CoreResult<T>) -> bool {
+        matches!(r, Err(CoreError::Busy))
+    }
+
+    /// Two facades on one file, as the app and the CLI would have: while
+    /// one holds the sync lock, every network-side call of the other is
+    /// refused as busy at once, and its reads and local actions are not
+    /// held up at all.
+    #[test]
+    fn one_syncer_per_database_and_local_work_never_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("doormat.db");
+        let a = open(&db);
+        let b = open(&db);
+        let message = {
+            let mut s = Store::open(&db).unwrap();
+            // Nothing listens on port 1: a sync that gets the lock fails fast.
+            let acc = s.add_account(AccountKind::Jmap, ADDRESS, Some("http://127.0.0.1:1")).unwrap();
+            let mb = |id: &str, role| Mailbox { remote_id: id.into(), name: id.into(), role };
+            s.set_mailboxes(acc, &[mb("in", Role::Inbox), mb("arch", Role::Archive)]).unwrap();
+            let m = FetchedMessage {
+                remote_id: "r1".into(),
+                mailbox_ids: vec!["in".into()],
+                subject: "hello".into(),
+                ..Default::default()
+            };
+            s.upsert_message(acc, &m, "hello world", None).unwrap()
+        };
+
+        let held = a.sync_lock().unwrap();
+        assert!(busy(b.sync()));
+        assert!(busy(b.sync_account(1)));
+        assert!(busy(b.flush()));
+        assert!(busy(b.verify()));
+        assert!(busy(b.remove_account(1, false)));
+        let setup = AccountSetup {
+            kind: AccountKind::Jmap,
+            address: "other@doormat.test".into(),
+            server_url: "http://127.0.0.1:1".into(),
+        };
+        assert!(busy(b.add_account(setup, SecretSource::New(Secret::new("pw")))));
+        // The holder's own other calls are excluded too (another thread of
+        // the app, say).
+        assert!(busy(a.sync()));
+
+        let t = std::time::Instant::now();
+        b.apply(message.0, UserAction::Dismiss).unwrap();
+        assert_eq!(b.count(MailList::Inbox).unwrap(), 0);
+        assert_eq!(b.search("hello", 10, None).unwrap().len(), 1);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1), "local work does not wait");
+
+        drop(held);
+        // Now the flush runs: the server is unreachable, so the action is
+        // deferred and kept.
+        let out = b.flush().unwrap();
+        let report = out[0].result.as_ref().unwrap();
+        assert_eq!((report.actions_sent, report.actions_deferred), (0, 1));
+        assert!(!report.is_clean());
+        let info = &b.accounts().unwrap()[0];
+        assert_eq!((info.pending_actions, info.failing_actions), (1, 1));
+
+        // A lock held by another process, simulated by locking the file.
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(sync_lock_path(&db))
+            .unwrap();
+        other.lock().unwrap();
+        assert!(busy(a.sync()));
+        drop(other);
+        assert!(a.sync().is_ok());
+    }
 }
