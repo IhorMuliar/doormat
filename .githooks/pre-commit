@@ -1,0 +1,5 @@
+#!/bin/sh
+# Rebuild the knowledge bundle indexes and reject concepts without valid frontmatter.
+root=$(git rev-parse --show-toplevel)
+python3 "$root/.githooks/okf_index.py" "$root/docs/knowledge" || exit 1
+find "$root/docs/knowledge" -name index.md -exec git add -- {} +

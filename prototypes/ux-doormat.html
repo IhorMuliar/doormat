@@ -1,0 +1,537 @@
+<title>Doormat Mail Concept</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: an empty desk with one small sheet in the middle. The sheet is the whole client: a search box on top, then a short list when mail has piled up, the board when it has not, or a single letter when a notification opens it. Wireframe weight on purpose. */
+:root{
+  --bg:#eceef2; --surface:#ffffff; --line:#d3d8e1; --fg:#1a2030; --muted:#687386;
+  --sel:#e2e8f8; --accent:#2c56cf; --warn:#9a5212; --warn-bg:#faeedd; --mark:#ffe58a; --mark-fg:#1a2030;
+  --sans:'Inter',system-ui,-apple-system,'Segoe UI',sans-serif;
+  --mono:'IBM Plex Mono',ui-monospace,'SF Mono',Menlo,monospace;
+}
+@media (prefers-color-scheme: dark){ :root:not([data-theme="light"]){
+  --bg:#111419; --surface:#1b1f27; --line:#303746; --fg:#e5e8ef; --muted:#97a1b4;
+  --sel:#27324f; --accent:#93abff; --warn:#e3a66a; --warn-bg:#382a1b; --mark:#6b5a12; --mark-fg:#fff3c4; color-scheme:dark } }
+:root[data-theme="dark"]{
+  --bg:#111419; --surface:#1b1f27; --line:#303746; --fg:#e5e8ef; --muted:#97a1b4;
+  --sel:#27324f; --accent:#93abff; --warn:#e3a66a; --warn-bg:#382a1b; --mark:#6b5a12; --mark-fg:#fff3c4; color-scheme:dark }
+
+html,body{height:100%}
+body{background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:14px;line-height:1.45}
+*{box-sizing:border-box}
+button,input,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+kbd{font-family:var(--mono);font-size:11px;border:1px solid var(--line);border-radius:4px;padding:0 4px;background:var(--bg);color:var(--muted);white-space:nowrap}
+mark{background:var(--mark);color:var(--mark-fg);border-radius:2px;padding:0 1px}
+
+.app{height:100%;display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:10px;padding-block:10px;
+  padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px))}
+.bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.bar .name{font-weight:600}
+.bar .rule{color:var(--muted)}
+.grow{flex:1 1 auto}
+.ghost{border:1px solid var(--line);background:var(--surface);border-radius:6px;padding:4px 10px}
+.tray{border:1px solid var(--fg);background:var(--surface);border-radius:6px;padding:4px 10px;font-weight:600}
+.tray .n{font-family:var(--mono);font-weight:500}
+
+.desk{min-height:0;display:grid;place-items:start center;padding-top:min(4vh,30px)}
+.hint{color:var(--muted);text-align:center;max-width:40ch;align-self:center}
+.sheet{width:min(660px,100%);max-height:100%;background:var(--surface);border:1px solid var(--fg);border-radius:10px;display:flex;flex-direction:column;overflow:hidden;min-height:0}
+.sbar{display:flex;gap:6px;align-items:center;padding:8px 10px;border-bottom:1px solid var(--line)}
+.sbar input{flex:1 1 auto;min-width:0;border:1px solid var(--line);border-radius:6px;padding:6px 10px;background:var(--bg);font-size:15px}
+.sbar button{border:1px solid var(--line);background:var(--surface);border-radius:6px;padding:6px 10px;white-space:nowrap}
+.sbar button[aria-pressed="true"]{background:var(--fg);color:var(--surface);border-color:var(--fg)}
+.cap{display:flex;justify-content:space-between;gap:10px;padding:7px 14px;border-bottom:1px solid var(--line);color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em;font-weight:600}
+.cap span:last-child{text-transform:none;letter-spacing:0;font-weight:400}
+.chips{display:flex;flex-wrap:wrap;gap:6px;padding:8px 14px;border-bottom:1px solid var(--line);align-items:center;color:var(--muted);font-size:12.5px}
+.chips button{border:1px solid var(--line);background:var(--surface);border-radius:999px;padding:1px 10px}
+.chips button[aria-pressed="true"]{background:var(--fg);color:var(--surface);border-color:var(--fg)}
+
+.letter{padding:16px 18px;overflow:auto;min-height:0;flex:1 1 auto;display:flex;flex-direction:column;gap:10px}
+.letter h2{font-size:18px;font-weight:600;margin:0;text-wrap:balance}
+.meta{color:var(--muted);font-size:12.5px}
+pre{font-family:var(--sans);white-space:pre-wrap;margin:0;max-width:66ch}
+.bigcode{font-family:var(--mono);font-size:30px;letter-spacing:.08em}
+.att,.acct,.until,.where,.tag,.cnt{font-family:var(--mono);font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:4px;padding:0 5px;white-space:nowrap}
+.until,.where{color:var(--accent);border-color:var(--accent)}
+.tag{color:var(--warn);border-color:var(--warn)}
+.clip{border-top:1px dashed var(--line);padding-top:8px;display:grid;gap:8px}
+.clip .lbl{color:var(--muted);font-size:12px}
+
+.acts{display:flex;flex-wrap:wrap;gap:6px;padding:10px 14px;border-top:1px solid var(--line)}
+.acts button{border:1px solid var(--line);background:var(--surface);border-radius:6px;padding:5px 10px}
+.acts button.primary,.comp button.primary{border-color:var(--fg);font-weight:600}
+.acts .say{flex-basis:100%;color:var(--muted);font-size:12.5px;margin:0}
+
+.rows{overflow:auto;min-height:0;flex:1 1 auto}
+.group{padding:8px 14px 5px;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em;font-weight:600;border-top:1px solid var(--line)}
+.group:first-child{border-top:0}
+.group.jk{color:var(--warn);background:var(--bg)}
+.group small{text-transform:none;letter-spacing:0;font-weight:400}
+.row{padding:7px 14px;border-top:1px solid var(--line);display:grid;gap:3px;cursor:default}
+.rows>.row:first-child{border-top:0}
+.row.on{background:var(--sel);box-shadow:inset 3px 0 0 var(--accent)}
+.r1{display:flex;gap:6px;align-items:baseline;min-width:0}
+.from{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row.jk .from{font-weight:500}
+.fname{font-family:var(--mono);font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.time{margin-left:auto;color:var(--muted);font-family:var(--mono);font-size:11px;white-space:nowrap}
+.r2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.snip{color:var(--muted)}
+.hit{color:var(--muted);font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.r3{display:flex;gap:6px;flex-wrap:wrap}
+.code,.link{font-size:12px;border:1px solid var(--accent);color:var(--accent);background:transparent;border-radius:4px;padding:0 6px}
+.code{font-family:var(--mono)}
+.code i{font-style:normal;font-family:var(--sans);font-size:11px;color:var(--muted);margin-left:6px}
+.why{color:var(--warn);font-family:var(--mono);font-size:11.5px}
+.inl{border-left:2px solid var(--accent);padding:4px 0 4px 10px;margin-top:4px;display:grid;gap:8px}
+.inl ul{margin:0;padding-left:18px;font-family:var(--mono);font-size:11.5px;color:var(--warn)}
+.empty{padding:16px 14px;color:var(--muted)}
+
+/* writing */
+.comp{border:1px solid var(--line);border-radius:8px;padding:10px;display:grid;gap:8px;background:var(--bg)}
+.sheet>.comp{border:0;border-radius:0;background:transparent;padding:14px;overflow:auto}
+.frow{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+.frow .lbl{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em;font-weight:600;min-width:58px}
+.frow input{flex:1 1 180px;min-width:0;border:1px solid var(--line);border-radius:6px;padding:4px 8px;background:var(--surface)}
+.fromv{border:1px solid var(--fg);background:var(--surface);border-radius:6px;padding:2px 8px;font-family:var(--mono);font-size:12.5px}
+.fromv.need{border-color:var(--warn);color:var(--warn);font-family:var(--sans)}
+.pick{display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding-left:66px}
+.pick button{border:1px solid var(--line);background:var(--surface);border-radius:6px;padding:2px 8px;font-family:var(--mono);font-size:12.5px}
+.pick input{width:130px;border:1px solid var(--line);border-radius:6px;padding:2px 8px;background:var(--surface);font-family:var(--mono);font-size:12.5px}
+.pick .dom{font-family:var(--mono);font-size:12.5px;color:var(--muted)}
+.comp textarea{width:100%;border:1px solid var(--line);border-radius:6px;padding:8px;background:var(--surface);resize:vertical;min-height:96px}
+.cbtns{display:flex;flex-wrap:wrap;gap:6px}
+.cbtns button{border:1px solid var(--line);background:var(--surface);border-radius:6px;padding:5px 10px}
+@media (max-width:520px){ .pick{padding-left:0} }
+
+.banner{position:fixed;z-index:30;top:calc(54px + env(safe-area-inset-top,0px));right:calc(14px + env(safe-area-inset-right,0px));width:min(340px,calc(100% - 28px));background:var(--surface);border:1px solid var(--fg);border-radius:10px;padding:10px 12px;display:grid;gap:6px}
+.banner .body{cursor:pointer;display:grid;gap:2px}
+.banner .btns{display:flex;gap:6px;flex-wrap:wrap}
+.banner .btns button{border:1px solid var(--line);background:var(--surface);border-radius:6px;padding:3px 9px}
+.toast{position:fixed;z-index:40;left:50%;transform:translateX(-50%);bottom:calc(46px + env(safe-area-inset-bottom,0px));background:var(--fg);color:var(--surface);border-radius:6px;padding:6px 12px;display:flex;gap:12px;align-items:center;max-width:calc(100% - 32px)}
+.toast button{border:1px solid var(--surface);background:transparent;color:var(--surface);border-radius:4px;padding:0 8px}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px;color:var(--muted);font-size:12px;justify-content:center}
+@media (prefers-reduced-motion:no-preference){ .toast,.banner{animation:in .12s ease-out} }
+@keyframes in{from{opacity:.5}to{opacity:1}}
+</style>
+
+<div class="app">
+  <div class="bar">
+    <span class="name">Doormat</span>
+    <span class="rule">A notification opens one letter. The list is for catching up. Search always covers everything.</span>
+    <span class="grow"></span>
+    <button class="ghost" id="btnNew">New mail arrives <kbd>n</kbd></button>
+    <button class="ghost" id="btnReset">Reset</button>
+    <button class="tray" id="btnMail" aria-label="Show or hide mail"></button>
+  </div>
+  <div class="desk" id="desk"></div>
+  <div class="legend" id="legend"></div>
+</div>
+<div id="layer"></div>
+
+<script>
+// ---- sample mail (invented; every address is a placeholder) ----
+const DOMAIN='mydomain.example';
+const ME=['me@gmail.example','me@work.example','me@'+DOMAIN,'me@university.example'];
+const SEED = [
+ {id:'m1',d:100,acct:'work',to:'me@work.example',from:'GitHub',addr:'noreply@github.example',subj:'Your verification code',time:'09:41',box:'mat',code:'482913',
+  body:'Your GitHub verification code is 482913.\n\nIt expires in 10 minutes. If you did not request it, ignore this email.'},
+ {id:'m2',d:99,acct:'work',to:'me@work.example',from:'Oksana Hrytsenko',addr:'oksana@example.org',subj:'Re: Load test window on Thursday',time:'09:30',box:'mat',thread:'t1',
+  body:'Thursday 14:00 works. I will keep the generator box up until you confirm the run finished.'},
+ {id:'m3',d:98,acct:'work',to:'me@work.example',from:'Marko Bilyk',addr:'marko@example.org',subj:'Re: Load test window on Thursday',time:'09:12',box:'mat',thread:'t1',
+  body:'Fine by me. Can we cap it at 2,000 requests per second this time? Last run tripped the rate limiter on staging.'},
+ {id:'m4',d:97,acct:'work',to:'me@work.example',from:'Oksana Hrytsenko',addr:'oksana@example.org',subj:'Load test window on Thursday',time:'08:55',box:'mat',thread:'t1',
+  body:'Proposing Thursday 14:00-15:00 for the next load test. Shout if that clashes with anything.'},
+ {id:'m11',d:96,acct:'self-hosted',to:'facebook@'+DOMAIN,from:'Meta Ads Support',addr:'case@support.meta.example',subj:'About your ad account review',time:'08:40',box:'mat',
+  body:'Hello,\n\nWe reviewed your ad account and need one more detail: the website the ads point to.\nReply to this email with the address and we will finish the review.'},
+ {id:'m5',d:95,acct:'personal',to:'me@gmail.example',from:'Lufthansa',addr:'booking@lufthansa.example',subj:'Your e-ticket: Kyiv-Warsaw-Lisbon, 12 Dec',time:'08:20',box:'mat',att:'e-ticket-LH7K2Q.pdf',ftext:'Passenger receipt. Booking LH7K2Q. Warsaw to Lisbon. Seat 14C.',until:'12 Dec',
+  body:'Booking reference: LH7K2Q\n\n12 Dec  WAW 07:35 -> LIS 11:05  LH 1172\nSeat 14C. One cabin bag.\n\nOnline check-in opens 23 hours before departure. Your e-ticket is attached.'},
+ {id:'m6',d:94,acct:'self-hosted',to:'hetzner@'+DOMAIN,from:'Hetzner',addr:'billing@hetzner.example',subj:'Invoice R0048213 for November',time:'07:58',box:'mat',att:'R0048213.pdf',ftext:'Invoice R0048213. Cloud server CX22. Total EUR 8.21.',
+  body:'Your invoice for November is attached.\n\nTotal: EUR 8.21\nPaid by: card ending 4410'},
+ {id:'m7',d:93,acct:'personal',to:'me@gmail.example',from:'Monobank',addr:'no-reply@bank.example',subj:'Login code',time:'07:31',box:'mat',code:'7710',
+  body:'Code to confirm sign-in: 7710\n\nNever share this code with anyone.'},
+ {id:'m8',d:92,acct:'work',to:'me@work.example',from:'App Store Connect',addr:'no_reply@apple.example',subj:'Build 1.8.2 (214) has completed processing',time:'07:02',box:'mat',
+  body:'The build 1.8.2 (214) for iOS has completed processing and is ready for testing.'},
+ {id:'m10',d:85,acct:'personal',to:'me@gmail.example',from:'Nova Poshta',addr:'info@delivery.example',subj:'Parcel 2045 0019 3381 is at branch 14',time:'Yesterday',box:'mat',link:'Track parcel',
+  body:'Your parcel from Pen Store is waiting at branch 14 until 29 Nov.\nShow this number at the desk: 2045 0019 3381'},
+ {id:'k1',d:70,acct:'work',to:'me@work.example',from:'Marko Bilyk',addr:'marko@example.org',subj:'Review: releaser delete checker, round 6',time:'Mon',box:'pin',
+  body:'Round 6 is up. The default-deny table is in the description. No rush, but before Friday if you can.'},
+ {id:'k2',d:69,acct:'personal',to:'me@gmail.example',from:'Tax office',addr:'notice@tax.example',subj:'Quarterly declaration due 9 Dec',time:'Mon',box:'pin',
+  body:'Your quarterly declaration is due by 9 December. File it in the online cabinet.'},
+ {id:'r1',d:60,acct:'personal',to:'booking@'+DOMAIN,from:'Booking.com',addr:'noreply@booking.example',subj:'Confirmation: Lisbon, 12-16 Dec',time:'18 Nov',box:'pin',att:'confirmation.pdf',ftext:'Casa do Bairro. Confirmation 4471.203.118. Four nights.',until:'16 Dec',
+  body:'Casa do Bairro, Lisbon\nCheck-in 12 Dec from 15:00, check-out 16 Dec until 11:00\nConfirmation number 4471.203.118'},
+ {id:'r2',d:59,acct:'personal',to:'me@gmail.example',from:'Insurer',addr:'policy@insurer.example',subj:'Travel policy TR-88120',time:'18 Nov',box:'pin',att:'policy-TR-88120.pdf',ftext:'Travel policy TR-88120. Medical cover EUR 50,000.',until:'17 Dec',
+  body:'Your travel policy TR-88120 is active 11-17 Dec. Emergency line: +00 000 000 000.'},
+ {id:'o1',d:55,acct:'self-hosted',to:'penstore@'+DOMAIN,from:'Pen Store',addr:'orders@penstore.example',subj:'Order 58213 has shipped: Lamy Safari fountain pen',time:'17 Nov',box:'away',link:'Track parcel',
+  body:'Good news: your order 58213 is on its way.\n1 x Lamy Safari fountain pen, charcoal, fine nib\nCarrier: Nova Poshta, parcel 2045 0019 3381'},
+ {id:'o2',d:54,acct:'self-hosted',to:'penstore@'+DOMAIN,from:'Pen Store',addr:'orders@penstore.example',subj:'Order 58213 confirmed',time:'15 Nov',box:'away',att:'receipt-58213.pdf',ftext:'Receipt 58213. Lamy Safari fountain pen, charcoal. UAH 1,450.',link:'View order',
+  body:'Thanks for your order 58213.\n1 x Lamy Safari fountain pen, charcoal, fine nib\nTotal: UAH 1,450'},
+ {id:'a1',d:50,acct:'self-hosted',to:'cloudflare@'+DOMAIN,from:'Cloudflare',addr:'noreply@cloudflare.example',subj:'Confirm your email address',time:'14 Nov',box:'away',code:'X7Q-29K',
+  body:'Enter this code to confirm your email address: X7Q-29K'},
+ {id:'o3',d:45,acct:'personal',to:'me@gmail.example',from:'Rozetka',addr:'orders@shop.example',subj:'Order 771204 is on its way: USB-C hub',time:'9 Nov',box:'away',link:'Track parcel',
+  body:'Your order 771204 has been handed to the carrier.\n1 x USB-C hub, 7 ports\nExpected delivery: 11 Nov'},
+ {id:'o4',d:40,acct:'self-hosted',to:'hetzner@'+DOMAIN,from:'Hetzner',addr:'billing@hetzner.example',subj:'Invoice R0047102 for October',time:'1 Nov',box:'away',att:'R0047102.pdf',ftext:'Invoice R0047102. Cloud server CX22. Total EUR 8.21.',
+  body:'Your invoice for October is attached.\n\nTotal: EUR 8.21'},
+ {id:'o5',d:20,acct:'personal',to:'me@gmail.example',from:'Rozetka',addr:'orders@shop.example',subj:'Order 765018 delivered: mechanical keyboard',time:'2 Oct',box:'away',link:'View order',
+  body:'Your order 765018 was delivered on 2 Oct.\n1 x Mechanical keyboard, 75 percent'},
+ {id:'o6',d:10,acct:'personal',to:'me@gmail.example',from:'Pen Store',addr:'orders@penstore.example',subj:'Order 51877 has shipped: ink cartridges',time:'3 Aug',box:'away',link:'Track parcel',
+  body:'Your order 51877 is on its way.\n2 x Lamy T10 ink cartridges, blue'},
+ {id:'s1',d:91,acct:'personal',to:'me@gmail.example',from:'Rozetka',addr:'promo@shop.example',subj:'Black Friday: up to 60% off laptops',time:'09:05',box:'junk',unsub:true,
+  why:{src:'Gmail',lines:['Gmail does not say why','SPF pass','DKIM pass (shop.example)','DMARC pass']},
+  body:'Black Friday starts now. Up to 60% off laptops, phones and more.'},
+ {id:'s2',d:90,acct:'self-hosted',to:'admin@'+DOMAIN,from:'Mail Admin',addr:'admin@mailbox-quota.example',subj:'Your mailbox is 98% full, verify now',time:'08:47',box:'junk',
+  why:{src:'Stalwart',lines:['PHISHING_SUBJECT (3.50)','RBL_SPAMHAUS_CSS (2.00)','DMARC_POLICY_REJECT (2.00)','score 8.50, threshold 5.00']},
+  body:'Your mailbox is almost full. Click to verify your account within 24 hours or it will be suspended.'},
+ {id:'s3',d:89,acct:'outlook',to:'me@university.example',from:'Iryna Kovalenko',addr:'iryna@accounting.example',subj:'Signed act for October attached',time:'08:10',box:'junk',att:'act-october.pdf',ftext:'Act of completed work, October.',
+  why:{src:'Microsoft',lines:['Category: BULK','Verdict: spam (SFV:SPM)','SPF pass, DKIM none']},
+  body:'Hello, the signed act for October is attached. Please confirm you received it.'},
+ {id:'s4',d:84,acct:'personal',to:'me@gmail.example',from:'Crypto Signals VIP',addr:'vip@signals.example',subj:'+340% this week, join the closed group',time:'Yesterday',box:'junk',
+  why:{src:'Gmail',lines:['Gmail does not say why','SPF fail','DKIM none','DMARC fail']},
+  body:'Join the closed group. Only 12 places left.'},
+ {id:'s5',d:83,acct:'work',to:'me@work.example',from:'DevTools Weekly',addr:'news@devtools.example',subj:'Issue 212: what changed in SQLite 3.52',time:'Yesterday',box:'junk',unsub:true,
+  why:{src:'Gmail',lines:['Gmail does not say why','SPF pass','DKIM pass (devtools.example)','DMARC pass']},
+  body:'This week: SQLite 3.52, a faster FTS5 merge, and three tools worth a look.'}
+];
+const INCOMING = [
+ {acct:'work',to:'me@work.example',from:'DigitalOcean',addr:'support@do.example',subj:'Your sign-in code',code:'905 114',body:'Use 905 114 to finish signing in. The code is valid for 5 minutes.'},
+ {acct:'self-hosted',to:'instagram@'+DOMAIN,from:'Instagram',addr:'security@mail.instagram.example',subj:'Is this your new phone number?',body:'Someone added a phone number to your account.\nIf this was not you, reply to this email and we will lock the account.'},
+ {acct:'personal',to:'me@gmail.example',from:'Lufthansa',addr:'booking@lufthansa.example',subj:'Gate change: LH 1172 now departs from B14',until:'12 Dec',body:'Your flight LH 1172 on 12 Dec now departs from gate B14. Departure time is unchanged.'}
+];
+const WHERE = {mat:'On the mat',pin:'On the board',away:'Put away',bin:'Erased',junk:'Junk'};
+
+let mail, S;
+function reset(){ mail = SEED.map(m=>({...m}));
+  S = {open:true,force:null,openId:null,sel:0,exp:null,q:'',files:false,narrow:null,rsel:0,focusQ:false,compose:null,junkSeen:[],undo:[],toast:null,canUndo:false,banner:null,fromNotif:false,nIn:0}; }
+const esc = s => String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const byId = id => mail.find(m=>m.id===id);
+function rowsOf(box){ const out=[], seen={};
+  for(const m of mail){ if(m.box!==box) continue; const k=m.thread||m.id; if(seen[k]){ seen[k].ids.push(m.id); } else { seen[k]={ids:[m.id],m}; out.push(seen[k]); } }
+  return out; }
+function rowFor(id){ const m=byId(id); return m? rowsOf(m.box).find(r=>r.ids.includes(id)) : null; }
+function pins(){ const p=rowsOf('pin'); return p.filter(r=>r.m.until).concat(p.filter(r=>!r.m.until)); }
+function junkNew(){ return rowsOf('junk').filter(r=>!S.junkSeen.includes(r.m.id)); }
+function listRows(){ return rowsOf('mat').concat(junkNew()); }
+function toFront(ids){ const a=mail.filter(m=>ids.includes(m.id)); mail=a.concat(mail.filter(m=>!ids.includes(m.id))); }
+
+function view(){
+  if(!S.open) return 'hidden';
+  if(S.compose && S.compose.mode==='new') return 'write';
+  if(S.openId && rowFor(S.openId)) return 'open';
+  if(S.q.trim() || S.files) return 'find';
+  if(S.force==='board') return 'board';
+  if(listRows().length) return 'list';
+  return 'board';
+}
+function current(){
+  const v=view();
+  if(v==='list') return listRows()[S.sel];
+  if(v==='open') return rowFor(S.openId);
+  if(v==='board') return pins()[S.sel];
+  return null;
+}
+
+// ---- search ----
+const words = () => S.q.toLowerCase().split(/\s+/).filter(Boolean);
+const reEsc = w => w.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+// a typed word matches the START of a word, so "pen" finds "pen" and "penstore" but not "opens"
+const startRe = (w,flags) => new RegExp('(^|[^\\p{L}\\p{N}])('+reEsc(w)+')',flags);
+const has = (text,w) => startRe(w,'iu').test(text);
+function mark(text,ws){ let h=esc(text); for(const w of ws) h=h.replace(startRe(esc(w),'giu'),'$1<mark>$2</mark>'); return h; }
+function hay(m,files){ return (files? [m.att,m.from,m.subj,m.ftext] : [m.from,m.addr,m.to,m.subj,m.body,m.att,m.code,m.link,m.ftext]).filter(Boolean).join('\n'); }
+function found(){
+  const ws=words();
+  let res=mail.filter(m=>m.box!=='bin' && (S.files? !!m.att : ws.length>0) && ws.every(w=>has(hay(m,S.files),w)));
+  res.sort((a,b)=>b.d-a.d);
+  const senders={}; res.forEach(m=>senders[m.from]=(senders[m.from]||0)+1);
+  if(S.narrow) res=res.filter(m=>m.from===S.narrow);
+  return {res,senders};
+}
+function hitLine(m,ws){
+  const hit=t=>ws.some(w=>has(t,w));
+  const body=m.body.split('\n').filter(Boolean);
+  const inBody=body.find(hit);
+  if(inBody) return mark(inBody,ws);
+  if(m.ftext && hit(m.ftext) && !hit(m.subj) && !hit(m.from)) return `inside ${esc(m.att)}: ${mark(m.ftext,ws)}`;
+  return esc(body[0]||'');
+}
+
+// ---- rendering ----
+const K = t => `<kbd>${t}</kbd>`;
+const B = (k,label,key,cls='') => `<button data-act="${k}" class="${cls}">${label}${key?' '+K(key):''}</button>`;
+function clipped(ms){ return ms.length>1?`<div class="clip"><div class="lbl">Clipped behind it: ${ms.length-1} earlier</div>${ms.slice(1).map(m=>`<div><div class="meta"><b>${esc(m.from)}</b> · ${esc(m.time)}</div><pre>${esc(m.body)}</pre></div>`).join('')}</div>`:''; }
+function chips(m){ const x=[];
+  if(m.code) x.push(`<button class="code" data-act="copy" title="Copy code and put away">${esc(m.code)}<i>copy</i></button>`);
+  if(m.link) x.push(`<button class="link" data-link="${m.id}">${esc(m.link)} ↗</button>`);
+  if(m.att) x.push(`<span class="att">${esc(m.att)}</span>`);
+  return x.length?`<div class="r3">${x.join('')}</div>`:''; }
+function searchBar(){ return `<div class="sbar"><input id="q" type="search" placeholder="Search everything" value="${esc(S.q)}" autocomplete="off" aria-label="Search everything">
+  <button data-files="1" aria-pressed="${S.files}">Files</button><button data-write="1">Write</button></div>`; }
+function composer(){
+  const c=S.compose, reply=c.mode==='reply';
+  const opts=[...(reply&&c.arrived?[c.arrived]:[]),...ME.filter(a=>a!==c.arrived)];
+  return `<div class="comp">
+    <div class="frow"><span class="lbl">From</span><button class="fromv ${c.from?'':'need'}" data-cfrom="toggle">${c.from?esc(c.from):'Choose who this is from'}</button>
+      ${reply&&c.from===c.arrived?'<span class="meta">the address it was sent to</span>':''}</div>
+    ${c.picking?`<div class="pick">${opts.map(a=>`<button data-cfrom="${esc(a)}">${esc(a)}</button>`).join('')}
+      <input id="calias" placeholder="any-name" value="${esc(c.alias||'')}" aria-label="New address on your domain"><span class="dom">@${DOMAIN}</span><button data-cfrom="alias">Use</button></div>`:''}
+    ${reply?`<div class="frow"><span class="lbl">To</span><span>${esc(c.to)}</span></div>`
+      :`<div class="frow"><label class="lbl" for="cto">To</label><input id="cto" value="${esc(c.to)}" autocomplete="off"></div>
+        <div class="frow"><label class="lbl" for="csubj">Subject</label><input id="csubj" value="${esc(c.subj)}" autocomplete="off"></div>`}
+    <textarea id="cbody" rows="5" placeholder="Plain text" aria-label="Message">${esc(c.body)}</textarea>
+    ${c.files.length?`<div class="r3">${c.files.map(f=>`<span class="att">${esc(f)}</span>`).join('')}</div>`:''}
+    <div class="cbtns"><button data-csend="1" class="primary">Send ${K('⌘Enter')}</button><button data-cattach="1">Attach a file</button><input type="file" id="cfile" multiple hidden><button data-ccancel="1">Cancel ${K('Esc')}</button></div>
+  </div>`;
+}
+const replying = id => S.compose && S.compose.mode==='reply' && S.compose.id===id;
+function sheetLetter(r){
+  const ms=r.ids.map(byId), m=ms[0], box=m.box;
+  let cap, acts;
+  if(box==='mat'){ cap=S.fromNotif?'New mail':'On the mat';
+    acts=(m.code? B('copy','Copy code and put away','C','primary')+B('del','Put away','⌫') : B('del','Put away','⌫','primary')) + B('reply','Reply','R') + B('pin', m.until?`Pin until ${esc(m.until)}`:'Pin','P') + B('bin','Erase','⇧⌫');
+  } else if(box==='pin'){ cap=`On the board${m.until?` · until ${esc(m.until)}`:''}`;
+    acts=B('del','Take down and put away','⌫','primary')+B('reply','Reply','R')+B('bin','Erase','⇧⌫')+`<p class="say">${m.until?`It comes down by itself after ${esc(m.until)}.`:'It stays until you take it down.'}</p>`;
+  } else { cap=WHERE[box]; acts=(box==='away'? B('reply','Reply','R')+B('pin','Pin','P'):'')+B('mat','Back on the mat','M'); }
+  return `<div class="sheet" role="dialog" aria-label="Letter"><div class="cap"><span>${cap}</span><span>${K('Esc')} ${S.fromNotif?'hide':'back'}</span></div>
+    <div class="letter">
+      <div class="meta"><b>${esc(m.from)}</b> &lt;${esc(m.addr)}&gt; · to ${esc(m.to)} · ${esc(m.time)}</div>
+      <h2>${esc(m.subj)}</h2>
+      ${m.code?`<div class="bigcode">${esc(m.code)}</div>`:''}
+      <pre>${esc(m.body)}</pre>
+      ${m.link||m.att?`<div class="r3">${m.link?`<button class="link" data-link="${m.id}">${esc(m.link)} ↗</button>`:''}${m.att?`<span class="att">${esc(m.att)}</span>`:''}</div>`:''}
+      ${clipped(ms)}
+      ${replying(m.id)?composer():''}
+    </div>${replying(m.id)?'':`<div class="acts">${acts}</div>`}</div>`;
+}
+function sheetList(){
+  const mat=rowsOf('mat'), jn=junkNew(), all=mat.concat(jn);
+  const row=(r,i)=>{ const m=r.m, junk=m.box==='junk', on=i===S.sel, ex=S.exp===m.id, ms=r.ids.map(byId);
+    return `<div class="row ${on?'on':''} ${junk?'jk':''}" data-lrow="${i}">
+      <div class="r1"><span class="from">${esc(m.from)}</span><span class="acct">${esc(m.acct)}</span>${r.ids.length>1?`<span class="cnt">${r.ids.length}</span>`:''}${junk&&m.unsub?'<span class="tag">can unsubscribe</span>':''}<span class="time">${esc(m.time)}</span></div>
+      <div class="r2">${esc(m.subj)}<span class="snip"> · ${esc(m.body.split('\n')[0])}</span></div>
+      ${junk?`<div class="why">${esc(m.why.src)}: ${esc(m.why.lines[m.why.src==='Gmail'?1:0])}</div>`:''}
+      ${chips(m)}
+      ${ex?`<div class="inl"><div class="meta">to ${esc(m.to)}</div><pre>${esc(m.body)}</pre>${junk?`<ul>${m.why.lines.map(l=>`<li>${esc(l)}</li>`).join('')}</ul>`:''}${clipped(ms)}${replying(m.id)?composer():''}</div>`:''}
+    </div>`; };
+  const cur=all[S.sel], cj=cur&&cur.m.box==='junk';
+  const acts = !cur||S.compose? '' : cj
+    ? B('del','Seen','⌫','primary')+B('rescue','Not junk','I')+(cur.m.unsub?B('unsub','Unsubscribe','U'):'')+B('open','Open','Enter')+`<p class="say">Seen junk leaves the list and is removed by itself within about 30 days.${cur.m.unsub?'':' No trustworthy unsubscribe for this sender.'}</p>`
+    : B('del','Put away','⌫','primary')+B('open','Open','Enter')+B('reply','Reply','R')+B('pin',cur.m.until?`Pin until ${esc(cur.m.until)}`:'Pin','P')+(cur.m.code?B('copy','Copy code','C'):'')+B('bin','Erase','⇧⌫');
+  return `<div class="sheet" role="dialog" aria-label="Mail">${searchBar()}<div class="cap"><span>${mat.length?`On the mat · ${mat.length}`:'Nothing on the mat'}</span><span>${K('Esc')} hide</span></div>
+    <div class="rows">${mat.map((r,i)=>row(r,i)).join('')}
+      ${jn.length?`<div class="group jk">Junk · ${jn.length} <small>· look once, then it goes by itself</small></div>${jn.map((r,i)=>row(r,mat.length+i)).join('')}`:''}
+    </div>${acts?`<div class="acts">${acts}</div>`:''}</div>`;
+}
+function sheetBoard(){
+  const p=pins(), dated=p.filter(r=>r.m.until), todo=p.filter(r=>!r.m.until), ln=listRows().length;
+  const row=(r)=>{ const i=p.indexOf(r), m=r.m; return `<div class="row ${i===S.sel?'on':''}" data-prow="${i}">
+    <div class="r1"><span class="from">${esc(m.from)}</span>${m.until?`<span class="until">until ${esc(m.until)}</span>`:''}<span class="time">${esc(m.time)}</span></div>
+    <div class="r2">${esc(m.subj)}<span class="snip"> · ${esc(m.body.split('\n')[0])}</span></div></div>`; };
+  const jr=rowsOf('junk').length, extra=(jr&&!junkNew().length?`<button data-go="junk">Junk again · ${jr}</button>`:'')+(ln?`<button data-go="mat">Back to the mat ${K('Tab')}</button>`:'');
+  return `<div class="sheet" role="dialog" aria-label="Board">${searchBar()}<div class="cap"><span>${ln?'The board':'Nothing on the mat · the board'}</span><span>${K('Esc')} ${ln?'back':'hide'}</span></div>
+    <div class="rows">
+      ${dated.length?`<div class="group">Until a date <small>· comes down by itself</small></div>${dated.map(row).join('')}`:''}
+      ${todo.length?`<div class="group">Until you take it down</div>${todo.map(row).join('')}`:''}
+      ${!p.length?'<div class="empty">Nothing pinned.</div>':''}
+    </div>${extra?`<div class="acts">${extra}</div>`:''}</div>`;
+}
+function sheetFind(){
+  const ws=words(), {res,senders}=found();
+  if(S.rsel>=res.length) S.rsel=Math.max(0,res.length-1);
+  const top=Object.entries(senders).sort((a,b)=>b[1]-a[1]).slice(0,4);
+  const narrow = top.length>1 ? `<div class="chips"><span>Only from</span>${top.map(([n,c])=>`<button data-narrow="${esc(n)}" aria-pressed="${S.narrow===n}">${esc(n)} ${c}</button>`).join('')}</div>` : '';
+  const row=(m,i)=> S.files
+    ? `<div class="row ${i===S.rsel?'on':''}" data-open="${m.id}"><div class="r1"><span class="fname">${mark(m.att,ws)}</span><span class="where">${WHERE[m.box]}</span><span class="time">${esc(m.time)}</span></div>
+        <div class="r2">${mark(m.from,ws)}<span class="snip"> · ${mark(m.subj,ws)}</span></div>${ws.length&&m.ftext&&ws.some(w=>has(m.ftext,w))?`<div class="hit">inside the file: ${mark(m.ftext,ws)}</div>`:''}</div>`
+    : `<div class="row ${i===S.rsel?'on':''}" data-open="${m.id}"><div class="r1"><span class="from">${mark(m.from,ws)}</span><span class="acct">${esc(m.acct)}</span><span class="where">${WHERE[m.box]}</span><span class="time">${esc(m.time)}</span></div>
+        <div class="r2">${mark(m.subj,ws)}</div><div class="hit">${hitLine(m,ws)}</div>${m.link||m.code?`<div class="r3">${m.code?`<button class="code" data-copyid="${m.id}">${esc(m.code)}<i>copy</i></button>`:''}${m.link?`<button class="link" data-link="${m.id}">${esc(m.link)} ↗</button>`:''}</div>`:''}</div>`;
+  return `<div class="sheet" role="dialog" aria-label="Search">${searchBar()}
+    <div class="cap"><span>${S.files?(ws.length?`Files · ${res.length}`:`All files · ${res.length}`):`Found · ${res.length}`}</span><span>newest first · ${K('Esc')} clear</span></div>
+    ${narrow}
+    <div class="rows">${res.length? res.map(row).join('') : `<div class="empty">Nothing found for "${esc(S.q)}". The start of a word is enough.</div>`}</div></div>`;
+}
+function sheetWrite(){ return `<div class="sheet" role="dialog" aria-label="Write"><div class="cap"><span>New email</span><span>${K('Esc')} cancel</span></div>${composer()}</div>`; }
+function render(){
+  const v=view();
+  if(v==='list'||v==='board'){ const n=(v==='list'?listRows():pins()).length; if(S.sel>=n) S.sel=Math.max(0,n-1); }
+  document.getElementById('desk').innerHTML = v==='hidden' ? `<p class="hint">The window is hidden. A notification brings one letter to you.<br>Press ${K('Space')} or click Mail to open it.</p>`
+    : v==='write' ? sheetWrite() : v==='open' ? sheetLetter(current()) : v==='find' ? sheetFind() : v==='list' ? sheetList() : sheetBoard();
+  const mn=rowsOf('mat').length, jn=junkNew().length;
+  document.getElementById('btnMail').innerHTML=`Mail <span class="n">${mn}</span>${jn?` <span class="n">+ ${jn} junk</span>`:''}`;
+  let h='';
+  if(S.banner){ const m=byId(S.banner); if(m) h+=`<div class="banner" role="status"><div class="body" data-banner="open"><div class="r1"><span class="from">${esc(m.from)}</span><span class="acct">${esc(m.acct)}</span><span class="time">now</span></div><div class="r2">${esc(m.subj)}</div><div class="snip">${esc(m.body.split('\n')[0])}</div></div>
+    <div class="btns">${m.code?`<button data-banner="copy">Copy ${esc(m.code)} and put away</button>`:''}<button data-banner="away">Put away</button></div></div>`; }
+  if(S.toast) h+=`<div class="toast" role="status"><span>${esc(S.toast)}</span>${S.canUndo&&S.undo.length?`<button data-undo="1">Take back ${K('Z')}</button>`:''}</div>`;
+  document.getElementById('layer').innerHTML=h;
+  document.getElementById('legend').innerHTML=`<span>${K('⌫')} put away</span><span>${K('Enter')} open</span><span>${K('R')} reply</span><span>${K('P')} pin</span><span>${K('C')} copy code</span><span>${K('⇧⌫')} erase</span><span>${K('Z')} take back</span><span>${K('/')} search</span><span>${K('Tab')} board</span><span>${K('Esc')} hide</span>`;
+  const on=document.querySelector('.row.on'); if(on) on.scrollIntoView({block:'nearest'});
+  // focus: writing first, then the search box
+  const end=el=>{ if(!el) return; el.focus(); try{ el.setSelectionRange(el.value.length,el.value.length); }catch(e){} };
+  if(S.compose){ const c=S.compose; end(document.getElementById(c.focus || (c.picking?'calias': c.mode==='new'&&!c.to?'cto':'cbody'))); }
+  else if(S.focusQ || v==='find' || v==='board') end(document.getElementById('q'));
+}
+
+// ---- behaviour ----
+let toastT, bannerT;
+function toast(t,undoable){ S.toast=t; S.canUndo=!!undoable; clearTimeout(toastT); toastT=setTimeout(()=>{S.toast=null;render();},10000); }
+function pushUndo(u){ S.undo.push({prev:[],seen:[],...u}); if(S.undo.length>10) S.undo.shift(); }
+function done(){ if(S.fromNotif){ S.open=false; S.fromNotif=false; } S.openId=null; S.exp=null; }
+function move(r,to,label){
+  pushUndo({prev:r.ids.map(id=>[id,byId(id).box])});
+  r.ids.forEach(id=>byId(id).box=to);
+  if(to==='mat') toFront(r.ids);
+  toast(label,true); done();
+}
+function copy(m,then){
+  const ok=()=>then(`Copied ${m.code}`), no=()=>then(`Code ${m.code} (copying is blocked in this view)`);
+  try{ navigator.clipboard.writeText(m.code.replace(/\s/g,'')).then(ok,no); }catch(e){ no(); }
+}
+function act(kind){
+  const v=view(), r=current(); if(!r) return;
+  const m=r.m, box=m.box, inMail=(v==='list'||v==='open');
+  if(kind==='del'){
+    if(box==='mat' && inMail) move(r,'away','Put away. Search finds it.');
+    else if(box==='junk' && v==='list'){ pushUndo({seen:[m.id]}); S.junkSeen.push(m.id); S.exp=null; toast('Junk left to go by itself.',true); }
+    else if(box==='pin' && v==='open') move(r,'away','Taken down and put away.');
+    else return;
+  }
+  else if(kind==='open'){ if(v==='list') S.exp = S.exp===m.id?null:m.id; else if(v==='board') S.openId=m.id; else return; }
+  else if(kind==='reply' && inMail && box!=='junk' && box!=='bin'){ if(v==='list') S.exp=m.id;
+    S.compose={mode:'reply',id:m.id,from:m.to,arrived:m.to,to:m.addr,subj:'Re: '+m.subj,body:'',files:[],picking:false}; }
+  else if(kind==='copy' && m.code){ return copy(m,msg=>{ if(box==='mat'){ move(r,'away',msg+' and put away.'); } else toast(msg); render(); }); }
+  else if(kind==='pin' && inMail && (box==='mat'||box==='away')) move(r,'pin', m.until?`Pinned until ${m.until}. It comes down by itself after that.`:'Pinned. It stays on the board until you take it down.');
+  else if(kind==='bin' && inMail && box!=='bin') move(r,'bin','Erased for good.');
+  else if(kind==='mat' && v==='open' && box!=='mat'){ move(r,'mat','Back on the mat.'); clearFind(); S.force=null; S.sel=0; }
+  else if(kind==='rescue' && box==='junk' && v==='list'){ move(r,'mat','Back on the mat, and reported as not junk.'); S.sel=0; }
+  else if(kind==='unsub' && box==='junk' && v==='list'){ if(!m.unsub) toast('No trustworthy unsubscribe for this sender. Unsubscribing would confirm your address.'); else move(r,'bin',`Unsubscribed from ${m.from}. Message erased.`); }
+  else return;
+  render();
+}
+function showLetter(id){ const m=byId(id); if(!m) return;
+  if(m.box==='mat'||m.box==='junk'){ clearFind(); S.force=null; S.openId=null; S.sel=Math.max(0,listRows().findIndex(r=>r.ids.includes(id))); S.exp=rowFor(id).m.id; }
+  else S.openId=id; }
+function undo(){
+  const u=S.undo.pop(); if(!u) return;
+  u.prev.forEach(([id,b])=>byId(id).box=b); if(u.prev.length) toFront(u.prev.map(x=>x[0]));
+  S.junkSeen=S.junkSeen.filter(id=>!u.seen.includes(id));
+  S.open=true; S.fromNotif=false; S.openId=null; S.exp=null; S.compose=null;
+  if(u.compose){ S.compose={...u.compose,focus:null}; if(u.compose.mode==='reply') showLetter(u.compose.id); toast('Back in your draft. Nothing was sent.'); return render(); }
+  const b=u.prev.length?u.prev[0][1]:'junk', id=u.prev.length?u.prev[0][0]:u.seen[0];
+  clearFind(); S.force = b==='pin'?'board':null;
+  const rows = b==='pin'?pins():listRows(); S.sel=Math.max(0,rows.findIndex(r=>r.ids.includes(id)));
+  if(b==='away'||b==='bin') S.openId=id;
+  toast('Taken back.'); render();
+}
+function notify(){
+  const src=INCOMING[S.nIn%INCOMING.length]; S.nIn++;
+  const m={...src,id:'n'+S.nIn,d:200+S.nIn,time:'now',box:'mat'};
+  if(view()==='list') S.sel++;
+  mail.unshift(m);
+  S.banner=m.id; clearTimeout(bannerT); bannerT=setTimeout(()=>{S.banner=null;render();},9000); render();
+}
+function clearFind(){ S.q=''; S.files=false; S.narrow=null; S.rsel=0; S.focusQ=false; }
+function openFound(id){ const m=byId(id); if(!m) return;
+  if(m.box==='junk') S.junkSeen=S.junkSeen.filter(x=>x!==rowFor(id).m.id);
+  showLetter(id); }
+function go(where){ S.openId=null; S.exp=null; S.sel=0; clearFind();
+  if(where==='junk'){ S.junkSeen=[]; S.force=null; S.sel=rowsOf('mat').length; }
+  else S.force = where==='mat'?null:where;
+  render(); }
+function writeNew(){ S.compose={mode:'new',from:null,to:'',subj:'',body:'',files:[],picking:true,focus:'cto'}; render(); }
+function cancelCompose(){ const c=S.compose; if(!c) return; S.compose=null;
+  if(c.body.trim()||c.to&&c.mode==='new'){ pushUndo({compose:c}); toast('Draft closed.',true); } render(); }
+function send(){
+  const c=S.compose; if(!c) return;
+  if(!c.from){ c.picking=true; c.focus='calias'; toast('Choose who this is from first.'); return render(); }
+  if(c.mode==='new' && !/.+@.+/.test(c.to)){ c.focus='cto'; toast('Add who it is to.'); return render(); }
+  const u={compose:{...c,files:[...c.files]},prev:[]};
+  if(c.mode==='reply'){ const r=rowFor(c.id); if(r&&r.m.box==='mat'){ u.prev=r.ids.map(id=>[id,'mat']); r.ids.forEach(id=>byId(id).box='away'); } }
+  pushUndo(u); S.compose=null;
+  toast(`Sent from ${c.from}.${u.prev.length?' Letter put away.':''}`,true); done(); render();
+}
+
+document.addEventListener('click',e=>{
+  const t=e.target.closest('[data-act],[data-undo],[data-banner],[data-go],[data-open],[data-lrow],[data-prow],[data-files],[data-write],[data-narrow],[data-link],[data-copyid],[data-cfrom],[data-csend],[data-cattach],[data-ccancel]');
+  if(e.target.id!=='q') S.focusQ=false;
+  if(!t) return;
+  if(t.dataset.cfrom){ const c=S.compose, k=t.dataset.cfrom; if(!c) return;
+    if(k==='toggle'){ c.picking=!c.picking; c.focus=c.picking?'calias':'cbody'; }
+    else if(k==='alias'){ const n=(c.alias||'').trim().replace(/@.*$/,''); if(!n){ toast('Type the name before the @.'); } else { c.from=n+'@'+DOMAIN; c.picking=false; c.focus=c.mode==='new'&&!c.to?'cto':'cbody'; } }
+    else { c.from=k; c.picking=false; c.focus=c.mode==='new'&&!c.to?'cto':'cbody'; }
+    return render(); }
+  if(t.dataset.csend) return send();
+  if(t.dataset.ccancel) return cancelCompose();
+  if(t.dataset.cattach){ const f=document.getElementById('cfile'); if(f) f.click(); return; }
+  if(t.dataset.link){ toast(`This would open "${byId(t.dataset.link).link}" in your browser.`); return render(); }
+  if(t.dataset.copyid){ return copy(byId(t.dataset.copyid),msg=>{ toast(msg); render(); }); }
+  if(t.dataset.act){ const lr=t.closest('[data-lrow]'); if(lr) S.sel=+lr.dataset.lrow; return act(t.dataset.act); }
+  if(t.dataset.undo) return undo();
+  if(t.dataset.files){ S.files=!S.files; S.narrow=null; S.rsel=0; S.focusQ=true; return render(); }
+  if(t.dataset.write) return writeNew();
+  if(t.dataset.narrow){ S.narrow = S.narrow===t.dataset.narrow?null:t.dataset.narrow; S.rsel=0; return render(); }
+  if(t.dataset.banner){
+    const id=S.banner, k=t.dataset.banner, m=byId(id); if(!m) return; S.banner=null;
+    const r=rowFor(id);
+    if(k==='open'){ if(S.open && view()==='list'){ showLetter(id); } else { S.fromNotif=!S.open; S.open=true; S.force=null; S.openId=id; } return render(); }
+    const keep={f:S.fromNotif,o:S.openId,x:S.exp}; S.fromNotif=false;
+    const finish=label=>{ move(r,'away',label); S.fromNotif=keep.f; S.openId=keep.o; S.exp=keep.x; render(); };
+    if(k==='away') return finish('Put away. Search finds it.');
+    if(k==='copy') return copy(m,msg=>finish(msg+' and put away.'));
+  }
+  if(t.dataset.go) return go(t.dataset.go);
+  if(t.dataset.open){ openFound(t.dataset.open); return render(); }
+  if(t.dataset.lrow){ if(e.target.closest('.comp')) return; S.sel=+t.dataset.lrow; const id=listRows()[S.sel].m.id; if(S.compose) return; S.exp = S.exp===id?null:id; return render(); }
+  if(t.dataset.prow){ S.sel=+t.dataset.prow; S.openId=pins()[S.sel].m.id; return render(); }
+});
+document.addEventListener('focusin',e=>{ if(e.target.id==='q') S.focusQ=true; });
+document.addEventListener('input',e=>{ const id=e.target.id, c=S.compose;
+  if(id==='q'){ S.q=e.target.value; S.narrow=null; S.rsel=0; S.focusQ=true; return render(); }
+  if(!c) return;
+  if(id==='cbody'){ c.body=e.target.value; c.focus='cbody'; } if(id==='cto'){ c.to=e.target.value; c.focus='cto'; } if(id==='csubj'){ c.subj=e.target.value; c.focus='csubj'; } if(id==='calias'){ c.alias=e.target.value; c.focus='calias'; }
+});
+document.addEventListener('change',e=>{ if(e.target.id==='cfile' && S.compose){ for(const f of e.target.files) S.compose.files.push(f.name); S.compose.focus='cbody'; render(); } });
+document.getElementById('btnNew').onclick=notify;
+document.getElementById('btnReset').onclick=()=>{ reset(); render(); };
+document.getElementById('btnMail').onclick=()=>{ S.open=!S.open; S.fromNotif=false; S.openId=null; S.compose=null; render(); };
+document.addEventListener('keydown',e=>{
+  const k=e.key, v=view(), stop=()=>e.preventDefault(), field=e.target.closest('input,textarea');
+  if(S.compose && k==='Enter' && (e.metaKey||e.ctrlKey)){ stop(); return send(); }
+  if(e.metaKey||e.ctrlKey||e.altKey) return;
+  if(S.compose){
+    if(k==='Escape'){ stop(); return cancelCompose(); }
+    if(k==='Enter' && field && field.id==='calias'){ stop(); const c=S.compose, n=(c.alias||'').trim().replace(/@.*$/,''); if(n){ c.from=n+'@'+DOMAIN; c.picking=false; c.focus=c.mode==='new'&&!c.to?'cto':'cbody'; render(); } return; }
+    return;
+  }
+  if(field && field.id==='q'){
+    if(k==='Escape'){ stop(); if(S.q||S.files) clearFind(); else if(v==='board'&&!S.force) S.open=false; else if(S.force) S.force=null; else { S.focusQ=false; field.blur(); } return render(); }
+    if(k==='ArrowDown'||k==='ArrowUp'){ stop(); const d=k==='ArrowDown'?1:-1; if(v==='find') S.rsel=Math.max(0,S.rsel+d); else S.sel=Math.max(0,S.sel+d); return render(); }
+    if(k==='Enter'){ stop(); if(v==='find'){ const m=found().res[S.rsel]; if(m){ openFound(m.id); render(); } } else if(v==='board'){ act('open'); } return; }
+    if(k==='Tab'){ stop(); return go(S.force==='board' ? 'mat' : 'board'); }
+    return;
+  }
+  if(field) return;
+  if(k==='Escape'){ stop(); S.banner=null;
+    if(S.exp) S.exp=null;
+    else if(S.openId){ S.openId=null; if(S.fromNotif){ S.open=false; S.fromNotif=false; } }
+    else if(S.q||S.files) clearFind();
+    else if(S.force) S.force=null;
+    else S.open=false;
+    return render(); }
+  if(k==='n'){ return notify(); }
+  if(k==='z'){ return undo(); }
+  if(v==='hidden'){ if(k===' '||k==='Enter'){ stop(); S.open=true; render(); } return; }
+  if(k===' '){ return stop(); }
+  if(k==='/'){ stop(); S.focusQ=true; return render(); }
+  if(k==='w'){ stop(); return writeNew(); }
+  if(k==='Tab'){ stop(); return go(S.force==='board' ? 'mat' : 'board'); }
+  if(k==='ArrowDown'||k==='j'){ stop(); S.sel++; S.exp=null; return render(); }
+  if(k==='ArrowUp'||k==='k'){ stop(); S.sel=Math.max(0,S.sel-1); S.exp=null; return render(); }
+  if(k==='Enter'){ stop(); return act('open'); }
+  if(k==='Backspace'||k==='Delete'){ stop(); return act(e.shiftKey?'bin':'del'); }
+  const map={p:'pin',c:'copy',m:'mat',r:'reply',i:'rescue',u:'unsub','#':'bin'};
+  if(map[k]){ stop(); return act(map[k]); }
+});
+
+reset(); render();
+</script>
