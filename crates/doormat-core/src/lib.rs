@@ -50,7 +50,9 @@ pub use facade::{CoreError, CoreResult, Doormat, SecretSource};
 pub use local::Local;
 pub use reconvert::ReconvertReport;
 pub use secrets::{KeychainSecrets, MemorySecrets, Secret, SecretError, SecretStore};
-pub use sync_loop::{LoopOptions, NO_ACCOUNT, SyncLoop, SyncObserver, SyncState, SyncWaker, caption, unsent};
+pub use sync_loop::{
+    LoopOptions, NO_ACCOUNT, REFUSED_NOTICE, SyncLoop, SyncObserver, SyncState, SyncWaker, caption, refused, unsent,
+};
 pub use push::{NETWORK_CHANGE, PushNotice, PushNoticeKind, PushStatus};
 pub use syncer::{
     ANNOUNCE_WINDOW, ARRIVAL_MEMORY, AccountTarget, AnyBackend, Cancel, Connector, JmapConnector, MailConnector, Syncer,

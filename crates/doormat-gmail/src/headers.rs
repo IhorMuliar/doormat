@@ -328,6 +328,11 @@ pub(crate) fn parse_date(value: &str) -> Option<Timestamp> {
         50..=999 => year + 1900,
         _ => year,
     };
+    // A sender controls this header: an absurd year is no date, never an
+    // overflow in the arithmetic below.
+    if !(1000..=9999).contains(&year) {
+        return None;
+    }
     let clock = tokens.get(i).copied().unwrap_or("00:00:00");
     i += 1;
     let mut parts = clock.split([':', '.']);
@@ -339,7 +344,9 @@ pub(crate) fn parse_date(value: &str) -> Option<Timestamp> {
     }
     let offset = tokens.get(i).map_or(0, |z| zone(z));
     let days = days_from_civil(year, mon, day);
-    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
+    days.checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?
+        .checked_sub(offset)
 }
 
 fn month(t: &str) -> Option<i64> {
@@ -438,6 +445,11 @@ mod tests {
         assert_eq!(parse_date("Sun, 22 Nov 2026 23.30.00 +0000"), Some(utc));
         assert_eq!(parse_date("1 Jan 1970 00:00:00 +0000"), Some(0));
         assert_eq!(parse_date("garbage"), None);
+        // Years a sender made up: no date, and no overflow.
+        assert_eq!(parse_date("1 Jan 9223372036854775807 00:00:00 +0000"), None);
+        assert_eq!(parse_date("1 Jan 99999999999 00:00:00 +0000"), None);
+        assert_eq!(parse_date("1 Jan -5 00:00:00 +0000"), None);
+        assert!(parse_date("31 Dec 9999 23:59:59 -2359").is_some());
         assert_eq!(parse_date("32 Jan 2026 00:00:00 +0000"), None);
     }
 }

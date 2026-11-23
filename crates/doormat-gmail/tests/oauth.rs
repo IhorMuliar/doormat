@@ -5,7 +5,7 @@
 
 mod fake;
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -19,21 +19,39 @@ fn client(f: &Fake) -> GoogleClient {
     GoogleClient::from_google_json(&f.client_json()).unwrap()
 }
 
+/// One request to the loopback listener at `redirect`'s port; the answer.
+fn get(redirect: &str, target: &str) -> String {
+    let url = url::Url::parse(redirect).unwrap();
+    let addr = format!("127.0.0.1:{}", url.port().unwrap());
+    let mut s = std::net::TcpStream::connect(&addr).unwrap();
+    write!(s, "GET {target} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/html\r\n\r\n").unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    out
+}
+
 /// Follows a redirect as a browser would: a stray favicon request first,
 /// then the redirect itself. Returns the page the listener answered with.
 fn browse(redirect: &str) -> String {
-    let url = url::Url::parse(redirect).unwrap();
-    let addr = format!("127.0.0.1:{}", url.port().unwrap());
-    let get = |target: &str| {
-        let mut s = std::net::TcpStream::connect(&addr).unwrap();
-        write!(s, "GET {target} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/html\r\n\r\n").unwrap();
-        let mut out = String::new();
-        s.read_to_string(&mut out).unwrap();
-        out
-    };
-    let favicon = get("/favicon.ico");
+    let favicon = get(redirect, "/favicon.ico");
     assert!(favicon.starts_with("HTTP/1.1 404"), "{favicon}");
-    get(&format!("{}?{}", url.path(), url.query().unwrap()))
+    let url = url::Url::parse(redirect).unwrap();
+    get(redirect, &format!("{}?{}", url.path(), url.query().unwrap()))
+}
+
+/// What the owner pastes, read as the CLI would: one line.
+fn paste_from(reader: std::io::PipeReader) -> doormat_gmail::PasteReader {
+    Box::new(move || {
+        let mut line = String::new();
+        std::io::BufReader::new(reader).read_line(&mut line).map(|_| line)
+    })
+}
+
+/// The `state` and the redirect address of an authorization URL.
+fn state_and_redirect(auth_url: &str) -> (String, String) {
+    let u = url::Url::parse(auth_url).unwrap();
+    let get = |k: &str| u.query_pairs().find(|(n, _)| n == k).unwrap().1.into_owned();
+    (get("state"), get("redirect_uri"))
 }
 
 type Show = Box<dyn FnMut(&str) + Send>;
@@ -154,7 +172,7 @@ async fn pasting_the_redirected_address_or_the_bare_code() {
                 writeln!(writer, "  {pasted}  ").unwrap();
             }
         });
-        let mode = Mode::Paste(Box::new(std::io::BufReader::new(reader)));
+        let mode = Mode::Paste(paste_from(reader));
         let grant = sign_in(&reqwest::Client::new(), &client(&f), options(show), mode).await.unwrap();
         let shown = shown.lock().unwrap().clone();
         assert!(shown.iter().any(|t| t.contains("paste it here")));
@@ -169,26 +187,64 @@ async fn refusals_mismatches_and_timeouts_are_auth_errors() {
     let f = Fake::start(ME);
     let show = Box::new(|text: &str| {
         if let Some(url) = auth_url_in(text) {
-            let u = url::Url::parse(&url).unwrap();
-            let redirect = u.query_pairs().find(|(k, _)| k == "redirect_uri").unwrap().1.into_owned();
-            std::thread::spawn(move || browse(&format!("{redirect}/?error=access_denied")));
+            let (state, redirect) = state_and_redirect(&url);
+            std::thread::spawn(move || browse(&format!("{redirect}/?error=access_denied&state={state}")));
         }
     });
     match sign_in(&http, &client(&f), options(show), Mode::Print).await {
         Err(BackendError::Auth(m)) => assert!(m.contains("access_denied"), "{m}"),
         other => panic!("{other:?}"),
     }
-    // A redirect from another sign-in (wrong state) is refused before any
-    // token request.
+    // A redirect from another sign-in (wrong state), one with no state and
+    // one on another path are refused with the failure page; the listener
+    // goes on waiting, and the real redirect still signs in. No code but
+    // the real one reaches the token endpoint.
     let fake = f.clone();
+    let refused = Arc::new(Mutex::new(Vec::new()));
+    let pages = refused.clone();
     let show = Box::new(move |text: &str| {
         if let Some(url) = auth_url_in(text) {
-            let redirect = fake.state().authorize(&url).replace("state=", "state=forged");
-            std::thread::spawn(move || browse(&redirect));
+            let (state, redirect_uri) = state_and_redirect(&url);
+            let redirect = fake.state().authorize(&url);
+            let pages = pages.clone();
+            std::thread::spawn(move || {
+                let code = url::Url::parse(&redirect).unwrap().query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
+                for target in [
+                    format!("/?state=forged{state}&code={code}"),
+                    format!("/?code={code}"),
+                    format!("/callback?state={state}&code={code}"),
+                    "/?error=access_denied".to_owned(),
+                ] {
+                    pages.lock().unwrap().push(get(&redirect_uri, &target));
+                }
+                browse(&redirect)
+            });
         }
     });
-    assert!(matches!(sign_in(&http, &client(&f), options(show), Mode::Print).await, Err(BackendError::Auth(_))));
-    assert_eq!(f.count("/token"), 0);
+    sign_in(&http, &client(&f), options(show), Mode::Print).await.unwrap();
+    let refused = refused.lock().unwrap().clone();
+    assert_eq!(refused.len(), 4);
+    for page in &refused {
+        assert!(page.starts_with("HTTP/1.1 400") || page.starts_with("HTTP/1.1 404"), "{page}");
+        assert!(!page.contains("signed in"), "{page}");
+    }
+    assert_eq!(f.count("/token"), 1);
+    // A pasted address must carry this sign-in's state.
+    let forgeries: [fn(&str) -> String; 2] = [|q| q.replace("state=", "state=forged"), |q| q.replace("state=", "x=")];
+    for forge in forgeries {
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let fake = f.clone();
+        let show = Box::new(move |text: &str| {
+            if let Some(url) = auth_url_in(text) {
+                writeln!(writer, "{}", forge(&fake.state().authorize(&url))).unwrap();
+            }
+        });
+        match sign_in(&http, &client(&f), options(show), Mode::Paste(paste_from(reader))).await {
+            Err(BackendError::Auth(m)) => assert!(m.contains("state"), "{m}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(f.count("/token"), 1);
     // Consent given without the Gmail permission ticked.
     f.state().granted_scope = "openid".into();
     let fake = f.clone();
@@ -212,7 +268,7 @@ async fn refusals_mismatches_and_timeouts_are_auth_errors() {
             writeln!(writer, "https://accounts.google.com/signin/oauth/error?authError={blob}&client_id=x").unwrap();
         }
     });
-    let mode = Mode::Paste(Box::new(std::io::BufReader::new(reader)));
+    let mode = Mode::Paste(paste_from(reader));
     match sign_in(&http, &client(&f), options(show), mode).await {
         Err(BackendError::Auth(m)) => {
             assert!(m.contains("only works for the account that created it") && m.contains("client_user_mismatch"), "{m}")

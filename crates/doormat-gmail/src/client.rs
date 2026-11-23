@@ -5,9 +5,9 @@
 //! | Answer | Becomes |
 //! |---|---|
 //! | 401 | the token is refreshed and the request sent once more; a second 401 is `Auth` |
-//! | 429, or 403 `rateLimitExceeded` / `userRateLimitExceeded` / `dailyLimitExceeded` / `quotaExceeded` or status `RESOURCE_EXHAUSTED` (Gmail's "Quota exceeded for quota metric 'Total Query Cost'", seen live without `Retry-After`) | waited out and retried, up to [`RATE_RETRIES`] times while each wait (`Retry-After`, else 1, 2, 4 s) is at most [`MAX_INLINE_WAIT`]; then `RateLimited`, and later calls fail fast until `Retry-After` has passed |
+//! | 429, or 403 `rateLimitExceeded` / `userRateLimitExceeded` / `dailyLimitExceeded` / `quotaExceeded` or status `RESOURCE_EXHAUSTED` (Gmail's "Quota exceeded for quota metric 'Total Query Cost'", seen live without `Retry-After`) | waited out and retried, up to [`RATE_RETRIES`] times while each wait (`Retry-After`, else 1, 2, 4 s) is at most [`MAX_INLINE_WAIT`]; then `RateLimited`, and the account is paused until `Retry-After` has passed ([`QUOTA_PAUSE`] when Google named no time): calls fail fast, and [`Api::paused_until`] tells the caller when to come back |
 //! | 403 `domainPolicy` | `Config`: the Workspace admin blocks the app |
-//! | other 403 | `Auth`: the grant lacks the scope |
+//! | other 403 | handed to the caller: on an account-wide call `Auth` (the grant lacks the scope), on one message's call a refusal of that action |
 //! | 5xx, transport failures | retried twice (1 s, 2 s), then `Network` |
 //! | 404, 400 | handed to the caller, who knows what they mean there |
 
@@ -17,7 +17,7 @@ use doormat_model::{BackendError, BackendResult};
 use reqwest::{Method, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 use tokio::time::Instant;
 
 use crate::auth::Tokens;
@@ -31,14 +31,22 @@ pub(crate) const RATE_RETRIES: u32 = 3;
 pub(crate) const MAX_INLINE_WAIT: Duration = Duration::from_secs(30);
 /// How many times a server error or broken connection is retried.
 const SERVER_RETRIES: u32 = 2;
+/// How long an account pauses after a quota refusal that named no time:
+/// Gmail's quota is per minute, so a minute.
+pub(crate) const QUOTA_PAUSE: Duration = Duration::from_secs(60);
 
 /// A failure the caller interprets: a status it must decide about, or an
 /// error already mapped.
 #[derive(Debug)]
 pub(crate) enum Failure {
-    /// 404: the message, attachment or history id does not exist.
+    /// 404: the message, attachment, history id or page does not exist.
     NotFound(String),
-    /// 400 and other client errors: the request was refused as given.
+    /// 400: the request was refused as given (an invalid page token, a
+    /// change Gmail does not allow on this message).
+    BadRequest(String),
+    /// 403 for a reason other than the quota or a domain policy.
+    Forbidden(String),
+    /// Other client errors.
     Refused(String),
     Backend(BackendError),
 }
@@ -50,13 +58,14 @@ impl From<BackendError> for Failure {
 }
 
 impl Failure {
-    /// The mapping for callers with nothing special to do: a missing
-    /// object or a refused request is the server answering something
-    /// unexpected.
+    /// The mapping for account-wide calls with nothing special to do: a
+    /// missing object or a refused request is the server answering
+    /// something unexpected, and a 403 means the grant does not cover it.
     pub(crate) fn backend(self) -> BackendError {
         match self {
             Failure::NotFound(m) => BackendError::Protocol(format!("not found: {m}")),
-            Failure::Refused(m) => BackendError::Protocol(m),
+            Failure::BadRequest(m) | Failure::Refused(m) => BackendError::Protocol(m),
+            Failure::Forbidden(m) => BackendError::Auth(format!("Gmail refused access: {m}")),
             Failure::Backend(e) => e,
         }
     }
@@ -176,14 +185,22 @@ impl Api {
                         tokio::time::sleep(wait).await;
                         continue;
                     }
-                    *self.blocked_until.lock().await = Some(Instant::now() + wait);
+                    // Google's own time if it gave one, else a quota
+                    // minute; never shortened by a later, shorter answer.
+                    let until = Instant::now() + retry_after.unwrap_or(QUOTA_PAUSE);
+                    let mut blocked = self.blocked_until.lock().unwrap_or_else(|e| e.into_inner());
+                    *blocked = Some(blocked.map_or(until, |b| b.max(until)));
                     return Err(BackendError::RateLimited.into());
                 }
                 StatusCode::FORBIDDEN if reason == "domainPolicy" => {
                     return Err(BackendError::Config(format!("the Workspace admin blocks this app: {message}")).into());
                 }
-                StatusCode::FORBIDDEN => return Err(BackendError::Auth(format!("Gmail refused access: {message}")).into()),
+                StatusCode::FORBIDDEN => return Err(Failure::Forbidden(message)),
                 StatusCode::NOT_FOUND => return Err(Failure::NotFound(message)),
+                StatusCode::BAD_REQUEST => {
+                    let status_name = detail.error.status.unwrap_or_default();
+                    return Err(Failure::BadRequest(format!("Gmail: 400 {status_name} {reason}: {message}")));
+                }
                 s if s.is_server_error() => {
                     if server_tries < SERVER_RETRIES {
                         server_tries += 1;
@@ -200,13 +217,21 @@ impl Api {
         }
     }
 
+    /// When the pause Google asked for ends, if one is still running. The
+    /// caller (the core's syncer) keeps it beyond this backend's life, so
+    /// no path starts a pass for the account before then.
+    pub(crate) fn paused_until(&self) -> Option<std::time::Instant> {
+        let until = (*self.blocked_until.lock().unwrap_or_else(|e| e.into_inner()))?;
+        (until > Instant::now()).then(|| until.into_std())
+    }
+
     /// Waits out a short block, or fails at once during a long one.
     async fn wait_out_block(&self) -> BackendResult<()> {
-        let until = *self.blocked_until.lock().await;
+        let until = *self.blocked_until.lock().unwrap_or_else(|e| e.into_inner());
         let Some(until) = until else { return Ok(()) };
         let now = Instant::now();
         if until <= now {
-            *self.blocked_until.lock().await = None;
+            *self.blocked_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Ok(());
         }
         if until - now > MAX_INLINE_WAIT {

@@ -16,16 +16,50 @@ use encoding_rs::{Encoding, UTF_8};
 pub(crate) fn decode(bytes: &[u8], label: Option<&str>) -> String {
     let encoding = label
         .map(str::trim)
-        .and_then(|l| Encoding::for_label(l.as_bytes()))
+        .and_then(|l| {
+            Encoding::for_label(l.as_bytes()).or_else(|| {
+                // ISO-2022-JP-1/-2/-3 are supersets the table does not
+                // name; their common part is ISO-2022-JP.
+                l.to_ascii_lowercase().starts_with("iso-2022-jp").then_some(encoding_rs::ISO_2022_JP)
+            })
+        })
         .unwrap_or(UTF_8);
     // A UTF-8 byte order mark overrides the label, as in browsers.
     let (text, _, _) = encoding.decode(bytes);
     text.into_owned()
 }
 
+/// True when `label` names a charset of the ISO-2022 family that this
+/// decoder can read (ISO-2022-JP and its `-1`/`-2`/`-3` variants, read as
+/// ISO-2022-JP) and `bytes` carry one of its escape sequences (`ESC $` or
+/// `ESC (`). Such text is 7-bit, so it is valid UTF-8 as it stands and only
+/// the escapes give it away. ISO-2022-KR and -CN, which the WHATWG table
+/// maps to its "replacement" decoder, are left as they are.
+pub(crate) fn is_iso_2022(label: Option<&str>, bytes: &[u8]) -> bool {
+    let Some(label) = label.map(|l| l.trim().to_ascii_lowercase()) else {
+        return false;
+    };
+    label.starts_with("iso-2022-jp") && bytes.windows(2).any(|w| w[0] == 0x1B && matches!(w[1], b'$' | b'('))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn iso_2022_jp_is_recognised_by_its_escapes_and_decoded() {
+        // "日本" in ISO-2022-JP: ESC $ B, the JIS bytes, ESC ( B.
+        let jp = b"\x1b$BF|K\\\x1b(B";
+        assert!(std::str::from_utf8(jp).is_ok(), "valid UTF-8 as it stands");
+        assert!(is_iso_2022(Some("ISO-2022-JP"), jp));
+        assert!(is_iso_2022(Some(" iso-2022-jp-2 "), jp));
+        assert_eq!(decode(jp, Some("iso-2022-jp")), "日本");
+        assert_eq!(decode(jp, Some("ISO-2022-JP-2")), "日本");
+        assert!(!is_iso_2022(Some("iso-2022-jp"), b"plain ascii"));
+        assert!(!is_iso_2022(Some("utf-8"), jp));
+        assert!(!is_iso_2022(None, jp));
+        assert!(!is_iso_2022(Some("iso-2022-kr"), jp));
+    }
 
     #[test]
     fn labels_and_fallbacks() {

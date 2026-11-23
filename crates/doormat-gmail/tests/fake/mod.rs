@@ -3,14 +3,29 @@
 //! endpoints the backend uses the way the reference documents them, with
 //! the least convenient choices where the documentation leaves room:
 //! listing page tokens are plain offsets (so a deletion shifts later
-//! pages), and history ids have gaps.
+//! pages), and history ids have gaps. Where the live run recorded what
+//! Gmail does, it does the same: `messages.trash` leaves `TRASH` as the
+//! only place label (it removes `INBOX` and `SPAM`, keeps user labels),
+//! and a page token that is malformed or another listing's is refused
+//! with 400. Every fake issues its own tokens and accepts only those.
+//!
+//! Starting one lets the Gmail crate accept loopback addresses in place of
+//! Google's (`endpoints::allow_loopback_for_tests`, debug builds only).
 //!
 //! Shared by path with doormat-core's tests.
 
 #![allow(dead_code)]
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Numbers the fakes of a test process, so no two issue the same token.
+static INSTANCES: AtomicU64 = AtomicU64::new(0);
+
+/// Code run on the fake's state just before it answers a request whose
+/// path ends with the given text.
+pub type Before = Box<dyn FnOnce(&mut State) + Send>;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -52,7 +67,6 @@ pub struct Scripted {
 }
 
 /// Everything the fake knows; tests read and change it between calls.
-#[derive(Debug)]
 pub struct State {
     pub email: String,
     pub messages: Vec<Msg>,
@@ -79,13 +93,42 @@ pub struct State {
     /// More OAuth clients besides `client_id`: id -> (secret, the refresh
     /// tokens it issued). A refresh token works only with its own client.
     pub other_clients: HashMap<String, (String, HashSet<String>)>,
+    /// Issue a new refresh token on every refresh (and retire the old),
+    /// as Google may.
+    pub rotate_refresh_tokens: bool,
+    /// Run just before answering the next request whose path ends with the
+    /// text, once: a change that lands while that request is served.
+    pub before: VecDeque<(String, Before)>,
+    /// This fake's number among the process's, part of its tokens.
+    instance: u64,
     counter: u64,
+}
+
+impl std::fmt::Debug for State {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("State").field("email", &self.email).finish_non_exhaustive()
+    }
 }
 
 impl State {
     fn fresh(&mut self, prefix: &str) -> String {
         self.counter += 1;
-        format!("{prefix}{}", self.counter)
+        format!("{prefix}{}.{}", self.instance, self.counter)
+    }
+
+    /// A listing page token for `offset`, valid on this fake only.
+    fn list_token(&self, offset: usize) -> String {
+        format!("{:020}", self.instance * 1_000_000_000 + offset as u64)
+    }
+
+    /// The offset a listing page token names, or `None` for a token this
+    /// fake did not issue.
+    fn list_offset(&self, token: &str) -> Option<usize> {
+        if token.len() != 20 || !token.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n: u64 = token.parse().ok()?;
+        (n / 1_000_000_000 == self.instance).then_some((n % 1_000_000_000) as usize)
     }
 
     fn record(&mut self, r: Record) {
@@ -193,6 +236,8 @@ impl Fake {
     /// label (`Label_1`, "Receipts"), a client `test-client`/`test-secret`
     /// and one valid refresh token, `rt-initial`.
     pub fn start(email: &str) -> Fake {
+        doormat_gmail::endpoints::allow_loopback_for_tests();
+        let instance = INSTANCES.fetch_add(1, Ordering::SeqCst) + 1;
         let state = Arc::new(Mutex::new(State {
             email: email.to_owned(),
             messages: Vec::new(),
@@ -218,6 +263,9 @@ impl Fake {
             granted_scope: "https://www.googleapis.com/auth/gmail.modify".into(),
             open: false,
             other_clients: HashMap::new(),
+            rotate_refresh_tokens: false,
+            before: VecDeque::new(),
+            instance,
             counter: 0,
         }));
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -389,6 +437,10 @@ fn handle(
     let path = url.path().to_owned();
     let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
     s.calls.push(format!("{method} {path}{}", url.query().map(|q| format!("?{q}")).unwrap_or_default()));
+    if let Some(i) = s.before.iter().position(|(p, _)| path.ends_with(p.as_str())) {
+        let (_, run) = s.before.remove(i).unwrap();
+        run(s);
+    }
     if let Some(i) = s.scripted.iter().position(|f| path.contains(&f.path)) {
         let f = s.scripted.remove(i).unwrap();
         let extra = f.retry_after.map(|r| vec![("Retry-After".to_string(), r.to_string())]).unwrap_or_default();
@@ -419,7 +471,14 @@ fn handle(
         ),
         ("GET", ["messages"]) => {
             let max: usize = q.get("maxResults").and_then(|m| m.parse().ok()).unwrap_or(100);
-            let offset: usize = q.get("pageToken").and_then(|t| t.strip_prefix('p')).and_then(|t| t.parse().ok()).unwrap_or(0);
+            let offset = match q.get("pageToken") {
+                None => 0,
+                Some(t) => match s.list_offset(t) {
+                    Some(o) => o,
+                    None => return error(400, "invalidArgument", "Invalid pageToken"),
+                },
+            };
+            let next_token = s.list_token(offset + max);
             let listed = s.listed(q.get("includeSpamTrash").is_some_and(|v| v == "true"));
             let page: Vec<Value> = listed
                 .iter()
@@ -429,7 +488,7 @@ fn handle(
                 .collect();
             let mut out = json!({"messages": page, "resultSizeEstimate": listed.len()});
             if offset + max < listed.len() {
-                out["nextPageToken"] = json!(format!("p{}", offset + max));
+                out["nextPageToken"] = json!(next_token);
             }
             if page.is_empty() {
                 out.as_object_mut().unwrap().remove("messages");
@@ -469,8 +528,10 @@ fn handle(
                     let remove: Vec<&str> = remove.iter().map(String::as_str).collect();
                     s.modify(&id, &add, &remove);
                 }
+                // As seen live: Trash becomes the only place label; user
+                // labels and markers stay.
                 "trash" => {
-                    s.modify(&id, &["TRASH"], &[]);
+                    s.modify(&id, &["TRASH"], &["INBOX", "SPAM"]);
                 }
                 "untrash" => {
                     s.modify(&id, &[], &["TRASH"]);
@@ -488,7 +549,16 @@ fn handle(
                 return error(404, "notFound", "Requested entity was not found.");
             }
             let max: usize = q.get("maxResults").and_then(|m| m.parse().ok()).unwrap_or(100);
-            let offset: usize = q.get("pageToken").and_then(|t| t.strip_prefix('h')).and_then(|t| t.parse().ok()).unwrap_or(0);
+            // A history page token names this fake, the start it pages
+            // through and an offset; any other is refused.
+            let prefix = format!("h{}.{start}.", s.instance);
+            let offset = match q.get("pageToken") {
+                None => 0,
+                Some(t) => match t.strip_prefix(&prefix).and_then(|o| o.parse::<usize>().ok()) {
+                    Some(o) => o,
+                    None => return error(400, "invalidArgument", "Invalid pageToken"),
+                },
+            };
             let after: Vec<&(u64, Record)> = s.history.iter().filter(|(id, _)| *id > start).collect();
             let page: Vec<Value> = after
                 .iter()
@@ -523,7 +593,7 @@ fn handle(
                 out["history"] = json!(page);
             }
             if offset + max < after.len() {
-                out["nextPageToken"] = json!(format!("h{}", offset + max));
+                out["nextPageToken"] = json!(format!("{prefix}{}", offset + max));
             }
             (200, vec![], out)
         }
@@ -555,11 +625,20 @@ fn token(s: &mut State, body: &[u8]) -> (u16, Vec<(String, String)>, Value) {
                 return bad("invalid_grant");
             }
             let at = s.issue_access();
-            (
-                200,
-                Vec::new(),
-                json!({"access_token": at, "expires_in": s.token_lifetime, "token_type": "Bearer", "scope": s.granted_scope}),
-            )
+            let mut out =
+                json!({"access_token": at, "expires_in": s.token_lifetime, "token_type": "Bearer", "scope": s.granted_scope});
+            if s.rotate_refresh_tokens {
+                let new = s.fresh("rt-rotated-");
+                if primary {
+                    s.refresh_tokens.remove(&rt);
+                    s.refresh_tokens.insert(new.clone());
+                } else if let Some((_, tokens)) = s.other_clients.get_mut(&id) {
+                    tokens.remove(&rt);
+                    tokens.insert(new.clone());
+                }
+                out["refresh_token"] = json!(new);
+            }
+            (200, Vec::new(), out)
         }
         Some("authorization_code") => {
             let code = form.get("code").cloned().unwrap_or_default();

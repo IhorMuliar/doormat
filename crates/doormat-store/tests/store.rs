@@ -724,6 +724,38 @@ fn the_queue_walk_skips_what_it_left_behind_and_sees_what_was_added() {
     assert_eq!(s.next_operation_for(a, 0, Some(op3)).unwrap().unwrap().id, op4);
 }
 
+/// Junk then Trash on one message: while the Junk waits for its retry,
+/// the Trash is never offered, so it can never land before the Junk.
+/// Another message's action is not held back.
+#[test]
+fn an_action_waits_while_an_earlier_one_for_its_message_is_in_backoff() {
+    let (mut s, a) = setup();
+    let m1 = s.upsert_message(a, &msg("r1", 10, "in", "a"), "x", None).unwrap();
+    let m2 = s.upsert_message(a, &msg("r2", 20, "in", "b"), "x", None).unwrap();
+    let junk = s.apply_action(m1, &Action::Junk).unwrap();
+    let trash = s.apply_action(m1, &Action::Trash).unwrap();
+    let other = s.apply_action(m2, &Action::Dismiss).unwrap();
+    assert_eq!(s.next_operation_for(a, 100, None).unwrap().unwrap().id, junk);
+    s.fail_operation(junk, "timeout", Some(200)).unwrap();
+    // A new walk at 150: the Junk is not due, so neither is the Trash.
+    assert_eq!(s.next_operation_for(a, 150, None).unwrap().unwrap().id, other);
+    assert!(s.next_operation_for(a, 150, Some(other)).unwrap().is_none());
+    assert_eq!(s.next_operation(150).unwrap().unwrap().id, other);
+    s.complete_operation(other).unwrap();
+    assert!(s.next_operation(150).unwrap().is_none());
+    // Due again: the Junk first, and the Trash only once it is done.
+    assert_eq!(s.next_operation_for(a, 200, None).unwrap().unwrap().id, junk);
+    assert!(s.next_operation_for(a, 200, Some(junk)).unwrap().is_none());
+    s.complete_operation(junk).unwrap();
+    assert_eq!(s.next_operation_for(a, 200, Some(junk)).unwrap().unwrap().id, trash);
+    // Refusals are counted apart from other failures.
+    assert_eq!(s.refuse_operation(trash, "refused: no", 300).unwrap(), 1);
+    s.fail_operation(trash, "timeout", Some(400)).unwrap();
+    assert_eq!(s.refuse_operation(trash, "refused: no", 500).unwrap(), 2);
+    let op = s.next_operation(500).unwrap().unwrap();
+    assert_eq!((op.attempts, op.refusals), (3, 2));
+}
+
 #[test]
 fn sync_writes_advance_the_generation_and_local_actions_do_not() {
     let (mut s, a) = setup();

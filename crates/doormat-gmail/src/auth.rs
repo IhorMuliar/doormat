@@ -72,6 +72,10 @@ impl GoogleClient {
     /// (`{"installed": {"client_id", "client_secret", "auth_uri",
     /// "token_uri", ...}}`). A "Web application" file (`"web"`) is read the
     /// same way. Errors never quote the file, which holds the secret.
+    ///
+    /// A file whose authorization or token endpoint is not an `https`
+    /// Google address is refused (see [`crate::endpoints`]): the code and
+    /// the refresh token are only ever sent to Google.
     pub fn from_google_json(json: &str) -> Result<Self, String> {
         let file: ClientFile =
             serde_json::from_str(json).map_err(|e| format!("not a Google OAuth client file: {}", e.classify_name()))?;
@@ -82,12 +86,16 @@ impl GoogleClient {
         if entry.client_id.trim().is_empty() {
             return Err("the client file has an empty client_id".into());
         }
+        let auth_uri = entry.auth_uri.unwrap_or_else(|| AUTH_URI.to_owned());
+        let token_uri = entry.token_uri.unwrap_or_else(|| TOKEN_URI.to_owned());
+        crate::endpoints::check(&auth_uri, "the client file's authorization endpoint")?;
+        crate::endpoints::check(&token_uri, "the client file's token endpoint")?;
         Ok(GoogleClient {
             client_id: entry.client_id.trim().to_owned(),
             project_id: entry.project_id.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()),
             client_secret: entry.client_secret.filter(|s| !s.is_empty()),
-            auth_uri: entry.auth_uri.unwrap_or_else(|| AUTH_URI.to_owned()),
-            token_uri: entry.token_uri.unwrap_or_else(|| TOKEN_URI.to_owned()),
+            auth_uri,
+            token_uri,
         })
     }
 
@@ -319,5 +327,20 @@ mod tests {
         let minimal = GoogleClient::from_google_json(r#"{"installed":{"client_id":"x"}}"#).unwrap();
         assert_eq!(minimal.project_id, None);
         assert_eq!((minimal.auth_uri.as_str(), minimal.token_uri.as_str()), (AUTH_URI, TOKEN_URI));
+    }
+
+    #[test]
+    fn a_client_file_with_endpoints_elsewhere_than_google_is_refused() {
+        for (auth, token) in [
+            ("https://accounts.google.com/o/oauth2/auth", "https://tokens.evil.example/token"),
+            ("https://accounts.google.com/o/oauth2/auth", "http://oauth2.googleapis.com/token"),
+            ("https://login.evil.example/auth", "https://oauth2.googleapis.com/token"),
+        ] {
+            let json = format!(
+                r#"{{"installed":{{"client_id":"x","client_secret":"GOCSPX-shh","auth_uri":"{auth}","token_uri":"{token}"}}}}"#
+            );
+            let e = GoogleClient::from_google_json(&json).unwrap_err();
+            assert!(e.contains("not Google's") && !e.contains("GOCSPX"), "{e}");
+        }
     }
 }

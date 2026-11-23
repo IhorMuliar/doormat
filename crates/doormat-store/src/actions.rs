@@ -16,26 +16,37 @@ pub struct PendingOperation {
     pub action: Action,
     /// Failed attempts so far.
     pub attempts: u32,
+    /// Of those, how many the server answered with a refusal of this
+    /// action for this message (see [`Store::refuse_operation`]).
+    pub refusals: u32,
     /// It is not offered for sending before this time.
     pub not_before: Timestamp,
     pub last_error: Option<String>,
 }
 
-const OP_COLUMNS: &str = "id, account_id, remote_id, action, attempts, not_before, last_error";
+const OP_COLUMNS: &str = "id, account_id, remote_id, action, attempts, not_before, last_error, refusals";
 
-type OpRow = (i64, i64, String, String, i64, i64, Option<String>);
+/// The condition, on a `pending_ops` row named `o`, that no action queued
+/// earlier for the same message is still in the queue: a message's actions
+/// go out strictly in the order they were taken, so one waiting for its
+/// retry holds back every later one for that message.
+const FIRST_FOR_MESSAGE: &str = "NOT EXISTS (SELECT 1 FROM pending_ops e
+     WHERE e.account_id = o.account_id AND e.remote_id = o.remote_id AND e.id < o.id)";
+
+type OpRow = (i64, i64, String, String, i64, i64, Option<String>, i64);
 
 fn op_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpRow> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
 }
 
-fn op_from((id, account, remote_id, action, attempts, not_before, last_error): OpRow) -> Result<PendingOperation> {
+fn op_from((id, account, remote_id, action, attempts, not_before, last_error, refusals): OpRow) -> Result<PendingOperation> {
     Ok(PendingOperation {
         id: OperationId(id),
         account: AccountId(account),
         remote_id,
         action: decode(&action)?,
         attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+        refusals: u32::try_from(refusals).unwrap_or(u32::MAX),
         not_before,
         last_error,
     })
@@ -253,7 +264,8 @@ impl Store {
     }
 
     /// The oldest queued action that may be sent at `now` (one whose retry
-    /// time has come), or `None`. It stays queued until
+    /// time has come, with no earlier action for its message still
+    /// queued), or `None`. It stays queued until
     /// [`complete_operation`](Store::complete_operation) or
     /// [`fail_operation`](Store::fail_operation); if the process dies while
     /// sending, it is sent again, which the backends' idempotent `apply`
@@ -261,7 +273,8 @@ impl Store {
     pub fn next_operation(&self, now: Timestamp) -> Result<Option<PendingOperation>> {
         self.conn
             .prepare_cached(&format!(
-                "SELECT {OP_COLUMNS} FROM pending_ops WHERE not_before <= ?1 ORDER BY id LIMIT 1"
+                "SELECT {OP_COLUMNS} FROM pending_ops o WHERE not_before <= ?1 AND {FIRST_FOR_MESSAGE}
+                 ORDER BY id LIMIT 1"
             ))?
             .query_row([now], op_row)
             .optional()?
@@ -273,7 +286,10 @@ impl Store {
     /// only among operations queued after `after`: a sync walks the queue in
     /// order with it, so an action it leaves queued (failed, or skipped)
     /// never hides the ones behind it, an action superseded meanwhile is
-    /// not offered, and one queued meanwhile still is.
+    /// not offered, and one queued meanwhile still is. An action is never
+    /// offered while an earlier one for the same message is still queued,
+    /// whether that one is waiting for its retry time or was left queued
+    /// earlier in this walk: Trash never overtakes a Junk in backoff.
     pub fn next_operation_for(
         &self,
         account: AccountId,
@@ -282,8 +298,8 @@ impl Store {
     ) -> Result<Option<PendingOperation>> {
         self.conn
             .prepare_cached(&format!(
-                "SELECT {OP_COLUMNS} FROM pending_ops WHERE account_id = ?1 AND not_before <= ?2 AND id > ?3
-                 ORDER BY id LIMIT 1"
+                "SELECT {OP_COLUMNS} FROM pending_ops o WHERE account_id = ?1 AND not_before <= ?2 AND id > ?3
+                 AND {FIRST_FOR_MESSAGE} ORDER BY id LIMIT 1"
             ))?
             .query_row(params![account.0, now, after.map_or(0, |o| o.0)], op_row)
             .optional()?
@@ -343,6 +359,22 @@ impl Store {
                 Ok(attempts.map_or(0, |a| u32::try_from(a).unwrap_or(u32::MAX)))
             }
         }
+    }
+
+    /// The server refused the operation (it answered, and said no to this
+    /// action for this message): like [`fail_operation`](Store::fail_operation)
+    /// with a retry time, and also counted as a refusal. Returns the
+    /// refusals so far, so the caller can give up after a few.
+    pub fn refuse_operation(&mut self, id: OperationId, error: &str, retry_at: Timestamp) -> Result<u32> {
+        let refusals: Option<i64> = self
+            .conn
+            .prepare_cached(
+                "UPDATE pending_ops SET attempts = attempts + 1, refusals = refusals + 1, not_before = ?2,
+                 last_error = ?3 WHERE id = ?1 RETURNING refusals",
+            )?
+            .query_row(params![id.0, retry_at, error], |r| r.get(0))
+            .optional()?;
+        Ok(refusals.map_or(0, |a| u32::try_from(a).unwrap_or(u32::MAX)))
     }
 
     /// How many actions are queued, ready or waiting for a retry.

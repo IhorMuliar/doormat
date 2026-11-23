@@ -35,17 +35,19 @@ Accounts
                         The sign-in page opens in the browser; --no-browser
                         prints its address instead; --paste also reads back
                         the address the browser ended on (for a browser on
-                        another machine)
+                        another machine), without echoing it
   account reauth <id> [--client NAME] [--no-browser | --paste]
                         sign in to a Gmail account again (when the window
                         says to), keeping its mail; --client moves it to
                         another stored client
   account list          accounts, sync state and queued actions
   account remove <id> [--forget-password]
-  google-client import <file> [--name NAME]
+  google-client import <file> [--name NAME] [--replace]
                         save a Google OAuth client (the JSON the Cloud console
                         downloads for a Desktop app client) in the Keychain,
-                        under NAME (default: its project id)
+                        under NAME (default: its project id); a different
+                        client under a name in use is refused, and --replace
+                        replaces one only while no account uses it
   google-client list    the stored clients and the accounts using each
   google-client remove <name>
                         forget a client no account uses
@@ -227,6 +229,11 @@ fn keychain() -> KeychainSecrets {
 }
 
 fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
+    if let Some(url) = test_gmail_api() {
+        // Lets the fake's API and its client file's loopback endpoints in.
+        doormat_core::google::allow_loopback_for_tests();
+        eprintln!("note: debug build, Gmail API at {} (DOORMAT_TEST_GMAIL_API)", out::line(&url));
+    }
     let open = || Doormat::open_with_secrets(db, Box::new(keychain())).map_err(Fail::from);
     match command {
         "help" => {
@@ -411,6 +418,30 @@ fn read_password(address: &str) -> Res<Secret> {
     Ok(Secret::new(password))
 }
 
+/// The Gmail API address a debug build points new Gmail accounts at, from
+/// `DOORMAT_TEST_GMAIL_API` (a fake server on the loopback address, for
+/// testing the CLI). A release build ignores it: Gmail accounts talk to
+/// Google only. Even in a debug build the Gmail backend refuses any
+/// address that is neither Google's nor loopback.
+fn test_gmail_api() -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var("DOORMAT_TEST_GMAIL_API").ok().filter(|u| !u.trim().is_empty())
+}
+
+/// What the owner pastes back in `--paste`: one line, read without echo
+/// on a terminal (it carries the authorization code), as typed otherwise.
+fn read_pasted() -> std::io::Result<String> {
+    if std::io::stdin().is_terminal() {
+        rpassword::read_password()
+    } else {
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line)?;
+        Ok(line)
+    }
+}
+
 /// How the Google sign-in page is shown and the code comes back, from
 /// `--no-browser` and `--paste`.
 fn sign_in_mode(args: &mut Args) -> Res<SignInMode> {
@@ -418,7 +449,7 @@ fn sign_in_mode(args: &mut Args) -> Res<SignInMode> {
     let paste = args.flag("--paste");
     Ok(match (print, paste) {
         (true, true) => return Err(usage("--no-browser and --paste are alternatives")),
-        (false, true) => SignInMode::Paste(Box::new(std::io::BufReader::new(std::io::stdin()))),
+        (false, true) => SignInMode::Paste(Box::new(read_pasted)),
         (true, false) => SignInMode::Print,
         (false, false) => SignInMode::Browser(Box::new(|url: &str| {
             let status = std::process::Command::new("/usr/bin/open").arg(url).status()?;
@@ -447,10 +478,11 @@ fn google_client(args: &mut Args, db: &PathBuf) -> Res {
     match args.next().as_deref() {
         Some("import") => {
             let name = args.value("--name")?;
+            let replace = args.flag("--replace");
             let file = args.next().ok_or_else(|| usage("google-client import needs the client file"))?;
             args.done()?;
             let json = std::fs::read_to_string(&file).map_err(|e| Fail::from(format!("cannot read {file}: {e}")))?;
-            let c = doormat_core::google::import_client(&keychain(), &json, name.as_deref())?;
+            let c = open()?.import_google_client(&json, name.as_deref(), replace)?;
             println!(
                 "saved the Google OAuth client {} ({}) in the keychain; its secret is not shown",
                 out::line(&c.name),
@@ -490,7 +522,8 @@ fn account(args: &mut Args, core: &Doormat, wait: bool) -> Res {
     match args.next().as_deref() {
         Some("add") if args.flag("--gmail") => {
             let hint = args.value("--login-hint")?;
-            let url = args.value("--url")?.unwrap_or_default();
+            // Google's API only; a debug build may point at a loopback fake.
+            let url = test_gmail_api().unwrap_or_default();
             let client = args.value("--client")?;
             let mode = sign_in_mode(args)?;
             args.done()?;
@@ -620,6 +653,15 @@ fn pass_line(r: &PassReport) -> String {
     }
     if r.actions_deferred > 0 {
         line.push_str(&format!("; {} action(s) refused, retried later", r.actions_deferred));
+    }
+    if r.actions_refused > 0 {
+        line.push_str(&format!(
+            "; {} action(s) refused by the server for good, dropped, and the message shown as the server has it",
+            r.actions_refused
+        ));
+    }
+    if r.verified {
+        line.push_str("; full listing checked against the server");
     }
     if r.relisted {
         line.push_str("; cursor expired, account relisted");

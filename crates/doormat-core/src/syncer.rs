@@ -63,6 +63,12 @@ pub struct AccountTarget<'a> {
     /// For a Google account, the name of the client it signs in through,
     /// when it is recorded.
     pub oauth_client: Option<&'a str>,
+    /// The backend is for checking a sign-in (whose account it is), not
+    /// for syncing: a refresh token the provider renews meanwhile is kept
+    /// in memory only, never stored, so a sign-in that turns out to be for
+    /// another account leaves nothing behind. The caller stores
+    /// [`Connector::current_secret`] once the check passed.
+    pub checking: bool,
 }
 
 /// Makes the backend for an account. The sync side is generic over it so
@@ -113,6 +119,14 @@ pub trait Connector: Send + 'static {
     /// The name of the OAuth client the backend signs in through, for
     /// recording it on an account that records none yet.
     fn oauth_client(&self, _backend: &Self::Backend) -> Option<String> {
+        None
+    }
+
+    /// Until when the provider asked this backend to pause (a rate limit
+    /// with a time to it), if that is still ahead. The syncer keeps it
+    /// beyond the backend's life and starts no step for the account before
+    /// then.
+    fn paused_until(&self, _backend: &Self::Backend) -> Option<std::time::Instant> {
         None
     }
 }
@@ -206,19 +220,19 @@ impl Connector for MailConnector {
                 .connect_account(target, secret, secrets)
                 .map(AnyBackend::Jmap),
             AccountKind::Gmail => {
-                let (token, issued_by) =
-                    crate::google::unwrap_refresh_token(secret).ok_or_else(|| CoreError::SignIn {
-                        address: target.address.to_owned(),
-                        reason: "the saved item is not a Google sign-in".into(),
-                    })?;
-                // The account's recorded client, else the one its token
-                // names, else the only one stored.
-                let name = target.oauth_client.map(str::to_owned).or(issued_by);
-                let chosen = crate::google::choose_client(secrets.as_ref(), name.as_deref())?;
-                let mut builder = GmailBackend::builder(chosen.client, token)
-                    .api_base(target.server_url.unwrap_or(doormat_gmail::API_BASE).trim())
-                    .page_size(GMAIL_PAGE);
-                if !target.address.is_empty() {
+                // The token and the client that issued it; a disagreement
+                // with the account's recorded client is a sign-in to redo.
+                let crate::google::Pairing { token, client: chosen } =
+                    crate::google::pairing(secrets.as_ref(), target.address, secret, target.oauth_client)?;
+                // Google's own API, whatever the account row says; the
+                // backend refuses any address that is not Google's (a
+                // loopback fake only in tests).
+                let base = match target.server_url.map(str::trim) {
+                    None | Some("") => doormat_gmail::API_BASE,
+                    Some(url) => url,
+                };
+                let mut builder = GmailBackend::builder(chosen.client, token).api_base(base).page_size(GMAIL_PAGE);
+                if !target.address.is_empty() && !target.checking {
                     builder = builder
                         .on_new_refresh_token(crate::google::rotation_hook(
                             secrets.clone(),
@@ -249,6 +263,13 @@ impl Connector for MailConnector {
     fn current_secret(&self, backend: &AnyBackend) -> Option<Secret> {
         match backend {
             AnyBackend::Gmail(b, client) => Some(crate::google::wrap_refresh_token(&b.refresh_token(), client)),
+            AnyBackend::Jmap(_) => None,
+        }
+    }
+
+    fn paused_until(&self, backend: &AnyBackend) -> Option<std::time::Instant> {
+        match backend {
+            AnyBackend::Gmail(b, _) => b.paused_until(),
             AnyBackend::Jmap(_) => None,
         }
     }
@@ -388,6 +409,11 @@ pub struct Syncer<C: Connector = MailConnector> {
     /// `PRAGMA data_version` as of the last look (see
     /// [`foreign_change`](Syncer::foreign_change)).
     data_version: Option<i64>,
+    /// Accounts whose provider asked for a pause, and until when: kept here
+    /// rather than only in the backend, which is dropped after a failure,
+    /// so no path (the timer, another account's pages, a CLI loop, a
+    /// verify) starts a step for the account before then.
+    paused: HashMap<AccountId, std::time::Instant>,
 }
 
 impl<C: Connector> Drop for Syncer<C> {
@@ -503,6 +529,7 @@ impl<C: Connector> Syncer<C> {
             cancel: None,
             window: local.window_mark(),
             data_version: None,
+            paused: HashMap::new(),
         }
     }
 
@@ -596,9 +623,14 @@ impl<C: Connector> Syncer<C> {
     ///
     /// A Gmail account is added with the refresh token of a fresh sign-in
     /// (`SecretSource::New`, from [`crate::google::sign_in`]); its address
-    /// is the one Google's profile names, whatever `setup.address` says,
-    /// and `setup.server_url` may be empty for Google's own API address.
-    /// A second account for an address already set up is refused.
+    /// is the one Google's profile names, whatever `setup.address` says
+    /// (a login hint), and a second account for an address already set up
+    /// is refused. Until that check has passed the tokens live in memory
+    /// only: a refresh token Google renews while the check runs is not
+    /// stored under any address, so a sign-in for the wrong account leaves
+    /// nothing behind. Gmail accounts talk to Google's API only:
+    /// `setup.server_url` is left empty (a loopback fake is accepted in
+    /// tests).
     pub fn add_account(&mut self, setup: AccountSetup, secret: SecretSource) -> CoreResult<AccountInfo> {
         let oauth = setup.kind == AccountKind::Gmail;
         let mut address = setup.address.trim().to_owned();
@@ -643,6 +675,7 @@ impl<C: Connector> Syncer<C> {
             address: &address,
             server_url: Some(&server_url),
             oauth_client: client.as_deref(),
+            checking: oauth,
         };
         let backend = self.connector.connect_account(&target, &stored, &self.secrets)?;
         let kind = setup.kind;
@@ -672,15 +705,19 @@ impl<C: Connector> Syncer<C> {
         let id = store.add_account(setup.kind, &address, Some(&server_url))?;
         store.set_oauth_client(id, client.as_deref())?;
         store.set_mailboxes(id, &mailboxes)?;
-        self.backends.insert(
-            id,
-            CachedBackend {
-                address,
-                server_url: Some(server_url),
-                oauth_client: client,
-                backend,
-            },
-        );
+        // A backend made for the check stores no renewed token: the first
+        // sync makes one that does.
+        if !oauth {
+            self.backends.insert(
+                id,
+                CachedBackend {
+                    address,
+                    server_url: Some(server_url),
+                    oauth_client: client,
+                    backend,
+                },
+            );
+        }
         self.accounts()?
             .into_iter()
             .find(|a| a.id == id.0)
@@ -689,11 +726,18 @@ impl<C: Connector> Syncer<C> {
 
     /// Replaces a Gmail account's sign-in with the refresh token of a new
     /// one (what "Sign in again" asks for), after checking with Google that
-    /// it signs in to this account's address and not another. `client` is
-    /// the stored client the new sign-in went through: another one than
-    /// before moves the account to it (its token replaces the old one, and
-    /// the account records the new client). `None` keeps the account's
-    /// client. Local mail and queued actions are kept.
+    /// it signs in to this account's address and not another. Nothing is
+    /// stored before that check passed, a refresh token Google renews
+    /// during it included. `client` is the stored client the new sign-in
+    /// went through: another one than before moves the account to it (its
+    /// token replaces the old one, and the account records the new
+    /// client). `None` keeps the account's client. Local mail and queued
+    /// actions are kept.
+    ///
+    /// A move between clients writes the new token with the old pairing
+    /// beside it, then records the new client, then drops the old pairing
+    /// (see [`crate::google`]): interrupted at any point, the account signs
+    /// in with the old pairing or the new one.
     pub fn sign_in_again(&mut self, id: i64, refresh_token: Secret, client: Option<&str>) -> CoreResult<AccountInfo> {
         let _held = self.lock()?;
         let account = self.store()?.account(AccountId(id))?.ok_or(CoreError::UnknownAccount(id))?;
@@ -711,6 +755,7 @@ impl<C: Connector> Syncer<C> {
             address: &account.address,
             server_url: account.server_url.as_deref(),
             oauth_client: Some(&client),
+            checking: true,
         };
         let backend = self.connector.connect_account(&target, &stored, &self.secrets)?;
         let named = self
@@ -725,30 +770,76 @@ impl<C: Connector> Syncer<C> {
             )));
         }
         let newest = self.connector.current_secret(&backend).unwrap_or(stored);
-        self.secrets.set(&account.address, &newest)?;
-        self.store()?.set_oauth_client(account.id, Some(&client))?;
-        self.backends.insert(
-            account.id,
-            CachedBackend {
-                address: account.address.clone(),
-                server_url: account.server_url.clone(),
-                oauth_client: Some(client),
-                backend,
-            },
-        );
+        let new_token = crate::google::unwrap_refresh_token(&newest)
+            .map(|(t, _)| t)
+            .unwrap_or_else(|| refresh_token.expose().to_owned());
+        // The pairing the account signs in with now, if it has a working one.
+        let old = match self.secrets.get(&account.address)? {
+            Some(item) => {
+                crate::google::pairing(self.secrets.as_ref(), &account.address, &item, account.oauth_client.as_deref()).ok()
+            }
+            None => None,
+        };
+        let moving = account.oauth_client.as_deref().is_some_and(|c| c != client);
+        match old.filter(|o| moving && o.client.name != client) {
+            Some(o) => {
+                let between = crate::google::wrap_moving_refresh_token(&new_token, &client, (&o.token, &o.client.name));
+                self.secrets.set(&account.address, &between)?;
+                self.store()?.set_oauth_client(account.id, Some(&client))?;
+                self.secrets
+                    .set(&account.address, &crate::google::wrap_refresh_token(&new_token, &client))?;
+            }
+            None => {
+                self.secrets
+                    .set(&account.address, &crate::google::wrap_refresh_token(&new_token, &client))?;
+                if account.oauth_client.as_deref() != Some(client.as_str()) {
+                    self.store()?.set_oauth_client(account.id, Some(&client))?;
+                }
+            }
+        }
+        // The backend made for the check stores no renewed token; the next
+        // pass makes one from the Keychain that does.
+        self.backends.remove(&account.id);
+        self.paused.remove(&account.id);
         self.accounts()?
             .into_iter()
             .find(|a| a.id == id)
             .ok_or(CoreError::UnknownAccount(id))
     }
 
+    /// Stores a Google client from the file the Cloud console downloads,
+    /// under `name` (default: its project id). A client of that name with
+    /// the same client id is updated. One with another client id is
+    /// replaced only with `replace`, and never while an account signs in
+    /// through that name: its refresh token would then be sent to a client
+    /// that did not issue it.
+    pub fn import_google_client(&mut self, json: &str, name: Option<&str>, replace: bool) -> CoreResult<crate::google::NamedClient> {
+        let wanted = crate::google::read_client_file(json, name)?;
+        if replace
+            && let Some((existing, users)) =
+                self.google_clients()?.into_iter().find(|(c, _)| c.name == wanted.name)
+            && existing.client.client_id != wanted.client.client_id
+            && !users.is_empty()
+        {
+            return Err(CoreError::Invalid(format!(
+                "{} sign{} in through the Google client {:?}; it cannot be replaced by another client while in use",
+                users.join(", "),
+                if users.len() == 1 { "s" } else { "" },
+                wanted.name
+            )));
+        }
+        crate::google::put_client(self.secrets.as_ref(), json, name, replace)
+    }
+
     /// The stored Google clients, each with the addresses of the accounts
     /// that sign in through it (an account that records no client uses the
-    /// one its token names, or the only one stored).
+    /// one its token names, or, for a token an earlier build stored, that
+    /// build's client).
     pub fn google_clients(&mut self) -> CoreResult<Vec<(crate::google::NamedClient, Vec<String>)>> {
         let clients = crate::google::clients(self.secrets.as_ref())?;
         let accounts = self.store()?.accounts()?;
         let mut out: Vec<(crate::google::NamedClient, Vec<String>)> = clients.into_iter().map(|c| (c, Vec::new())).collect();
+        let legacy = crate::google::legacy_client_name(self.secrets.as_ref())?;
         for a in accounts.iter().filter(|a| a.kind == AccountKind::Gmail) {
             let issued_by = || {
                 self.secrets
@@ -758,9 +849,7 @@ impl<C: Connector> Syncer<C> {
                     .and_then(|s| crate::google::unwrap_refresh_token(&s))
                     .and_then(|(_, c)| c)
             };
-            let name = a.oauth_client.clone().or_else(issued_by).or_else(|| {
-                (out.len() == 1).then(|| out[0].0.name.clone())
-            });
+            let name = a.oauth_client.clone().or_else(issued_by).or_else(|| legacy.clone());
             if let Some(entry) = out.iter_mut().find(|(c, _)| Some(&c.name) == name.as_ref()) {
                 entry.1.push(a.address.clone());
             }
@@ -971,7 +1060,10 @@ impl<C: Connector> Syncer<C> {
     /// The account is read afresh here; a cached backend built for another
     /// address or server, or for an account that is gone, is dropped. A
     /// backend that failed is dropped too, so the next call starts with a
-    /// fresh session and re-reads the password.
+    /// fresh session and re-reads the password. While the account's
+    /// provider asked for a pause (see [`Connector::paused_until`]; kept
+    /// here across backends), the step is not run at all and the account
+    /// reports `RateLimited`.
     fn run<R>(
         &mut self,
         _lock: &SyncLock,
@@ -990,6 +1082,7 @@ impl<C: Connector> Syncer<C> {
             options,
             connector,
             cancel,
+            paused,
             ..
         } = self;
         let (Some(store), Some(rt)) = (store.as_mut(), runtime.as_ref()) else {
@@ -1008,6 +1101,25 @@ impl<C: Connector> Syncer<C> {
             })
         {
             backends.remove(&id);
+        }
+        // The provider asked for a pause: nothing goes out before its end,
+        // whichever path asked for this step.
+        let now = std::time::Instant::now();
+        let until = paused
+            .get(&id)
+            .copied()
+            .into_iter()
+            .chain(backends.get(&id).and_then(|c| connector.paused_until(&c.backend)))
+            .max()
+            .filter(|t| *t > now);
+        match until {
+            Some(t) => {
+                paused.insert(id, t);
+                return Err(backend_error(account.kind, &account.address, BackendError::RateLimited));
+            }
+            None => {
+                paused.remove(&id);
+            }
         }
         let result = {
             let cached = match backends.entry(id) {
@@ -1032,13 +1144,18 @@ impl<C: Connector> Syncer<C> {
             };
             let mut sync = AccountSync::new(store, id, &cached.backend, options);
             let fut = step(&mut sync);
-            match cancel {
+            let r = match cancel {
                 None => rt.block_on(fut),
                 Some(c) => match rt.block_on(c.race(fut)) {
                     Some(r) => r,
                     None => return Err(CoreError::Stopped),
                 },
+            };
+            // Kept here: the backend is dropped below if the step failed.
+            if let Some(t) = connector.paused_until(&cached.backend) {
+                paused.insert(id, t);
             }
+            r
         };
         result.map_err(|e| {
             backends.remove(&id);
@@ -1060,6 +1177,7 @@ fn backend_for<C: Connector>(connector: &C, secrets: &Arc<dyn SecretStore>, acco
         address: &account.address,
         server_url: account.server_url.as_deref(),
         oauth_client: account.oauth_client.as_deref(),
+        checking: false,
     };
     connector.connect_account(&target, &secret, secrets)
 }

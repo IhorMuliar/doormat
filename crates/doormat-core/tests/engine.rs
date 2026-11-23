@@ -1133,3 +1133,120 @@ async fn any_answer_between_two_timeouts_resets_the_stop_rule() {
     let r = pass(&mut store, a, &fake).await.unwrap();
     assert_eq!((r.actions_sent, r.actions_deferred), (0, 3));
 }
+
+/// Junk deferred (no answer), then Trash on the same message: while the
+/// Junk waits out its backoff, a pass sends nothing for that message, and
+/// the server ends with the Trash, as on screen.
+#[tokio::test]
+async fn a_deferred_move_followed_by_another_move_lands_in_order() {
+    let fake = Fake::new(10);
+    let ids = fake.deliver(2);
+    let (mut store, a) = setup();
+    pass(&mut store, a, &fake).await.unwrap();
+    let m = local(&store, a, &ids[0]);
+    store.apply_action(m, &Action::Junk).unwrap();
+    fake.fault(Method::Apply, 1, Fault::Fail(|| BackendError::Network("timeout".into())));
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!(r.actions_deferred, 1);
+    // Taken while the Junk is in backoff; another message's action too.
+    store.apply_action(m, &Action::Trash).unwrap();
+    store.apply_action(local(&store, a, &ids[1]), &Action::Dismiss).unwrap();
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!(r.actions_sent, 1, "{r:?}");
+    assert_eq!(fake.mailbox_of(&ids[0]), [INBOX], "the Trash did not go before the Junk");
+    assert_eq!(fake.mailbox_of(&ids[1]), [ARCHIVE]);
+    advance(31);
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!(r.actions_sent, 2);
+    let sent: Vec<Action> = fake.applied.lock().unwrap().iter().filter(|(id, _)| *id == ids[0]).map(|(_, a)| a.clone()).collect();
+    assert_eq!(sent, [Action::Junk, Action::Trash]);
+    assert_eq!(fake.mailbox_of(&ids[0]), [TRASH]);
+    assert_eq!(store.message(m).unwrap().unwrap().role, Some(Role::Trash));
+}
+
+/// The server refuses one action for one message every time: after
+/// MAX_REFUSALS refusals it is dropped, the message is fetched again so the
+/// screen shows the server's state, and the pass says so. An action that
+/// only goes unanswered is never dropped.
+#[tokio::test]
+async fn an_action_refused_again_and_again_is_dropped_and_the_message_refetched() {
+    let fake = Fake::new(10);
+    let ids = fake.deliver(2);
+    let (mut store, a) = setup();
+    pass(&mut store, a, &fake).await.unwrap();
+    let m = local(&store, a, &ids[0]);
+    store.apply_action(m, &Action::Dismiss).unwrap();
+    for n in 1..=doormat_core::engine::MAX_REFUSALS {
+        fake.fault(Method::Apply, n, Fault::Fail(|| BackendError::Refused("labels cannot be changed on a draft".into())));
+    }
+    for n in 1..doormat_core::engine::MAX_REFUSALS {
+        let r = pass(&mut store, a, &fake).await.unwrap();
+        assert_eq!((r.actions_deferred, r.actions_refused), (1, 0), "refusal {n}");
+        assert_eq!(store.message(m).unwrap().unwrap().role, Some(Role::Archive), "still shown as done");
+        advance(3600);
+    }
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!((r.actions_deferred, r.actions_refused), (0, 1), "{r:?}");
+    assert!(!r.is_clean());
+    assert_eq!(store.pending_operation_count().unwrap(), 0, "dropped");
+    assert_eq!(store.message(m).unwrap().unwrap().role, Some(Role::Inbox), "back to the server's state");
+    assert_eq!(fake.mailbox_of(&ids[0]), [INBOX]);
+
+    // Unanswered, again and again: kept.
+    store.apply_action(local(&store, a, &ids[1]), &Action::Dismiss).unwrap();
+    fake.lock().timeouts.insert(ids[1].clone());
+    for _ in 0..(doormat_core::engine::MAX_REFUSALS + 2) {
+        let r = pass(&mut store, a, &fake).await.unwrap();
+        assert_eq!(r.actions_refused, 0);
+        advance(3600);
+    }
+    assert_eq!(store.pending_operation_count().unwrap(), 1);
+}
+
+/// A listing that skipped a message (the server deleted mail while it
+/// paged) is checked against an id-only listing as soon as it ends, in the
+/// same pass, and the skipped message is fetched.
+#[tokio::test]
+async fn a_finished_listing_is_checked_at_once_and_what_it_skipped_is_fetched() {
+    let fake = Fake::new(4);
+    let ids = fake.deliver(9);
+    // The first listing passes over one message; later ones do not.
+    fake.lock().hidden.insert(ids[3].clone());
+    let fake = std::sync::Arc::new(fake);
+    let theirs = fake.clone();
+    let mut calls = 0;
+    fake.on_changes(move || {
+        calls += 1;
+        // Calls 1-3 are the listing (4 + 4 + 1); the check starts after.
+        if calls == 4 {
+            theirs.lock().hidden.clear();
+        }
+    });
+    let (mut store, a) = setup();
+    let r = pass(&mut store, a, fake.as_ref()).await.unwrap();
+    assert!(r.verified);
+    assert_eq!(r.added, 9, "{r:?}");
+    assert_eq!(local_ids(&store, a), fake.ids());
+    assert!(!store.account(a).unwrap().unwrap().verify_due);
+    // Only once: the next pass follows the feed alone.
+    let before = fake.calls(Method::Changes);
+    let r = pass(&mut store, a, fake.as_ref()).await.unwrap();
+    assert!(!r.verified);
+    assert_eq!(fake.calls(Method::Changes) - before, 1);
+}
+
+/// The check is recorded with the listing's first page: an error before
+/// it ran (or during it) leaves it due, and the next pass runs it.
+#[tokio::test]
+async fn a_listing_check_cut_short_runs_on_the_next_pass() {
+    let fake = Fake::new(10);
+    fake.deliver(3);
+    let (mut store, a) = setup();
+    // Changes 1 is the listing; 2 the check's listing, which fails.
+    fake.fault(Method::Changes, 2, Fault::Fail(|| BackendError::Network("reset".into())));
+    assert!(pass(&mut store, a, &fake).await.is_err());
+    assert!(store.account(a).unwrap().unwrap().verify_due);
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert!(r.verified);
+    assert!(!store.account(a).unwrap().unwrap().verify_due);
+}

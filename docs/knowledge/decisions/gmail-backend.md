@@ -1,10 +1,10 @@
 ---
 type: Decision
 title: The Gmail backend maps labels onto roles with a synthetic archive, lists while it replays history, fetches at Google's quota pace, and signs in with PKCE on a loopback redirect through a named client per account
-description: doormat-gmail is a hand-written Gmail API v1 client on the shared reqwest stack; INBOX, SPAM, TRASH, SENT and DRAFT are roles, user labels are Other, and a synthetic DOORMAT_ARCHIVE holds whatever is in none of INBOX, SPAM, TRASH; moves change only those place labels, so the owner's labels survive; changes(None) reads the history id before the first page and every listing call first catches up with the history, stepping back after deletions so an offset-style page token cannot skip mail; full fetches cost 60 quota units against 6,000 per user per minute, so a first sync runs at about 95 messages a minute (measured live: 94.5; 10,000 in about 1 h 45 min, 50,000 in about 8 h 50 min) in passes of at most 60 s; text parts arrive already converted to UTF-8 and headers decoded; OAuth clients are stored by name, one per Google account, and each account records its own; refresh tokens live in the Keychain under the address, wrapped as a Google sign-in naming its client, and a refused one reads "Sign in again for <address>".
+description: doormat-gmail is a hand-written Gmail API v1 client on the shared reqwest stack that talks to Google over HTTPS only; INBOX, SPAM, TRASH, SENT and DRAFT are roles, user labels are Other, and a synthetic DOORMAT_ARCHIVE holds whatever is in none of INBOX, SPAM, TRASH; moves change only those place labels, so the owner's labels survive; changes(None) reads the history id before the first page and every listing call first catches up with the history, stepping back after deletions, and the engine checks every finished listing against an id-only one, so mail deleted while the listing pages cannot cost another message; full fetches cost 60 quota units against 6,000 per user per minute, and no minute spends more than 5,700, so a first sync runs at about 90 messages a minute (10,000 in about 1 h 50 min, 50,000 in about 9 h 15 min) in passes of about 60 s; a pause Google asks for holds the account across passes; text parts arrive already converted to UTF-8 and headers decoded; OAuth clients are stored by name, one per Google account, each account records its own, and a token is only refreshed through the client that issued it; a sign-in is checked against users.getProfile before anything is stored; refresh tokens live in the Keychain under the address, wrapped as a Google sign-in naming its client, and a refused one reads "Sign in again for <address>".
 tags: [gmail, google, oauth, pkce, sync, quota, labels, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T22:30:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T22:15:00+02:00" }
 stale_after: "2027-05-23T00:00:00Z"
 sources:
   - id: brief
@@ -52,11 +52,13 @@ sources:
     resource: /mail/third-party-client-access.md (personal knowledge bundle)
     title: What a self-built mail client needs to reach Gmail (gmail.modify is restricted; publish the app unverified for lasting tokens)
   - id: code
-    resource: crates/doormat-gmail/src/ (labels.rs, backend.rs, client.rs, quota.rs, auth.rs, oauth.rs, mime.rs, convert.rs), crates/doormat-net/src/lib.rs, crates/doormat-core/src/google.rs, crates/doormat-core/src/syncer.rs, crates/doormat-store/src/actions.rs
+    resource: crates/doormat-gmail/src/ (labels.rs, backend.rs, client.rs, quota.rs, auth.rs, oauth.rs, endpoints.rs, mime.rs, convert.rs, charset.rs), crates/doormat-net/src/lib.rs, crates/doormat-core/src/google.rs, crates/doormat-core/src/syncer.rs, crates/doormat-core/src/engine.rs, crates/doormat-store/src/actions.rs
     title: The backend, the shared HTTP crate, the core's Google module and connector, the store's label-keeping moves
   - id: tests
     resource: crates/doormat-gmail/tests/ (fake/mod.rs, backend.rs, oauth.rs), crates/doormat-core/tests/gmail.rs, crates/doormat-core/tests/engine.rs
-    title: Tests against an in-process fake Gmail API and token endpoint; no Google account
+    title: Tests against an in-process fake Gmail API and token endpoint (as strict as the live run recorded Gmail to be); no Google account
+  - id: review
+    resource: "Independent review of the Gmail support, 2026-11-23: a sign-in for the wrong account could store a renewed token under another address; a deletion during the last listing page could skip mail; a rejected page token, a body part's 404 and a refused action could wedge or mislead; pacing could exceed the per-minute quota; endpoints, the OAuth callback and client names were not held to Google"
   - id: live
     resource: "Live verification on 2026-11-23 against one personal Gmail account (about 475 messages including Spam and Trash), signed in through an External client in Testing status, with the release `doormat` CLI on a scratch database and the probe crates/doormat-core/examples/gmail_live.rs; writes only on two test messages inserted by the probe and one test label, all since trashed or deleted. One account, one evening: shapes it did not contain (bodies delivered by attachment id, several Delivered-To lines) remain unobserved"
     title: Live run on a real Gmail account
@@ -118,8 +120,12 @@ the archive when it qualifies, so a sent message put away reads as Sent
   only `TRASH` of the place labels: it removes `INBOX`, and `SPAM` from
   junk. Every action, run through the CLI and the engine on a test message
   carrying a user label, left Gmail's labels and the store's mailboxes
-  equal after the flush and after a re-sync, the user label included.[^live] 404 is `NotFound`; a 400 for
-  one message (labels on a draft) is `Refused`.[^errors][^tests]
+  equal after the flush and after a re-sync, the user label included.[^live] 404 is `NotFound`; a 400 or
+  403 for one message's call (labels on a draft) is `Refused`, a refusal
+  of that action, never the account's sign-in failing. The engine retries
+  a refused action with backoff and drops it at the third refusal: the
+  message is fetched again, so the screen shows Gmail's state, and the
+  window says "1 action refused by the server".[^errors][^tests][^review]
 
 ## From the listing to the history, without a gap
 
@@ -127,10 +133,15 @@ the archive when it qualifies, so a sent message put away reads as Sent
    the first `messages.list` page (`includeSpamTrash=true`, 25 ids, newest
    first). Everything changed after that id is in the history.[^sync][^listguide]
 2. Every later listing call first reads the history since the previous call
-   until it is caught up (up to 20 pages), then the next listing page. So
-   mail that arrives during a first sync of hours shows up within a page,
-   and the history id the feed stands on is never older than one page:
-   Google keeps history "at least a week" but sometimes only hours.[^history]
+   until it is caught up, then the next listing page. So mail that arrives
+   during a first sync of hours shows up within a page, and the history id
+   the feed stands on is never older than one page: Google keeps history
+   "at least a week" but sometimes only hours.[^history] A call stops
+   reading history once it holds a page's worth of ids (or after 20 pages)
+   and hands those back alone; the listing waits for the next call, and
+   the deletions seen meanwhile are carried in the cursor, so the step back
+   below still counts them. One call so hands back about two pages at most,
+   which fits a pass's pull budget at quota pace.
 3. Listing ids come as `Changes::listed`, history ids as `upserted`. The
    engine fetches listed ids only when it does not hold them (all of them
    in a relisting after an expired cursor, whose copies may be old).
@@ -145,6 +156,12 @@ the archive when it qualifies, so a sent message put away reads as Sent
    Live, tokens are 20-digit numbers that hold their place: a message
    inserted above a token's page did not shift the page, so they behave as
    positions, and the step back only costs a few list calls.[^live]
+   No step back can follow the last page, so a deletion while it is read
+   (Gmail empties Trash and Spam daily) could still shift a message past
+   it. The engine closes that for every backend: when a full listing ends
+   it lists ids again at once and fetches what the store lacks (see
+   [the sync engine](/decisions/sync-engine.md)). For 50,000 messages that
+   listing is about 2,000 list calls, some 2 minutes at quota pace.[^review]
 5. When the listing ends, the feed follows `history.list` alone. Live,
    every label change is a record of its own (one `modify` that adds
    INBOX and removes SPAM makes two), and many records carry only
@@ -155,7 +172,10 @@ the archive when it qualifies, so a sent message put away reads as Sent
    not returned.
 
 A start id outside the kept history is HTTP 404, which is
-`CursorExpired`: the engine relists.[^sync][^history] A time-keyed listing
+`CursorExpired`: the engine relists.[^sync][^history] So is a page token
+Gmail rejects (400 or 404, on `messages.list` or `history.list`), and the
+fake rejects malformed and other listings' tokens: retrying the same token
+would wedge the account.[^review] A time-keyed listing
 (`q=before:<seconds>`) was set aside: the filtering guide no longer
 documents an exact-time form.[^filtering]
 
@@ -172,15 +192,18 @@ documents an exact-time form.[^filtering]
 [^quota]
 
 - **The quota, not the network, bounds the speed.** Each message costs
-  about 60.3 units (its fetch plus its share of listing and history), and
-  the backend spends at most 5,700 units a minute (95% of the limit) from a
-  token bucket that starts full at 1,140 units: about **95 messages a
-  minute**. A first sync of **10,000 messages takes about 1 h 45 min, and
-  50,000 about 8 h 50 min**; at the full 6,000 it would be 100 and 500
-  minutes. The per-user quota can be raised for the owner's own project in
-  the Cloud console.[^quota] Measured live: 100 messages per 63.5 s pass
-  once the opening burst (125 in the first pass) was spent, 94.5 a minute,
-  and 475 messages in 291 s; the paced sync never met a quota refusal.[^live]
+  about 60.3 units (its fetch plus its share of listing and history). The
+  backend spends at most 5,700 units (95% of the limit) in any minute,
+  the first included: a token bucket holding 285 units (a twentieth),
+  full at the start, refilling at 5,415 a minute, since a bucket hands out
+  at most its burst plus a minute's refill in any 60 s. That is about **90
+  messages a minute**: a first sync of **10,000 messages takes about 1 h
+  50 min, and 50,000 about 9 h 15 min**; at the full 6,000 it would be 100
+  and 500 minutes. The per-user quota can be raised for the owner's own
+  project in the Cloud console.[^quota] Measured live with an earlier
+  bucket (a 1,140-unit burst on top of 5,700 a minute, which could spend
+  6,840 in the first minute): 94.5 messages a minute and 475 messages in
+  291 s, matching the 60.3 units a message, with no quota refusal.[^live][^review]
 - **Bounded concurrency, not the batch endpoint.** A batch of `n` calls
   counts as `n` against the quota and Google advises at most 50, so it
   saves round trips, not quota; and the quota allows under two fetches a
@@ -200,23 +223,39 @@ documents an exact-time form.[^filtering]
   the label garbled them, which a first build did). So valid UTF-8 is read
   as UTF-8 and the label (encoding_rs, the WHATWG table) is only a fallback.
   Header values come decoded as well: subjects written as encoded words in
-  the raw message arrive as UTF-8.[^live] A large body Gmail delivers as an
-  attachment id is fetched and read as the body (none of 475 live messages
-  had one). Other leaves are files, described with
+  the raw message arrive as UTF-8.[^live] The exception is the ISO-2022
+  family (ISO-2022-JP): 7-bit, so always valid UTF-8 as it stands; a part
+  that declares it and carries its escape sequences is decoded by its
+  label. A large body Gmail delivers as an attachment id is fetched and
+  read as the body (none of 475 live messages had one); a 404 for it after
+  `messages.get` answered, or a body whose base64 is malformed, fails that
+  message's fetch (kept and retried), never reads as the message being
+  gone or as an empty letter. Other leaves are files, described with
   `<partId>:<attachmentId>` (the part id is immutable, in case the
   attachment id changes before a download), inline when the HTML refers to
-  their `Content-ID`. `received_at` is `internalDate`.[^message]
+  exactly their `Content-ID` (`cid:logo` does not show `logo2`). A part
+  whose disposition is `attachment` is one file even when it is multipart
+  or `message/rfc822`: its text is never read into the letter.
+  `received_at` is `internalDate`.[^message][^review]
 - `delivered_to`: the topmost `Delivered-To` unless it is the account's own
   address; then an earlier hop the sender addressed, else the earliest hop
   (mail forwarded from a per-site address on the owner's domain); on a
   Workspace domain a same-domain To/Cc recipient (catch-all).
+- A `Date` header with a year outside 1000-9999 is no date, never an
+  overflow.
 
 Errors: 401 refreshes the access token and repeats once, a second 401 is
 `Auth`; 429 and 403 with a rate-limit reason or status `RESOURCE_EXHAUSTED`
 wait out `Retry-After` (or 1, 2, 4 s) up to three times when each wait is at
-most 30 s, else `RateLimited`, and calls fail fast until the wait has
-passed; 403 `domainPolicy` is `Config`; other 403 `Auth`; 5xx and transport
-failures are retried twice, then `Network`.[^errors] Live, an unpaced probe
+most 30 s, else `RateLimited`, and the account pauses until `Retry-After`
+has passed, or for a minute when Google named no time (the quota is per
+minute). The core keeps that time beyond the backend, which is dropped after
+a failure, and runs no step for the account before it, whatever asks (the
+timer, another account's pages, `doormat sync` looping, `--verify`, a
+flush); the account reads "Server busy, retrying later" meanwhile. 403
+`domainPolicy` is `Config`; another 403 is `Auth` on an account-wide call
+and `Refused` on one message's; 5xx and transport failures are retried
+twice, then `Network`.[^errors][^review] Live, an unpaced probe
 over the per-minute quota got 403 "Quota exceeded for quota metric 'Total
 Query Cost'" with no `Retry-After`.[^live]
 
@@ -227,12 +266,25 @@ Query Cost'" with no `Retry-After`.[^live]
   `prompt=consent`, redirect `http://127.0.0.1:<random port>`; the code is
   exchanged at the client's `token_uri`. A sign-in without the Gmail scope
   granted, or without a refresh token, fails.[^native][^access]
+- **Google only.** The API address, and a client file's `auth_uri` and
+  `token_uri`, must be `https` on `accounts.google.com` or a
+  `*.googleapis.com` host; a client file naming anything else is refused
+  at import and when read, and a backend for another API address is not
+  built, so tokens never go elsewhere. The CLI has no `--url` for Gmail.
+  Tests point at the in-process fake after
+  `endpoints::allow_loopback_for_tests`, which takes effect in debug builds
+  only and lets loopback addresses alone through; a debug CLI does the same
+  for `DOORMAT_TEST_GMAIL_API`.[^code][^review]
 - **Three modes** (`doormat account add --gmail`): the system browser
   (`/usr/bin/open`, injected in tests) with the loopback listener;
   `--no-browser`, which prints the address and still listens; `--paste`,
   which prints it and reads back the address the browser ended on, or the
-  bare code, for a browser on another machine. Codes and tokens are never
-  printed.
+  bare code, for a browser on another machine, without echoing it. Codes
+  and tokens are never printed. The listener takes only `GET /?...` with
+  this sign-in's `state`; any other request, a missing or wrong `state`
+  included, gets a failure page (400 or 404) and the listener keeps
+  waiting. A pasted address must carry the `state`; only a bare code, and
+  Google's own error page, are taken without it.[^review]
 - **Clients by name, one per Google account.** A client of Google's
   "Personal" user type can only be authorised by the account that created
   its project, with no unverified-app screen and no 7-day expiry, so each
@@ -242,9 +294,12 @@ Query Cost'" with no `Retry-After`.[^live]
   that created it". Each client is a Keychain item (service `doormat`,
   account `google-client:<name>`, Google's client JSON), the names listed
   in `google-oauth-clients`; `doormat google-client import <file> [--name
-  NAME]` (default name: the file's `project_id`), `google-client list`
+  NAME] [--replace]` (default name: the file's `project_id`), `google-client list`
   (names, client ids, accounts using each, never secrets) and
-  `google-client remove NAME` (refused while an account uses it). An
+  `google-client remove NAME` (refused while an account uses it). A name
+  keeps its client: importing another client id under a stored name is
+  refused, and `import --replace` replaces it only while no account uses
+  it (the same client id again just updates it). An
   account records its client (`accounts.oauth_client`, schema version 7);
   `account add --gmail --client NAME` chooses it (needed when several are
   stored) and `account reauth <id> --client NAME` moves an account to
@@ -252,15 +307,29 @@ Query Cost'" with no `Retry-After`.[^live]
   `google-oauth-client`, moves to the named scheme the first time clients
   are read, under its project id or `default` (live: it held no project id
   and became `default`), and an account that recorded no client records
-  the one it resolved to.[^code][^live]
+  the one it resolved to. That client's name is kept in the item
+  `google-oauth-legacy-client`: a token an earlier build stored names no
+  client and is always that one's, however many clients are imported
+  before its account first syncs.[^code][^live][^review]
 - **Storage**: each account's refresh token is stored under its address,
   as `{"type":"google-oauth-refresh-token","client":<name>,"refresh_token":...}`,
   so it is never taken for a password and a sign-in through another client
-  replaces it whole. Access tokens stay in memory, refreshed a minute
-  before expiry and once on a 401; a refresh token Google renews is stored
-  at once.[^code]
+  replaces it whole. A token is only ever refreshed through the client it
+  names: when the account records another, it reads "Sign in again" with
+  no refresh tried. A move to another client stores the new token with the
+  old pairing beside it (`"previous": {client, refresh_token}`), then
+  records the new client, then drops `previous`, so an interrupted move
+  leaves the old pairing or the new one working. Access tokens stay in
+  memory, refreshed a minute before expiry and once on a 401; a refresh
+  token Google renews is stored at once, except during a sign-in's check
+  (below).[^code][^review]
 - **The address** is the one `users.getProfile` names, whatever the login
   hint said; a second account for an address already set up is refused.
+  Until that check passes (for `reauth`: the account's own address; for
+  `add`: no account has it yet) the tokens stay in memory, a token Google
+  renews during the check's first refresh included; only then is anything
+  written, so a sign-in for the wrong account in Google's chooser leaves
+  nothing behind.[^review]
 - **Live**: the sign-in through an External client in Testing status
   showed Google's "hasn't verified this app" warning, then one consent
   screen for "Read, compose, and send emails"; `--paste` received the
@@ -283,7 +352,11 @@ Query Cost'" with no `Retry-After`.[^live]
   reach Doormat. A metadata-only update (20 units) needs a contract change.
 - Page tokens held their place under an insertion; how they behave under a
   deletion was not observed (this scope cannot delete), so the step back
-  stays.
+  stays, and every finished listing costs a second, id-only listing (list
+  calls only, about 2 minutes for 50,000 messages, during which that pass
+  does not yield to its budget).
+- An action Gmail keeps refusing is given up after three refusals, its
+  effect undone on screen.
 - No push: new Gmail mail waits for the 60 s timer.
 
 [^brief]: Owner's brief for the Gmail backend, 2026-11-23
@@ -304,3 +377,4 @@ Query Cost'" with no `Retry-After`.[^live]
 [^code]: The backend, the shared HTTP crate, the core's Google module and the store's moves
 [^tests]: Tests against the fake Gmail API and token endpoint
 [^live]: Live run on a real Gmail account, 2026-11-23
+[^review]: Independent review of the Gmail support, 2026-11-23

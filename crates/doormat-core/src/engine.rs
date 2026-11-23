@@ -56,6 +56,13 @@
 //!   page; local messages the full listing did not name are removed only
 //!   after the server, asked for each by id, does not return it, and never
 //!   while an action for them is queued.
+//! - A full listing can still skip a message if the server deletes mail
+//!   while it pages (an offset-like page token moves past one). So when a
+//!   full listing ends (the first sync, or a relisting), the pull at once
+//!   runs [`AccountSync::verify`]'s id-only comparison and fetches whatever
+//!   the store lacks. The need for it is stored with the listing's first
+//!   page (`Account::verify_due`) and cleared only once it ran to the end,
+//!   so a crash or an error in between makes the next pass run it.
 //!
 //! # Where the store lives
 //!
@@ -128,6 +135,13 @@ pub struct PassReport {
     pub actions_gone: u64,
     /// Queued actions the server refused or did not answer; retried later.
     pub actions_deferred: u64,
+    /// Queued actions dropped because the server refused them
+    /// [`MAX_REFUSALS`] times: their message was fetched again, so what is
+    /// shown is the server's state, not the action's effect.
+    pub actions_refused: u64,
+    /// A full listing ended in this pass and was checked against an
+    /// id-only listing (see the module docs).
+    pub verified: bool,
     /// Pages of changes committed.
     pub pages: u64,
     /// The cursor had expired and the account was listed again in full.
@@ -153,7 +167,11 @@ pub struct PassReport {
 impl PassReport {
     /// True when nothing in the pass is left uncertain or failing.
     pub fn is_clean(&self) -> bool {
-        self.unfetched == 0 && self.unconfirmed == 0 && self.actions_deferred == 0 && self.retry_error.is_none()
+        self.unfetched == 0
+            && self.unconfirmed == 0
+            && self.actions_deferred == 0
+            && self.actions_refused == 0
+            && self.retry_error.is_none()
     }
 }
 
@@ -301,6 +319,15 @@ const MAX_STALE: u32 = 5;
 /// the server is out of reach.
 const MAX_NETWORK_FAILURES: u32 = 2;
 
+/// How many times the server may refuse one action for one message
+/// ([`BackendError::Refused`]: it answered, and said no, such as Gmail on a
+/// label change to a draft) before the action is dropped and the message
+/// fetched again. A refusal can be passing (a mailbox not created yet), so
+/// the first ones are retried with backoff; one that keeps coming is not,
+/// and retrying it forever would leave the screen showing an action that
+/// never happens.
+pub const MAX_REFUSALS: u32 = 3;
+
 /// What became of one sent action, besides an error.
 enum Sent {
     Done,
@@ -379,13 +406,18 @@ impl<'a, B: Backend> AccountSync<'a, B> {
     /// - `RateLimited`: rescheduled, and the push stops at once.
     /// - `Auth` or `Config` (the account's credentials or set-up): the push
     ///   stops and the action stays as it was; only the owner can fix that.
-    /// - Anything else (`Refused`, `Protocol`: this one action could not be
-    ///   carried out): rescheduled, and the rest of the queue and the pass
-    ///   go on.
+    /// - `Refused` (the server said no to this action for this message):
+    ///   rescheduled, and counted; the [`MAX_REFUSALS`]th refusal drops the
+    ///   action and fetches the message again, so the screen returns to the
+    ///   server's state, and the pass reports it (`actions_refused`).
+    /// - Anything else (`Protocol`: the answer could not be understood):
+    ///   rescheduled, and the rest of the queue and the pass go on.
     ///
-    /// An action is never given up on: its effect stays on screen and it is
-    /// retried until the server takes it, with the last error kept for
-    /// display. Backoff counts from the moment the attempt failed.
+    /// Apart from repeated refusals an action is never given up on: its
+    /// effect stays on screen and it is retried until the server takes it,
+    /// with the last error kept for display. Backoff counts from the moment
+    /// the attempt failed. The store never offers an action while an
+    /// earlier one for its message is still queued.
     pub async fn push(&mut self, report: &mut PassReport) -> SyncResult<()> {
         let mut after = None;
         let mut unanswered = 0;
@@ -436,7 +468,19 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                     return Err(e.into());
                 }
                 Err(e @ (BackendError::Auth(_) | BackendError::Config(_))) => return Err(e.into()),
-                // The server answered, if only to refuse.
+                Err(e @ BackendError::Refused(_)) => {
+                    let refusals = self.store.refuse_operation(op.id, &e.to_string(), self.retry_at(&op))?;
+                    unanswered = 0;
+                    waiting.insert(op.remote_id.clone());
+                    if refusals >= MAX_REFUSALS {
+                        self.store.complete_operation(op.id)?;
+                        self.refetch(&op.remote_id).await?;
+                        report.actions_refused += 1;
+                    } else {
+                        report.actions_deferred += 1;
+                    }
+                }
+                // The server answered, if only with something unexpected.
                 Err(e) => {
                     self.defer(&op, &e.to_string())?;
                     report.actions_deferred += 1;
@@ -469,13 +513,47 @@ impl<'a, B: Backend> AccountSync<'a, B> {
         Ok(Ok(Sent::Gone(removed)))
     }
 
-    fn defer(&mut self, op: &PendingOperation, error: &str) -> SyncResult<()> {
+    /// When a failed action is next offered: the backoff after its
+    /// attempts so far, counted from now.
+    fn retry_at(&self, op: &PendingOperation) -> i64 {
         let base = self.options.retry_base.as_secs().max(1);
         let max = self.options.retry_max.as_secs().max(base);
         let wait = base.saturating_mul(1u64 << op.attempts.min(20)).min(max);
         let failed_at = (self.options.clock)();
-        let at = failed_at.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX));
+        failed_at.saturating_add(i64::try_from(wait).unwrap_or(i64::MAX))
+    }
+
+    fn defer(&mut self, op: &PendingOperation, error: &str) -> SyncResult<()> {
+        let at = self.retry_at(op);
         self.store.fail_operation(op.id, error, Some(at))?;
+        Ok(())
+    }
+
+    /// After an action was dropped: the message as the server has it now,
+    /// stored over the action's local effect (later actions still queued
+    /// for it are applied again on top, as on every sync). Gone, it is
+    /// removed; not fetchable now, it is recorded for the retry at the end
+    /// of every pass, which stores it then.
+    async fn refetch(&mut self, id: &RemoteId) -> SyncResult<()> {
+        let ids = std::slice::from_ref(id);
+        let fetched = match self.fetch(ids).await {
+            Ok(f) => f,
+            Err(SyncError::Backend(e)) => Fetched {
+                ok: Vec::new(),
+                failed: vec![(id.clone(), e.to_string())],
+            },
+            Err(e) => return Err(e),
+        };
+        let gone = fetched.gone(ids);
+        let mut batch = self.store.begin_sync(self.account)?;
+        for p in &fetched.ok {
+            batch.upsert(&p.message, &p.body())?;
+        }
+        for (id, error) in &fetched.failed {
+            batch.note_unfetched(id, error)?;
+        }
+        batch.remove(&gone)?;
+        batch.commit()?;
         Ok(())
     }
 
@@ -590,6 +668,10 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                 batch.mark_listed(&changes.upserted)?;
                 batch.mark_listed(&changes.listed)?;
             }
+            if cursor.is_none() {
+                // A full listing begins: it is checked once it ends.
+                batch.set_verify_due()?;
+            }
             batch.set_cursor(Some(&changes.cursor))?;
             batch.commit()?;
             report.pages += 1;
@@ -609,9 +691,21 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                 .into());
             }
         }
-        // A relisting is finished only once its listing is complete.
+        // A relisting is finished only once its listing is complete; then,
+        // like a first sync's, the listing is checked against an id-only
+        // one, at once.
         if !report.more && self.store.account(self.account)?.is_some_and(|a| a.relisting) {
             self.finish_relist(report).await?;
+        }
+        if !report.more && self.store.account(self.account)?.is_some_and(|a| a.verify_due) {
+            let mut check = VerifyReport::default();
+            self.verify_listing(&mut check, true).await?;
+            self.store.set_verify_due(self.account, false)?;
+            report.added += check.fetched;
+            report.removed += check.removed;
+            report.unfetched += check.unfetched;
+            report.unconfirmed += check.unconfirmed;
+            report.verified = true;
         }
         report.duration = started.elapsed();
         Ok(())
@@ -768,10 +862,33 @@ impl<'a, B: Backend> AccountSync<'a, B> {
         let started = Instant::now();
         let mut report = VerifyReport::default();
         self.refresh_mailboxes().await?;
+        self.verify_listing(&mut report, false).await?;
+        report.duration = started.elapsed();
+        Ok(report)
+    }
+
+    /// [`verify`](AccountSync::verify) without the mailbox refresh: what
+    /// the pull runs when a full listing ends. The listing is of ids only
+    /// (`Backend::changes` from scratch, never a fetch); only what differs
+    /// is fetched. A cursor the server expires during it starts it again
+    /// once. With `skip_recorded`, messages already in the retry list (see
+    /// `Store::unfetched`) are left to the retry that ends every pass, so a
+    /// pass neither fetches nor counts them twice.
+    async fn verify_listing(&mut self, report: &mut VerifyReport, skip_recorded: bool) -> SyncResult<()> {
         let mut server: HashSet<RemoteId> = HashSet::new();
         let mut cursor = None;
+        let mut restarted = false;
         loop {
-            let c = self.backend.changes(cursor.as_ref()).await?;
+            let c = match self.backend.changes(cursor.as_ref()).await {
+                Ok(c) => c,
+                Err(BackendError::CursorExpired) if cursor.is_some() && !restarted => {
+                    restarted = true;
+                    server.clear();
+                    cursor = None;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            };
             for id in &c.removed {
                 server.remove(id);
             }
@@ -793,15 +910,20 @@ impl<'a, B: Backend> AccountSync<'a, B> {
         let local: Vec<RemoteId> = self.store.remote_ids(self.account)?;
         report.local = local.len() as u64;
         let local_set: HashSet<&str> = local.iter().map(String::as_str).collect();
+        let recorded: HashSet<RemoteId> = if skip_recorded {
+            self.store.unfetched(self.account)?.into_iter().map(|(id, _, _)| id).collect()
+        } else {
+            HashSet::new()
+        };
         let mut missing: Vec<RemoteId> = server
             .iter()
-            .filter(|id| !local_set.contains(id.as_str()))
+            .filter(|id| !local_set.contains(id.as_str()) && !recorded.contains(*id))
             .cloned()
             .collect();
         missing.sort();
         let pending = self.store.pending_remote_ids(self.account)?;
         let mut extra = Vec::new();
-        for id in local.iter().filter(|id| !server.contains(*id)) {
+        for id in local.iter().filter(|id| !server.contains(*id) && !recorded.contains(*id)) {
             if pending.contains(id) {
                 report.kept_pending += 1;
             } else {
@@ -861,7 +983,6 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                 break;
             }
         }
-        report.duration = started.elapsed();
-        Ok(report)
+        Ok(())
     }
 }

@@ -13,22 +13,22 @@ use crate::wire::Message;
 
 /// Builds the model's message. `fetched` holds the bytes of body parts
 /// Gmail delivered by attachment id, keyed by that id; `account` is the
-/// account's own address, for [`delivered_to`].
-pub(crate) fn message(m: Message, fetched: &HashMap<String, Vec<u8>>, account: &str) -> FetchedMessage {
+/// account's own address, for [`delivered_to`]. Fails, saying why, when a
+/// body part cannot be read (its base64 is malformed, or its fetched bytes
+/// are missing): the letter would otherwise be stored with its text
+/// silently missing.
+pub(crate) fn message(m: Message, fetched: &HashMap<String, Vec<u8>>, account: &str) -> Result<FetchedMessage, String> {
     let payload = m.payload.clone().unwrap_or_default();
     let h = &payload.headers;
     let layout = mime::layout(&payload);
-    let text_plain = body(&layout.text, fetched);
-    let html = body(&layout.html, fetched);
+    let text_plain = body(&layout.text, fetched)?;
+    let html = body(&layout.html, fetched)?;
     let to = h_addresses(h, "To");
     let cc = h_addresses(h, "Cc");
     let delivered: Vec<&str> = headers_named(h, "Delivered-To").map(str::trim).collect();
-    let attachments = layout
-        .files
-        .iter()
-        .map(|f| attachment(f, html.as_deref()))
-        .collect();
-    FetchedMessage {
+    let referenced = html.as_deref().map(cid_references).unwrap_or_default();
+    let attachments = layout.files.iter().map(|f| attachment(f, &referenced)).collect();
+    Ok(FetchedMessage {
         thread_id: m.thread_id.clone(),
         mailbox_ids: labels::mailbox_ids(&m.label_ids),
         seen: labels::seen(&m.label_ids),
@@ -61,7 +61,7 @@ pub(crate) fn message(m: Message, fetched: &HashMap<String, Vec<u8>>, account: &
         // authentication results instead.
         spam_report: None,
         remote_id: m.id,
-    }
+    })
 }
 
 fn h_addresses(h: &[crate::wire::Header], name: &str) -> Vec<Address> {
@@ -79,22 +79,54 @@ fn h_addresses(h: &[crate::wire::Header], name: &str) -> Vec<Address> {
 /// is used only for bytes that are not, should Gmail ever pass a part
 /// through unconverted. Text in a legacy charset is almost never also
 /// valid UTF-8 once it has letters outside ASCII.
-fn body(parts: &[BodyPart], fetched: &HashMap<String, Vec<u8>>) -> Option<String> {
-    let texts: Vec<String> = parts
-        .iter()
-        .filter_map(|p| {
-            let bytes = match &p.content {
-                Content::Inline(data) => mime::decode_base64(data)?,
-                Content::Fetch(id) => fetched.get(id)?.clone(),
-                Content::Empty => Vec::new(),
-            };
-            Some(match String::from_utf8(bytes) {
+///
+/// The exception is the ISO-2022 family (ISO-2022-JP, still common in
+/// Japanese mail): a 7-bit encoding whose bytes are always valid UTF-8, so
+/// only its escape sequences tell it apart. A part that declares it and
+/// contains them is decoded by the declared charset.
+///
+/// A part whose bytes cannot be had (malformed base64, a fetched body
+/// missing) fails the whole message, so it is fetched again later instead
+/// of being stored without its text.
+fn body(parts: &[BodyPart], fetched: &HashMap<String, Vec<u8>>) -> Result<Option<String>, String> {
+    let mut texts: Vec<String> = Vec::with_capacity(parts.len());
+    for p in parts {
+        let bytes = match &p.content {
+            Content::Inline(data) => mime::decode_base64(data).ok_or("a body part is not valid base64url")?,
+            Content::Fetch(id) => fetched.get(id).ok_or("a body part delivered by attachment id is missing")?.clone(),
+            Content::Empty => Vec::new(),
+        };
+        texts.push(if charset::is_iso_2022(p.charset.as_deref(), &bytes) {
+            charset::decode(&bytes, p.charset.as_deref())
+        } else {
+            match String::from_utf8(bytes) {
                 Ok(text) => text,
                 Err(e) => charset::decode(e.as_bytes(), p.charset.as_deref()),
-            })
-        })
-        .collect();
-    (!texts.is_empty()).then(|| texts.join("\n"))
+            }
+        });
+    }
+    Ok((!texts.is_empty()).then(|| texts.join("\n")))
+}
+
+/// The content ids an HTML body refers to (`cid:<id>` in any attribute or
+/// style), percent-decoded, exactly as written.
+fn cid_references(html: &str) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let lower = html.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("cid:") {
+        let start = from + at + 4;
+        let end = html[start..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '<' | '>' | '\\'))
+            .map_or(html.len(), |n| start + n);
+        // RFC 2392: the id is URL-encoded in the reference.
+        let decoded = String::from_utf8_lossy(&mime::percent_decode(&html[start..end])).into_owned();
+        if !decoded.is_empty() {
+            out.insert(decoded);
+        }
+        from = end.max(start);
+    }
+    out
 }
 
 /// The ids of body parts that must be fetched before [`message`] can read
@@ -118,14 +150,10 @@ pub(crate) fn bodies_to_fetch(m: &Message) -> Vec<String> {
 /// id, which Gmail documents as immutable, finds it again in the message
 /// if the attachment id has changed by the time it is downloaded. A small
 /// file Gmail returned inline has no attachment id (`<partId>:`).
-fn attachment(f: &FilePart, html: Option<&str>) -> AttachmentMeta {
-    // Inline means the HTML body actually shows it: referenced as `cid:`.
-    let inline = match (&f.content_id, html) {
-        (Some(cid), Some(html)) => html
-            .to_ascii_lowercase()
-            .contains(&format!("cid:{}", cid.to_ascii_lowercase())),
-        _ => false,
-    };
+fn attachment(f: &FilePart, referenced: &std::collections::HashSet<String>) -> AttachmentMeta {
+    // Inline means the HTML body actually shows it: referenced as `cid:`
+    // with exactly its Content-ID (`cid:logo` does not show `logo2`).
+    let inline = f.content_id.as_ref().is_some_and(|cid| referenced.contains(cid));
     AttachmentMeta {
         remote_ref: format!("{}:{}", f.part_id, f.attachment_id.as_deref().unwrap_or_default()),
         name: f.name.clone(),
@@ -192,6 +220,57 @@ mod tests {
 
     fn addr(e: &str) -> Address {
         Address { name: None, email: e.into() }
+    }
+
+    fn file(cid: &str) -> FilePart {
+        FilePart {
+            part_id: "1".into(),
+            attachment_id: Some("a".into()),
+            name: None,
+            mime_type: "image/png".into(),
+            size: 1,
+            content_id: Some(cid.into()),
+        }
+    }
+
+    #[test]
+    fn a_file_is_inline_only_when_the_html_names_its_content_id_exactly() {
+        let refs = cid_references(
+            r#"<img src="cid:logo2@x"><img src='CID:icon%40x'><div style="background:url(cid:bg@x)">"#,
+        );
+        assert!(attachment(&file("logo2@x"), &refs).inline);
+        assert!(attachment(&file("icon@x"), &refs).inline, "percent-encoded, as RFC 2392 writes it");
+        assert!(attachment(&file("bg@x"), &refs).inline);
+        // A prefix of a referenced id is not referenced.
+        assert!(!attachment(&file("logo"), &refs).inline);
+        assert!(!attachment(&file("logo2"), &refs).inline);
+        assert!(!attachment(&file("Logo2@x"), &refs).inline);
+    }
+
+    fn message_with_body(data: &str, charset: &str) -> Message {
+        serde_json::from_value(serde_json::json!({
+            "id": "m1", "labelIds": ["INBOX"], "internalDate": "1000",
+            "payload": {"partId": "", "mimeType": "text/plain",
+                "headers": [{"name": "Content-Type", "value": format!("text/plain; charset={charset}")}],
+                "body": {"size": 4, "data": data}}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_body_whose_base64_is_malformed_fails_the_message() {
+        let e = message(message_with_body("@@not base64@@", "utf-8"), &HashMap::new(), "me@gmail.com").unwrap_err();
+        assert!(e.contains("base64"), "{e}");
+        let ok = message(message_with_body("aGk", "utf-8"), &HashMap::new(), "me@gmail.com").unwrap();
+        assert_eq!(ok.text_plain.as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn iso_2022_jp_text_is_decoded_by_its_declared_charset() {
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"\x1b$BF|K\\\x1b(B");
+        let m = message(message_with_body(&data, "ISO-2022-JP"), &HashMap::new(), "me@gmail.com").unwrap();
+        assert_eq!(m.text_plain.as_deref(), Some("日本"));
     }
 
     #[test]

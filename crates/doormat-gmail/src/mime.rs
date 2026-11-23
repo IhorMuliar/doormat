@@ -9,7 +9,9 @@
 //!   body, and a `multipart/mixed` with two text parts keeps both.
 //! - Every other leaf with content is a file, described but never
 //!   downloaded. A `message/rfc822` part is one file (the attached mail);
-//!   its insides are not this message's body.
+//!   its insides are not this message's body. So is any part whose
+//!   disposition is `attachment`, a `multipart/*` one included: its text
+//!   parts are never read into the letter.
 //! - A body part's bytes come inline (`body.data`) or, for a large part,
 //!   as an attachment id that the backend fetches like a file: it is still
 //!   read as the body. Gmail has already converted them to UTF-8 whatever
@@ -129,7 +131,7 @@ fn decode_2231(v: &str, with_charset: bool) -> String {
     crate::charset::decode(&percent_decode(v), None)
 }
 
-fn percent_decode(s: &str) -> Vec<u8> {
+pub(crate) fn percent_decode(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -224,7 +226,13 @@ const MAX_DEPTH: usize = 64;
 
 fn walk(part: &Part, out: &mut Layout, depth: usize) {
     let mime = part.mime_type.to_ascii_lowercase();
-    if mime.starts_with("multipart/") && depth < MAX_DEPTH {
+    let disposition = header(&part.headers, "Content-Disposition").unwrap_or_default();
+    let attached = split_params(disposition)
+        .first()
+        .is_some_and(|d| d.trim().eq_ignore_ascii_case("attachment"));
+    // A multipart marked as an attachment (a forwarded message's parts,
+    // say) is one file: its text is not this letter's.
+    if mime.starts_with("multipart/") && depth < MAX_DEPTH && !attached {
         for child in &part.parts {
             walk(child, out, depth + 1);
         }
@@ -236,10 +244,6 @@ fn walk(part: &Part, out: &mut Layout, depth: usize) {
         (_, Some(id)) => Content::Fetch(id.clone()),
         _ => Content::Empty,
     };
-    let disposition = header(&part.headers, "Content-Disposition").unwrap_or_default();
-    let attached = split_params(disposition)
-        .first()
-        .is_some_and(|d| d.trim().eq_ignore_ascii_case("attachment"));
     let filename = part
         .filename
         .clone()
@@ -285,6 +289,34 @@ mod tests {
         assert_eq!(decode_base64("aGk=").unwrap(), b"hi");
         assert_eq!(decode_base64("aG\r\nk=").unwrap(), b"hi");
         assert_eq!(decode_base64("!!"), None);
+    }
+
+    #[test]
+    fn an_attached_multipart_is_one_file_and_its_text_stays_out_of_the_letter() {
+        let root: Part = serde_json::from_value(serde_json::json!({
+            "partId": "", "mimeType": "multipart/mixed", "headers": [],
+            "parts": [
+                {"partId": "0", "mimeType": "text/plain", "headers": [], "body": {"size": 2, "data": "aGk"}},
+                {"partId": "1", "mimeType": "multipart/alternative",
+                 "headers": [{"name": "Content-Disposition", "value": "attachment; filename=\"fwd.eml\""}],
+                 "body": {"size": 0},
+                 "parts": [
+                    {"partId": "1.0", "mimeType": "text/plain", "headers": [], "body": {"size": 6, "data": "c2VjcmV0"}},
+                    {"partId": "1.1", "mimeType": "text/html", "headers": [], "body": {"size": 6, "data": "c2VjcmV0"}}
+                 ]},
+                {"partId": "2", "mimeType": "message/rfc822",
+                 "headers": [{"name": "Content-Disposition", "value": "attachment"}],
+                 "body": {"size": 900, "attachmentId": "eml"},
+                 "parts": [{"partId": "2.0", "mimeType": "text/plain", "headers": [], "body": {"size": 6, "data": "c2VjcmV0"}}]}
+            ]
+        }))
+        .unwrap();
+        let l = layout(&root);
+        assert_eq!(l.text, vec![BodyPart { content: Content::Inline("aGk".into()), charset: None }]);
+        assert!(l.html.is_empty(), "{:?}", l.html);
+        let files: Vec<(&str, &str, Option<&str>)> =
+            l.files.iter().map(|f| (f.part_id.as_str(), f.mime_type.as_str(), f.name.as_deref())).collect();
+        assert_eq!(files, [("1", "multipart/alternative", Some("fwd.eml")), ("2", "message/rfc822", None)]);
     }
 
     #[test]

@@ -1,10 +1,10 @@
 ---
 type: Decision
 title: One syncer per database, one page per transaction, and no listed mail or local action ever dropped
-description: Every operation that writes server state (sync, flush, verify, reconvert, account changes) holds an exclusive lock file beside the database, so the app and the CLI never sync at once; a pass sends queued actions, refreshes mailboxes, pulls the change feed one page per SQLite transaction (committed only if the stored cursor and the account's write generation are unchanged), then retries unfetched mail; local mail is removed only after the server, asked by id, does not return it.
+description: Every operation that writes server state (sync, flush, verify, reconvert, account changes) holds an exclusive lock file beside the database, so the app and the CLI never sync at once; a pass sends queued actions (a message's strictly in order), refreshes mailboxes, pulls the change feed one page per SQLite transaction (committed only if the stored cursor and the account's write generation are unchanged), checks every finished full listing against an id-only one at once, then retries unfetched mail; local mail is removed only after the server, asked by id, does not return it.
 tags: [sync, store, crash-safety, sqlite, tokio, locking, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T20:45:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T22:15:00+02:00" }
 sources:
   - id: spec
     resource: docs/spec.md
@@ -22,6 +22,8 @@ sources:
     resource: "Owner's brief for the core crates, 2026-11-23: push first, one transaction per page, relist on an expired cursor, a separate verify pass"
   - id: review
     resource: "Independent review of the core crates, 2026-11-23: two concurrent syncs on one database can commit a stale page or mailbox list over a newer one, resend an action already superseded, or let verify write an old snapshot"
+  - id: gmailreview
+    resource: "Independent review of the Gmail support, 2026-11-23: a listing can skip mail deleted while it pages; a later action for a message could overtake an earlier one in backoff; an action the server always refuses was retried forever while shown as done"
 ---
 
 # One syncer per database, one page per transaction, and no listed mail or local action ever dropped
@@ -37,9 +39,12 @@ sources:
 | Runtime | One current-thread tokio runtime, started on the first network call |
 | Listed, not changed | A backend may name a listing's messages as `Changes::listed` rather than `upserted` (Gmail does, so it can read a page twice without fetching twice). The engine fetches those it does not hold; in a relisting it fetches them all, since a held copy may be older than the listing[^engine] |
 | A listed message that cannot be fetched | Recorded with its page and retried at the end of every pass until stored or gone; its failure never fails the pass |
-| An action the server refuses or does not answer | Retried with backoff (30 s doubling to 1 h, counted from the failure), never given up; its effect stays on screen. Other messages' actions still go; two unanswered in a row end the push |
+| Order of a message's actions | Strictly the order they were taken: the store never offers an action while an earlier one for the same message is still queued, whether it waits for its retry time or was left behind earlier in the same push. So a Trash taken while a Junk is in backoff goes only after the Junk[^gmailreview] |
+| An action the server does not answer | Retried with backoff (30 s doubling to 1 h, counted from the failure), never given up; its effect stays on screen. Other messages' actions still go; two unanswered in a row end the push |
+| An action the server refuses | `Refused` (it answered, and said no to this action for this message): retried with the same backoff, the refusals counted (`pending_ops.refusals`, schema version 8). At the third the action is dropped and the message fetched again, so the screen shows the server's state; the pass reports `actions_refused` and the window "1 action refused by the server" for an hour[^gmailreview] |
 | `NotFound` for an action | The message is fetched by id; if nothing comes back it is removed locally with its queued actions |
 | Expired cursor | Relist from scratch, recording listed ids with each page; then remove only what the server, asked by id, no longer returns, and never a message with a queued action. A failed confirmation is kept and retried, not counted as checked |
+| A finished full listing | Checked at once: when the first sync's listing or a relisting reaches the end of the feed, the same pass lists ids again from scratch (the verify comparison, no mailbox refresh) and fetches what the store lacks, so mail the listing skipped because the server deleted mail while it paged is fetched. `accounts.verify_due` (schema version 8) is set with the listing's first page and cleared only when the check has run to the end, so a crash or an error makes the next pass run it. Ids already in the retry list are left to the retry[^engine][^gmailreview] |
 | Safety net | A separate verify pass refreshes mailboxes, diffs a full id listing with the store and repairs both ways without touching the stored cursor |
 | New mail | Every message the store holds for the first time, whatever step stores it, is recorded in `arrivals` in the same transaction (`SyncBatch::upsert`). The engine does not decide what is new; announcing reads that table (see [push and arrivals](/decisions/push-and-arrivals.md)) |
 | The code on the row | `doormat_text::find_code(subject, text)` runs when a message is converted, at sync and at reconvert, into `messages.code`; a reconvert also finds it again in the stored text of messages without originals. Schema version 5 adds the column and forgets the converter version, so the next reconvert fills it in. A pass that leaves messages unfetched is followed by another within seconds (see [push and arrivals](/decisions/push-and-arrivals.md)) |
@@ -67,6 +72,15 @@ sources:
   retried after new mail is in, does neither, and the CLI shows the count.
 - **Removing local mail needs proof.** A listing can be incomplete (index
   lag, a server quirk); a fetch by id that returns nothing cannot.
+- **Adding needs a second look.** A listing paged by offset-like tokens
+  skips a message whenever one above it is deleted mid-listing, and no
+  amount of stepping back covers the last page. Ids are cheap, so the
+  listing is compared once with a fresh one, generically, instead of
+  trusting each backend's paging.[^gmailreview]
+- **An action that cannot happen must not look done.** Retrying a
+  permanent refusal forever leaves the screen wrong for good; dropping it
+  at the first refusal would lose actions to passing ones (a mailbox not
+  created yet). Three refusals, then the server's state.
 - **One thread is enough** for a pass: a sequence of requests with SQLite
   writes in between; the app's menu-bar process should not carry a thread
   pool for it. (Push streams have a thread of their own, which never
@@ -78,7 +92,8 @@ sources:
 ## What this gives up
 
 While one process syncs, another's sync waits or is refused instead of
-running at once. A page's bodies are held in memory until its commit,
+running at once. Every full listing costs a second listing of ids, and the
+pass running it does not stop at its pull budget until it is done. A page's bodies are held in memory until its commit,
 bounded by the page size the core sets for JMAP and Gmail (25, chosen so
 that a page's commit holds the write lock about 30 ms; see
 [the FFI decision](/decisions/ffi-and-sync-loop.md)). A first sync that
@@ -91,3 +106,4 @@ outlasts the pull budget is spread over several passes (see
 [^tests]: Failure-path and end-to-end tests
 [^owner]: Owner's brief for the core crates, 2026-11-23
 [^review]: Independent review of the core crates, 2026-11-23
+[^gmailreview]: Independent review of the Gmail support, 2026-11-23

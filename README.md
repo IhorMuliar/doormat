@@ -9,7 +9,7 @@ always covers every account.
 - `docs/knowledge/` - research findings and decisions, with sources.
 - `crates/` - the Rust core: `doormat-model` (the contract between the
   parts), `doormat-store` (SQLite and search), `doormat-text` (mail body to
-  readable text), `doormat-jmap` (the Stalwart backend), `doormat-core`
+  readable text), `doormat-jmap` (the Stalwart backend), `doormat-gmail` (the Gmail backend), `doormat-core`
   (sync engine, sync loop, and the window's and sync's halves),
   `doormat-ffi` (the UniFFI bridge the Mac window links), `doormat-bindgen`
   (its Swift generator), `doormat-cli` (the `doormat` command).
@@ -59,3 +59,20 @@ opens just that letter. The app registers itself to open at login; the
 menu-bar menu has the toggle. `doormat watch` prints push events and what
 each pass would announce. Add the account first with
 `doormat account add`; the window picks it up by itself.
+
+## Gmail
+
+A Gmail account signs in with OAuth. Each Google account uses its own
+Google Cloud project of user type "Personal" (no verification, no 7-day
+token expiry; it only authorises the account that created it):
+
+```
+doormat google-client import client.json --name personal-me   # Google's downloaded Desktop client
+doormat account add --gmail --client personal-me --login-hint me@gmail.com
+doormat account reauth 2 --client personal-me                  # sign in again, or move to another client
+```
+
+`--no-browser` prints the sign-in address instead of opening a browser;
+`--paste` reads the redirected address back, for a browser that cannot
+reach this Mac. A first sync runs at Google's quota, about 90 messages a
+minute, newest first.

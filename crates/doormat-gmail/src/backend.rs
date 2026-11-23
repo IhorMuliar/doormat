@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use doormat_model::{Action, Backend, BackendError, BackendResult, Changes, Cursor, FetchedMessage, Mailbox, RemoteId};
-use reqwest::Url;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -19,9 +18,12 @@ use crate::wire::{HistoryList, LabelList, Message, MessageList, PartBody, Profil
 /// The Gmail API's address.
 pub const API_BASE: &str = "https://gmail.googleapis.com/";
 
-/// History pages read, at most, before each listing page: the listing only
-/// moves on once the history is caught up, so a deletion is always seen
-/// before the next page is read (see `changes`).
+/// History pages read, at most, by one listing call before its listing
+/// page: the listing only moves on once the history is caught up, so a
+/// deletion is always seen before the next page is read (see `changes`).
+/// A call also stops draining once it has a page's worth of messages to
+/// hand back, so what one call returns is about two pages at most and its
+/// fetch fits the engine's pull budget at quota pace.
 const DRAIN_PAGES: usize = 20;
 
 /// Listing pages remembered for stepping back after a deletion; a larger
@@ -54,7 +56,10 @@ impl std::fmt::Debug for GmailBuilder {
 }
 
 impl GmailBuilder {
-    /// The API's address (default [`API_BASE`]); tests point it at a fake.
+    /// The API's address (default [`API_BASE`]). It must be an `https`
+    /// Google address, or [`build`](Self::build) refuses it (see
+    /// [`crate::endpoints`]); tests point it at a fake on the loopback
+    /// address after `endpoints::allow_loopback_for_tests`.
     pub fn api_base(mut self, base: impl Into<String>) -> Self {
         self.base = base.into();
         self
@@ -112,12 +117,12 @@ impl GmailBuilder {
     }
 
     /// Builds the backend. No network traffic happens until the first call.
+    /// An API address that is not Google's, or a client whose token
+    /// endpoint is not, is a [`BackendError::Config`].
     pub fn build(self) -> BackendResult<GmailBackend> {
-        let mut base = Url::parse(&self.base)
-            .map_err(|e| BackendError::Config(format!("bad Gmail API address {:?}: {e}", self.base)))?;
-        if !matches!(base.scheme(), "https" | "http") || base.host_str().is_none() {
-            return Err(BackendError::Config(format!("bad Gmail API address {:?}", self.base)));
-        }
+        let mut base = crate::endpoints::check(&self.base, "the Gmail API address").map_err(BackendError::Config)?;
+        crate::endpoints::check(&self.client.token_uri, "the Google client's token endpoint")
+            .map_err(BackendError::Config)?;
         if !base.path().ends_with('/') {
             base.set_path(&format!("{}/", base.path()));
         }
@@ -189,6 +194,15 @@ impl GmailBackend {
         self.api.tokens.refresh_token()
     }
 
+    /// When the pause Google asked for (a 429's `Retry-After`, or a minute
+    /// after a quota refusal) ends, if it has not yet. Until then every
+    /// call fails at once with [`BackendError::RateLimited`]; the caller
+    /// should not start a pass for the account before this time, even with
+    /// a new backend.
+    pub fn paused_until(&self) -> Option<std::time::Instant> {
+        self.api.paused_until()
+    }
+
     async fn read_profile(&self) -> BackendResult<Profile> {
         let p: Profile = self
             .api
@@ -206,16 +220,21 @@ impl GmailBackend {
         Ok(self.read_profile().await?.email_address)
     }
 
+    /// One listing page. A page token Gmail no longer accepts (400 or 404:
+    /// expired, or not one of its own) is [`BackendError::CursorExpired`],
+    /// so the engine lists again from the top instead of retrying the same
+    /// token forever.
     async fn list_page(&self, token: Option<&str>) -> BackendResult<MessageList> {
         let page = self.page.to_string();
         let mut q = vec![("maxResults", page.as_str()), ("includeSpamTrash", "true")];
         if let Some(t) = token {
             q.push(("pageToken", t));
         }
-        self.api
-            .get("messages", &q, cost::MESSAGES_LIST)
-            .await
-            .map_err(Failure::backend)
+        match self.api.get("messages", &q, cost::MESSAGES_LIST).await {
+            Ok(l) => Ok(l),
+            Err(Failure::NotFound(_) | Failure::BadRequest(_)) if token.is_some() => Err(BackendError::CursorExpired),
+            Err(e) => Err(e.backend()),
+        }
     }
 
     /// One page of history from `pos`, reduced to upserts and removals, and
@@ -229,8 +248,10 @@ impl GmailBackend {
         let list: HistoryList = match self.api.get("history", &q, cost::HISTORY_LIST).await {
             Ok(l) => l,
             // The sync guide: a start outside the kept history is a 404,
-            // and the client must list everything again.
-            Err(Failure::NotFound(_)) => return Err(BackendError::CursorExpired),
+            // and the client must list everything again. A start id or
+            // page token Gmail rejects as invalid (400) cannot be replayed
+            // either; retrying it would wedge the account.
+            Err(Failure::NotFound(_) | Failure::BadRequest(_)) => return Err(BackendError::CursorExpired),
             Err(e) => return Err(e.backend()),
         };
         let reduced = reduce(&list);
@@ -254,9 +275,11 @@ impl GmailBackend {
         })
     }
 
-    /// History from `pos` until it is caught up (at most [`DRAIN_PAGES`]
-    /// pages), reduced as one: a message deleted on any page is removed.
-    /// The bool is true when the cap stopped it before the end.
+    /// History from `pos` until it is caught up, reduced as one: a message
+    /// deleted on any page is removed. It stops early, with the bool true,
+    /// after [`DRAIN_PAGES`] pages or once it holds a page's worth of
+    /// messages, whichever comes first: the caller hands that back and
+    /// goes on from the returned position next time.
     async fn drain(&self, pos: &HistoryPos) -> BackendResult<(Reduced, HistoryPos, bool)> {
         let mut all = Reduced::default();
         let mut pos = pos.clone();
@@ -267,11 +290,17 @@ impl GmailBackend {
             if !more {
                 return Ok((all, pos, false));
             }
+            if all.upserted.len() + all.removed.len() >= self.page {
+                break;
+            }
         }
         Ok((all, pos, true))
     }
 
-    /// One message, or `None` when Gmail no longer has it.
+    /// One message, or `None` when Gmail no longer has it. `None` only ever
+    /// means that `messages.get` answered 404: any failure after it (a body
+    /// part that cannot be had or read) is an error, because the message
+    /// exists and must not be taken for gone.
     async fn fetch_one(&self, id: &RemoteId, account: &str) -> BackendResult<Option<FetchedMessage>> {
         if let Some(m) = self.held.lock().unwrap_or_else(|e| e.into_inner()).remove(id) {
             return Ok(Some(m));
@@ -296,19 +325,28 @@ impl GmailBackend {
                 .await
             {
                 Ok(p) => p,
-                // Deleted between the two calls.
-                Err(Failure::NotFound(_)) => return Ok(None),
+                // The message was there a moment ago; a body part missing
+                // now (deleted between the calls, or an attachment id
+                // that changed) is this fetch failing, retried later. If
+                // the message is gone, the retry's `messages.get` says so.
+                Err(Failure::NotFound(m)) => {
+                    return Err(BackendError::Protocol(format!("message {id}: a body part is missing: {m}")));
+                }
                 Err(e) => return Err(e.backend()),
             };
             let bytes = crate::mime::decode_base64(part.data.as_deref().unwrap_or_default())
                 .ok_or_else(|| BackendError::Protocol(format!("message {id}: a body part is not base64url")))?;
             bodies.insert(aid, bytes);
         }
-        Ok(Some(convert::message(m, &bodies, account)))
+        convert::message(m, &bodies, account)
+            .map(Some)
+            .map_err(|e| BackendError::Protocol(format!("message {id}: {e}")))
     }
 
-    /// One `POST` on a message; 404 is the message being gone, any other
-    /// refusal this one action being refused.
+    /// One `POST` on a message; 404 is the message being gone. Any other
+    /// refusal (400, a 403 that is not the quota, another client error)
+    /// is this one action being refused for this message, not the account
+    /// failing.
     async fn on_message(&self, id: &RemoteId, verb: &str, body: Option<Value>, units: u32) -> BackendResult<()> {
         match self
             .api
@@ -317,7 +355,7 @@ impl GmailBackend {
         {
             Ok(_) => Ok(()),
             Err(Failure::NotFound(_)) => Err(BackendError::NotFound(id.clone())),
-            Err(Failure::Refused(m)) => Err(BackendError::Refused(m)),
+            Err(Failure::BadRequest(m) | Failure::Forbidden(m) | Failure::Refused(m)) => Err(BackendError::Refused(m)),
             Err(Failure::Backend(e)) => Err(e),
         }
     }
@@ -420,6 +458,15 @@ impl Backend for GmailBackend {
     /// beyond [`STEP_BACK`] pages it starts again from the top. Pages read
     /// twice cost a list call each, never a fetch: their messages are
     /// `listed`, and the caller fetches only those it does not hold.
+    ///
+    /// No step back can follow the last listing page, so a deletion that
+    /// lands while that page is read can still shift a message past it
+    /// (Gmail empties Trash and Spam daily); the engine closes that gap by
+    /// checking the finished listing against an id-only one.
+    ///
+    /// One call hands back a listing page and at most about a page of
+    /// history (see [`DRAIN_PAGES`]), so fetching it fits a pull budget.
+    /// A page token Gmail rejects is [`BackendError::CursorExpired`].
     async fn changes(&self, since: Option<&Cursor>) -> BackendResult<Changes> {
         let Some(cursor) = since else {
             // The history id is read before the first page: everything that
@@ -434,6 +481,7 @@ impl Backend for GmailBackend {
                 Some(token) => Phase::List {
                     token,
                     back: vec![String::new()],
+                    deleted: 0,
                 },
                 None => Phase::History,
             };
@@ -462,19 +510,25 @@ impl Backend for GmailBackend {
                     has_more: more,
                 })
             }
-            Phase::List { token, mut back } => {
+            Phase::List {
+                token,
+                mut back,
+                deleted: earlier,
+            } => {
                 let (replayed, history, capped) = self.drain(&pos.history).await?;
                 if capped {
-                    // Not caught up: the listing waits for the history.
+                    // Not caught up: the listing waits for the history, and
+                    // the deletions seen so far are kept for its step back.
+                    let deleted = earlier.saturating_add(replayed.removed.len());
                     return Ok(Changes {
                         upserted: replayed.upserted,
                         listed: Vec::new(),
                         removed: replayed.removed,
-                        cursor: Position::new(&account, history, Phase::List { token, back }).encode(),
+                        cursor: Position::new(&account, history, Phase::List { token, back, deleted }).encode(),
                         has_more: true,
                     });
                 }
-                let deleted = replayed.removed.len();
+                let deleted = earlier.saturating_add(replayed.removed.len());
                 let read: Option<String> = if deleted == 0 {
                     Some(token)
                 } else {
@@ -503,7 +557,7 @@ impl Backend for GmailBackend {
                         .filter(|id| !removed.contains(id.as_str()) && !upserted.contains(id.as_str())),
                 );
                 let phase = match list.next_page_token.filter(|t| !t.is_empty()) {
-                    Some(token) => Phase::List { token, back },
+                    Some(token) => Phase::List { token, back, deleted: 0 },
                     None => Phase::History,
                 };
                 Ok(Changes {
@@ -518,8 +572,9 @@ impl Backend for GmailBackend {
     }
 
     /// Fetches up to [`GmailBuilder::concurrency`] messages at once, each
-    /// paying its quota first. A message that is gone is left out; any
-    /// other failure fails the call, as the contract asks (the engine then
+    /// paying its quota first. A message `messages.get` answers 404 for is
+    /// left out; any other failure, a body part that is missing or
+    /// unreadable included, fails the call, as the contract asks (the engine then
     /// retries one by one, and the messages already read are handed over
     /// from memory instead of being read again).
     async fn fetch(&self, ids: &[RemoteId]) -> BackendResult<Vec<FetchedMessage>> {
@@ -641,7 +696,14 @@ mod tests {
             auth_uri: crate::auth::AUTH_URI.into(),
             token_uri: crate::auth::TOKEN_URI.into(),
         };
-        for url in ["", "gmail.googleapis.com", "ftp://x", "https://"] {
+        for url in [
+            "",
+            "gmail.googleapis.com",
+            "ftp://x",
+            "https://",
+            "http://gmail.googleapis.com/",
+            "https://gmail.evil.example/",
+        ] {
             assert!(
                 matches!(GmailBackend::builder(client.clone(), "r").api_base(url).build(), Err(BackendError::Config(_))),
                 "{url}"

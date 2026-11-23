@@ -172,6 +172,10 @@ pub struct Account {
     pub cursor: Option<Cursor>,
     /// A full relisting is in progress (see [`Store::begin_relist`]).
     pub relisting: bool,
+    /// A full listing (the first sync, or a relisting) has begun and has
+    /// not been checked against an id-only listing yet (see
+    /// [`Store::set_verify_due`]).
+    pub verify_due: bool,
     /// For a Google account, the name of the OAuth client it signs in
     /// through; `None` means the only one stored.
     pub oauth_client: Option<String>,
@@ -361,7 +365,7 @@ impl Store {
     /// Every account, in the order they were added.
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, kind, address, server_url, cursor, relisting, oauth_client FROM accounts ORDER BY id",
+            "SELECT id, kind, address, server_url, cursor, relisting, oauth_client, verify_due FROM accounts ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -372,11 +376,12 @@ impl Store {
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, bool>(5)?,
                 r.get::<_, Option<String>>(6)?,
+                r.get::<_, bool>(7)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, kind, address, server_url, cursor, relisting, oauth_client) = row?;
+            let (id, kind, address, server_url, cursor, relisting, oauth_client, verify_due) = row?;
             out.push(Account {
                 id: AccountId(id),
                 kind: AccountKind::parse(&kind)
@@ -385,6 +390,7 @@ impl Store {
                 server_url,
                 cursor: cursor.map(Cursor),
                 relisting,
+                verify_due,
                 oauth_client,
             });
         }
@@ -394,6 +400,21 @@ impl Store {
     /// One account, or `None` if there is no such id.
     pub fn account(&self, id: AccountId) -> Result<Option<Account>> {
         Ok(self.accounts()?.into_iter().find(|a| a.id == id))
+    }
+
+    /// Marks whether the account's last full listing still needs its
+    /// id-only check: set when a listing begins (the first sync's first
+    /// page, [`begin_relist`](Store::begin_relist)), cleared once the check
+    /// ran to the end. It survives a crash, so an interrupted check runs
+    /// again.
+    pub fn set_verify_due(&mut self, account: AccountId, due: bool) -> Result<()> {
+        let n = self
+            .conn
+            .execute("UPDATE accounts SET verify_due = ?2 WHERE id = ?1", params![account.0, due])?;
+        if n == 0 {
+            return Err(StoreError::UnknownAccount(account));
+        }
+        Ok(())
     }
 
     /// Stores an account's change cursor on its own. A sync should set it
@@ -470,10 +491,11 @@ impl Store {
     /// listed id with [`SyncBatch::mark_listed`] and, once the listing and
     /// its catch-up are done, removes what [`Store::relist_unseen`] names
     /// and calls [`SyncBatch::finish_relist`]. All of it survives a crash.
+    /// It also sets [`Account::verify_due`].
     pub fn begin_relist(&mut self, account: AccountId) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let n = tx.execute(
-            "UPDATE accounts SET cursor = NULL, relisting = 1 WHERE id = ?1",
+            "UPDATE accounts SET cursor = NULL, relisting = 1, verify_due = 1 WHERE id = ?1",
             [account.0],
         )?;
         if n == 0 {

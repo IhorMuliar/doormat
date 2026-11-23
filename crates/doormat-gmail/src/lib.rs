@@ -18,6 +18,7 @@
 //! - [`oauth`]: the sign-in (PKCE, loopback redirect, three ways to get the
 //!   code back).
 //! - [`quota`]: why requests are paced, and at what rate.
+//! - [`endpoints`]: requests and tokens go to Google over HTTPS only.
 //!
 //! Like the JMAP backend it is a thin layer over `reqwest` and
 //! `serde_json` (no Google SDK), sharing the HTTP settings in
@@ -29,6 +30,7 @@ mod charset;
 mod client;
 mod convert;
 mod cursor;
+pub mod endpoints;
 mod headers;
 pub mod labels;
 mod mime;
@@ -38,4 +40,4 @@ mod wire;
 
 pub use auth::{AUTH_URI, CLIENT_OWNER_ONLY, GoogleClient, RotationHook, TOKEN_URI};
 pub use backend::{API_BASE, GmailBackend, GmailBuilder};
-pub use oauth::{Grant, Mode, SCOPE, SignIn, sign_in};
+pub use oauth::{Grant, Mode, PasteReader, SCOPE, SignIn, sign_in};

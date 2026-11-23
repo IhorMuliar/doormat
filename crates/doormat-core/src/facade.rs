@@ -145,6 +145,17 @@ impl Doormat {
         lock(&self.sync).google_clients()
     }
 
+    /// Stores a Google client from its Cloud console file (see
+    /// [`Syncer::import_google_client`]).
+    pub fn import_google_client(
+        &self,
+        json: &str,
+        name: Option<&str>,
+        replace: bool,
+    ) -> CoreResult<crate::google::NamedClient> {
+        lock(&self.sync).import_google_client(json, name, replace)
+    }
+
     /// Removes a stored Google client no account uses (see
     /// [`Syncer::remove_google_client`]).
     pub fn remove_google_client(&self, name: &str) -> CoreResult<()> {

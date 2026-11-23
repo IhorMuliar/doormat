@@ -35,7 +35,7 @@ pub(crate) const PREFIX: &str = "1 2 3";
 pub(crate) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// The migrations, in order. Never edit one that has shipped; append.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8];
 
 /// Version 1. (Its accounts and message details gained columns in version
 /// 2.)
@@ -344,6 +344,24 @@ const V7: &str = r#"
 ALTER TABLE accounts ADD COLUMN oauth_client TEXT;
 "#;
 
+/// Version 8: a check after every full listing, and actions the server
+/// keeps refusing.
+///
+/// - `accounts.verify_due`: a full listing (the first sync, or a relisting
+///   after an expired cursor) has started and its id-only check against a
+///   second listing has not run yet. A listing whose server deletes mail
+///   while it pages (Gmail empties Trash and Spam daily) can skip a
+///   message; the check finds it. Set for every Gmail account, so one
+///   whose first sync is under way when this version arrives gets it too.
+/// - `pending_ops.refusals`: how many times the server refused this
+///   action for this message (as opposed to not answering). After a few
+///   the action is dropped and the message fetched again.
+const V8: &str = r#"
+ALTER TABLE accounts ADD COLUMN verify_due INTEGER NOT NULL DEFAULT 0;
+UPDATE accounts SET verify_due = 1 WHERE kind = 'gmail' OR relisting = 1;
+ALTER TABLE pending_ops ADD COLUMN refusals INTEGER NOT NULL DEFAULT 0;
+"#;
+
 /// Brings the schema up to [`VERSION`].
 ///
 /// Each step runs in an immediate (write-locked) transaction that reads the
@@ -441,6 +459,35 @@ mod tests {
             .query_row("SELECT count(*) FROM pragma_table_info('accounts') WHERE name = 'caught_up'", [], |r| r.get(0))
             .unwrap();
         assert_eq!(has_column, 0, "caught_up is gone");
+    }
+
+    /// A version-7 store: Gmail accounts (a first sync perhaps under way)
+    /// and relisting accounts get their listing checked; queued actions
+    /// start with no refusals.
+    #[test]
+    fn version_eight_schedules_a_check_of_gmail_listings() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for m in &MIGRATIONS[..7] {
+            conn.execute_batch(&m.replace("{TOKENIZE}", TOKENIZE).replace("{PREFIX}", PREFIX)).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 7).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (kind, address, cursor) VALUES ('gmail', 'g@gmail.com', 'c'), ('jmap', 'j@x', 'c');
+             INSERT INTO accounts (kind, address, relisting) VALUES ('jmap', 'r@x', 1);
+             INSERT INTO pending_ops (account_id, remote_id, action, class, created_at) VALUES (2, 'm', 'dismiss', 0, 1);",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let due: Vec<(String, i64)> = conn
+            .prepare("SELECT address, verify_due FROM accounts ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(due, [("g@gmail.com".into(), 1), ("j@x".into(), 0), ("r@x".into(), 1)]);
+        let refusals: i64 = conn.query_row("SELECT refusals FROM pending_ops", [], |r| r.get(0)).unwrap();
+        assert_eq!(refusals, 0);
     }
 
     /// Several processes opening an old file at the same moment: every one

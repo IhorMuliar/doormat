@@ -393,3 +393,279 @@ fn doormat_gmail_client(json: &str) -> String {
     v["installed"].as_object_mut().unwrap().remove("redirect_uris");
     v.to_string()
 }
+
+/// Re-signing account A while the owner picked account B in Google's
+/// chooser, with Google renewing the refresh token on the check's first
+/// refresh: refused, and nothing of B's is stored, under A or anywhere.
+#[test]
+fn a_sign_in_for_the_wrong_account_stores_nothing_even_when_google_renews_its_token() {
+    let (a, b) = two_mailboxes();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("doormat.db");
+    let (core, secrets) = open(&db, &a, SyncOptions::default());
+    let me = core.add_account(gmail(&a.url), SecretSource::New(Secret::new("rt-initial"))).unwrap();
+    let before = secrets.get("me@gmail.com").unwrap().unwrap();
+    a.state().rotate_refresh_tokens = true;
+    a.state().refresh_tokens.insert("rt-other".into());
+    a.state().email = "someone-else@gmail.com".into();
+    match core.sign_in_again(me.id, Secret::new("rt-other"), None) {
+        Err(CoreError::Invalid(m)) => assert!(m.contains("someone-else@gmail.com"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(a.count("POST /token") >= 2, "the check refreshed, and Google renewed the token");
+    assert_eq!(secrets.get("me@gmail.com").unwrap().unwrap(), before, "A's sign-in untouched");
+    assert_eq!(secrets.get("someone-else@gmail.com").unwrap(), None);
+    a.state().email = "me@gmail.com".into();
+
+    // Adding with a login hint naming A while signing in as B (here the
+    // work mailbox): B is added under its own address, and A's item is
+    // never written, though Google renewed B's token during the check.
+    let work = core
+        .add_account(
+            AccountSetup {
+                address: "me@gmail.com".into(),
+                ..gmail(&b.url)
+            },
+            SecretSource::New(Secret::new("rt-work")),
+        )
+        .unwrap();
+    assert_eq!(work.address, "work@company.example");
+    assert_eq!(secrets.get("me@gmail.com").unwrap().unwrap(), before);
+    let theirs = secrets.get("work@company.example").unwrap().unwrap();
+    assert!(theirs.expose().contains("rt-rotated-"), "the renewed token is the one stored");
+    // Both still sync, each with its own sign-in.
+    let outcomes = core.sync().unwrap();
+    assert!(outcomes.iter().all(|o| o.result.is_ok()), "{outcomes:?}");
+}
+
+/// Two mailboxes on two fakes, each with its own client, token endpoint
+/// and bearer tokens, and message ids that collide: each account's mail,
+/// actions and tokens stay with it.
+#[test]
+fn two_accounts_with_colliding_ids_keep_their_mail_actions_and_tokens_apart() {
+    let a = Fake::start("me@gmail.com");
+    let b = Fake::start("work@company.example");
+    b.state().client_id = "test-client-b".into();
+    b.state().refresh_tokens.insert("rt-work".into());
+    let t = now_ms();
+    a.state().add(simple("x1", t - 60_000, &["INBOX", "UNREAD"], "Mine"));
+    b.state().add(simple("x1", t - 30_000, &["INBOX", "UNREAD"], "Work's"));
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("doormat.db");
+    let secrets = Arc::new(MemorySecrets::new());
+    doormat_core::google::import_client(secrets.as_ref(), &a.client_json(), Some("personal")).unwrap();
+    doormat_core::google::import_client(secrets.as_ref(), &b.client_json(), Some("work")).unwrap();
+    let core = Doormat::open_with(&db, Box::new(Shared(secrets.clone())), SyncOptions::default()).unwrap();
+    let me = core.add_account(setup_with(&a.url, "personal"), SecretSource::New(Secret::new("rt-initial"))).unwrap();
+    let work = core.add_account(setup_with(&b.url, "work"), SecretSource::New(Secret::new("rt-work"))).unwrap();
+    let outcomes = core.sync().unwrap();
+    assert!(outcomes.iter().all(|o| o.result.is_ok()), "{outcomes:?}");
+    let inbox = core.list(MailList::Inbox, 10, None).unwrap();
+    let rows: Vec<(&str, i64)> = inbox.iter().map(|m| (m.subject.as_str(), m.account_id)).collect();
+    assert_eq!(rows, [("Work's", work.id), ("Mine", me.id)]);
+    // A put-away of work's x1 reaches work's mailbox only.
+    core.apply(inbox[0].id, UserAction::Dismiss).unwrap();
+    core.flush().unwrap();
+    assert_eq!(b.state().labels_of("x1"), ["UNREAD"]);
+    assert_eq!(a.state().labels_of("x1"), ["INBOX", "UNREAD"]);
+    core.sync().unwrap();
+    let inbox = core.list(MailList::Inbox, 10, None).unwrap();
+    assert_eq!(inbox.iter().map(|m| m.account_id).collect::<Vec<_>>(), [me.id]);
+    // Each fake issued its own tokens, and accepts only those.
+    let (ta, tb) = (a.state().access_tokens.clone(), b.state().access_tokens.clone());
+    assert!(!ta.is_empty() && !tb.is_empty() && ta.is_disjoint(&tb));
+}
+
+/// A deletion that lands while the last listing page is read shifts a
+/// message past it (page tokens behave like offsets); the check that ends
+/// the first sync finds and fetches it in the same pass.
+#[test]
+fn mail_deleted_while_the_last_listing_page_is_read_costs_no_other_message() {
+    let a = Fake::start("me@gmail.com");
+    let t = now_ms();
+    for i in 0..30 {
+        a.state().add(simple(&format!("m{i:02}"), t - i * 60_000, &["INBOX"], &format!("Message {i}")));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("doormat.db");
+    let (core, _) = open(&db, &a, SyncOptions::default());
+    let me = core.add_account(gmail(&a.url), SecretSource::New(Secret::new("rt-initial"))).unwrap();
+    // The first listing call answers the first page (25); just before the
+    // second and last page is answered, Gmail empties Trash: m00 goes.
+    {
+        let mut s = a.state();
+        s.before.push_back(("/messages".into(), Box::new(|_: &mut fake::State| {})));
+        s.before.push_back(("/messages".into(), Box::new(|s: &mut fake::State| s.delete("m00"))));
+    }
+    let r = core.sync().unwrap().remove(0).result.unwrap();
+    assert!(r.verified, "{r:?}");
+    assert_eq!(core.count(MailList::Inbox).unwrap(), 29);
+    let held: std::collections::BTreeSet<String> = {
+        let s = doormat_store::Store::open(core.path()).unwrap();
+        s.remote_ids(doormat_store::AccountId(me.id)).unwrap().into_iter().collect()
+    };
+    let on_server: std::collections::BTreeSet<String> = a.state().messages.iter().map(|m| m.id.clone()).collect();
+    assert_eq!(held, on_server);
+}
+
+/// Google asks for a ten-minute pause: no request goes to it for that
+/// account before then, whatever asks for the next pass, while the other
+/// account syncs on.
+#[test]
+fn a_pause_google_asks_for_holds_for_every_later_pass_and_verify() {
+    let (a, b) = two_mailboxes();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("doormat.db");
+    let (core, _) = open(&db, &a, SyncOptions::default());
+    let me = core.add_account(gmail(&a.url), SecretSource::New(Secret::new("rt-initial"))).unwrap();
+    core.add_account(gmail(&b.url), SecretSource::New(Secret::new("rt-work"))).unwrap();
+    core.sync().unwrap();
+    a.state().scripted.push_back(fake::Scripted {
+        path: "/labels".into(),
+        status: 429,
+        retry_after: Some(600),
+        body: serde_json::json!({"error": {"code": 429, "message": "slow down", "errors": [{"reason": "rateLimitExceeded"}]}}),
+    });
+    let mine = |o: &[doormat_core::SyncOutcome]| o.iter().find(|o| o.account_id == me.id).unwrap().result.clone();
+    let e = mine(&core.sync().unwrap()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::ServerBusy, "{e:?}");
+    let calls = a.state().calls.len();
+    for _ in 0..3 {
+        let outcomes = core.sync().unwrap();
+        assert_eq!(mine(&outcomes).unwrap_err().kind, ErrorKind::ServerBusy);
+        assert!(outcomes.iter().find(|o| o.account_id != me.id).unwrap().result.is_ok());
+    }
+    let v = core.verify().unwrap();
+    assert!(v.iter().find(|o| o.account_id == me.id).unwrap().result.is_err());
+    core.flush().unwrap();
+    assert_eq!(a.state().calls.len(), calls, "nothing was sent to Google during the pause");
+}
+
+/// The client an account records and the client its token names differ:
+/// "Sign in again", without refreshing the token through either client.
+#[test]
+fn a_token_issued_by_another_client_than_the_accounts_asks_to_sign_in_again() {
+    let (a, _b) = two_mailboxes();
+    let personal = a.add_client("client-a", "mail-me", "rt-a");
+    let other = a.add_client("client-o", "other", "rt-o");
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("doormat.db");
+    let secrets = Arc::new(MemorySecrets::new());
+    doormat_core::google::import_client(secrets.as_ref(), &personal, None).unwrap();
+    doormat_core::google::import_client(secrets.as_ref(), &other, None).unwrap();
+    let core = Doormat::open_with(&db, Box::new(Shared(secrets.clone())), SyncOptions::default()).unwrap();
+    core.add_account(setup_with(&a.url, "mail-me"), SecretSource::New(Secret::new("rt-a"))).unwrap();
+    secrets
+        .set("me@gmail.com", &Secret::new(r#"{"type":"google-oauth-refresh-token","client":"other","refresh_token":"rt-o"}"#))
+        .unwrap();
+    drop(core);
+    let core = Doormat::open_with(&db, Box::new(Shared(secrets.clone())), SyncOptions::default()).unwrap();
+    let tokens = a.count("POST /token");
+    let e = core.sync().unwrap().remove(0).result.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::SignInAgain, "{e:?}");
+    assert_eq!(a.count("POST /token"), tokens, "no refresh through a client that did not issue the token");
+}
+
+/// A move to another client interrupted after the new token was stored
+/// and before the account recorded the new client: the account still signs
+/// in with its old pairing; recorded, with the new one.
+#[test]
+fn an_interrupted_move_between_clients_leaves_one_whole_pairing() {
+    let (a, _b) = two_mailboxes();
+    let old = a.add_client("client-a", "mail-me", "rt-a");
+    let new = a.add_client("client-c", "mail-me-personal", "rt-c");
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("doormat.db");
+    let secrets = Arc::new(MemorySecrets::new());
+    doormat_core::google::import_client(secrets.as_ref(), &old, None).unwrap();
+    doormat_core::google::import_client(secrets.as_ref(), &new, None).unwrap();
+    let core = Doormat::open_with(&db, Box::new(Shared(secrets.clone())), SyncOptions::default()).unwrap();
+    let me = core.add_account(setup_with(&a.url, "mail-me"), SecretSource::New(Secret::new("rt-a"))).unwrap();
+    drop(core);
+    // What the first step of the move leaves.
+    secrets
+        .set(
+            "me@gmail.com",
+            &Secret::new(
+                r#"{"type":"google-oauth-refresh-token","client":"mail-me-personal","refresh_token":"rt-c",
+                    "previous":{"client":"mail-me","refresh_token":"rt-a"}}"#,
+            ),
+        )
+        .unwrap();
+    let reopen = || Doormat::open_with(&db, Box::new(Shared(secrets.clone())), SyncOptions::default()).unwrap();
+    let o = reopen().sync().unwrap().remove(0);
+    assert!(o.result.is_ok(), "the old pairing still signs in: {o:?}");
+    // The second step: the account records the new client.
+    doormat_store::Store::open(&db).unwrap().set_oauth_client(doormat_store::AccountId(me.id), Some("mail-me-personal")).unwrap();
+    a.state().other_clients.get_mut("client-a").unwrap().1.clear();
+    let o = reopen().sync().unwrap().remove(0);
+    assert!(o.result.is_ok(), "the new pairing signs in: {o:?}");
+    // A full move through sign_in_again ends with the new pairing alone.
+    let back = a.add_client("client-d", "mail-me-d", "rt-d");
+    doormat_core::google::import_client(secrets.as_ref(), &back, None).unwrap();
+    reopen().sign_in_again(me.id, Secret::new("rt-d"), Some("mail-me-d")).unwrap();
+    let item = secrets.get("me@gmail.com").unwrap().unwrap();
+    assert!(item.expose().contains("rt-d") && !item.expose().contains("previous"), "{}", item.expose());
+    assert!(reopen().sync().unwrap().remove(0).result.is_ok());
+}
+
+/// A name in use keeps its client: another client id under it is refused,
+/// and replacing is allowed only once no account uses the name.
+#[test]
+fn a_client_name_in_use_is_never_given_to_another_client() {
+    let (a, _b) = two_mailboxes();
+    let first = a.add_client("client-a", "mail-me", "rt-a");
+    let impostor = a.add_client("client-x", "mail-me", "rt-x");
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("doormat.db");
+    let secrets = Arc::new(MemorySecrets::new());
+    let core = Doormat::open_with(&db, Box::new(Shared(secrets.clone())), SyncOptions::default()).unwrap();
+    core.import_google_client(&first, None, false).unwrap();
+    let me = core.add_account(setup_with(&a.url, "mail-me"), SecretSource::New(Secret::new("rt-a"))).unwrap();
+    match core.import_google_client(&impostor, None, false) {
+        Err(CoreError::Invalid(m)) => assert!(m.contains("client-a") && m.contains("--name"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    match core.import_google_client(&impostor, None, true) {
+        Err(CoreError::Invalid(m)) => assert!(m.contains("me@gmail.com"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(doormat_core::google::import_client(secrets.as_ref(), &impostor, None).is_err());
+    assert_eq!(core.google_clients().unwrap()[0].0.client.client_id, "client-a");
+    // The same client again (a new secret, say) is fine.
+    core.import_google_client(&first, None, false).unwrap();
+    // Once nothing uses the name, it can be replaced on purpose.
+    core.remove_account(me.id, true).unwrap();
+    core.import_google_client(&impostor, None, true).unwrap();
+    assert_eq!(core.google_clients().unwrap()[0].0.client.client_id, "client-x");
+}
+
+/// A token an earlier build stored names no client, and its account
+/// records none; a second client imported before the first sync does not
+/// make it ambiguous: it is the earlier build's client's.
+#[test]
+fn a_legacy_sign_in_stays_unambiguous_when_a_second_client_arrives_first() {
+    let (a, _b) = two_mailboxes();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("doormat.db");
+    let secrets = Arc::new(MemorySecrets::new());
+    secrets
+        .set(doormat_core::google::LEGACY_CLIENT_ITEM, &Secret::new(doormat_gmail_client(&a.client_json())))
+        .unwrap();
+    secrets
+        .set("me@gmail.com", &Secret::new(r#"{"type":"google-oauth-refresh-token","refresh_token":"rt-initial"}"#))
+        .unwrap();
+    {
+        let mut s = doormat_store::Store::open(&db).unwrap();
+        s.add_account(AccountKind::Gmail, "me@gmail.com", Some(&a.url)).unwrap();
+    }
+    let other = a.add_client("client-z", "other-project", "rt-z");
+    doormat_core::google::import_client(secrets.as_ref(), &other, None).unwrap();
+    let core = Doormat::open_with(&db, Box::new(Shared(secrets.clone())), SyncOptions::default()).unwrap();
+    let o = core.sync().unwrap().remove(0);
+    assert!(o.result.is_ok(), "{o:?}");
+    assert_eq!(core.accounts().unwrap()[0].oauth_client.as_deref(), Some("doormat-test"));
+    let users = core.google_clients().unwrap();
+    assert_eq!(users[0].1, ["me@gmail.com"]);
+    assert!(users[1].1.is_empty());
+}

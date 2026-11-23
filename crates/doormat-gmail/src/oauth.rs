@@ -17,9 +17,14 @@
 //!   expected), or just its `code`.
 //!
 //! The code, the verifier and the tokens are never shown or logged; the
-//! `state` value ties the redirect to this sign-in.
+//! `state` value ties the redirect to this sign-in. The loopback listener
+//! takes only `GET /?...` (the redirect address's own path) carrying this
+//! sign-in's `state`: any other request, a redirect with a missing or
+//! wrong `state` included, is answered with a failure page and the
+//! listener goes on waiting, so a stray or forged request can neither end
+//! the sign-in nor be told it succeeded. A pasted address must carry the
+//! `state` too; only a bare code, which has none, is taken without it.
 
-use std::io::BufRead;
 use std::time::Duration;
 
 use aws_lc_rs::digest;
@@ -40,6 +45,11 @@ pub const SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
 /// tests).
 pub type Opener = Box<dyn FnOnce(&str) -> std::io::Result<()> + Send>;
 
+/// Reads back, once, what the owner pastes: one line, the address the
+/// browser ended on or the bare code. It holds a code, so it should not
+/// echo it (the CLI reads it like a password on a terminal).
+pub type PasteReader = Box<dyn FnOnce() -> std::io::Result<String> + Send>;
+
 /// How the authorization page is opened and the code comes back.
 pub enum Mode {
     /// Open the page with this function (the system browser), and receive
@@ -49,8 +59,8 @@ pub enum Mode {
     /// Show the address; receive the redirect on the loopback listener.
     Print,
     /// Show the address; read the redirected address (or the bare code)
-    /// from this reader, one line.
-    Paste(Box<dyn BufRead + Send>),
+    /// with this reader.
+    Paste(PasteReader),
 }
 
 /// What a sign-in asks for besides the mode.
@@ -133,11 +143,27 @@ fn request(client: &GoogleClient, port: u16, login_hint: Option<&str>) -> Backen
     })
 }
 
-/// What came back on the redirect: a code or Google's error.
+/// What came back on the redirect: a code or Google's error, each with
+/// the `state` it carried (`None` for a bare code, which has none, and for
+/// Google's own error page, which is not a redirect).
 #[derive(Debug, PartialEq, Eq)]
 enum Reply {
     Code { code: String, state: Option<String> },
-    Error(String),
+    Error { error: String, state: Option<String> },
+}
+
+impl Reply {
+    fn state(&self) -> Option<&str> {
+        match self {
+            Reply::Code { state, .. } | Reply::Error { state, .. } => state.as_deref(),
+        }
+    }
+}
+
+/// True when `input` is a bare code rather than an address.
+fn is_bare_code(input: &str) -> bool {
+    let input = input.trim();
+    !(input.contains("code=") || input.contains("error=") || input.starts_with('/') || input.contains("://"))
 }
 
 /// Reads a redirect target (`/?state=..&code=..`, a full
@@ -147,8 +173,7 @@ fn parse_reply(input: &str) -> Option<Reply> {
     if input.is_empty() {
         return None;
     }
-    let looks_like_url = input.contains("code=") || input.contains("error=") || input.starts_with('/') || input.contains("://");
-    if !looks_like_url {
+    if is_bare_code(input) {
         return Some(Reply::Code {
             code: input.to_owned(),
             state: None,
@@ -165,7 +190,10 @@ fn parse_reply(input: &str) -> Option<Reply> {
     }
     let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
     if let Some(e) = get("error") {
-        return Some(Reply::Error(e));
+        return Some(Reply::Error {
+            error: e,
+            state: get("state"),
+        });
     }
     // Google's own error page (`accounts.google.com/signin/oauth/error`),
     // pasted instead of a redirect: `authError` is base64 of a small record
@@ -177,7 +205,10 @@ fn parse_reply(input: &str) -> Option<Reply> {
             .into_iter()
             .find(|n| text.contains(n))
             .unwrap_or("unknown error");
-        return Some(Reply::Error(name.to_owned()));
+        return Some(Reply::Error {
+            error: name.to_owned(),
+            state: None,
+        });
     }
     Some(Reply::Code {
         code: get("code").filter(|c| !c.is_empty())?,
@@ -190,8 +221,23 @@ const DONE_PAGE: &str = "<!doctype html><meta charset=utf-8><title>Doormat</titl
 const FAILED_PAGE: &str = "<!doctype html><meta charset=utf-8><title>Doormat</title>\
 <p style=\"font:16px -apple-system,sans-serif;margin:3em\">The sign-in did not complete. Return to Doormat.</p>";
 
-/// Answers loopback connections until one carries the redirect.
-async fn receive(listener: &TcpListener) -> BackendResult<Reply> {
+/// The reply a loopback request carries, if it is this sign-in's redirect:
+/// `GET` on the redirect address's own path (`/`), with a query, and the
+/// `state` this sign-in sent. Anything else is `None`.
+fn redirect_reply(request_line: &str, expected_state: &str) -> Option<Reply> {
+    let target = request_line.strip_prefix("GET ")?.split_whitespace().next()?;
+    let (path, query) = target.split_once('?')?;
+    if path != "/" {
+        return None;
+    }
+    let reply = parse_reply(&format!("/?{query}"))?;
+    (reply.state() == Some(expected_state)).then_some(reply)
+}
+
+/// Answers loopback connections until one carries this sign-in's redirect
+/// (see [`redirect_reply`]); every other request gets the failure page and
+/// a 400 or 404, and the listener keeps waiting.
+async fn receive(listener: &TcpListener, expected_state: &str) -> BackendResult<Reply> {
     loop {
         let (mut sock, _) = listener
             .accept()
@@ -207,16 +253,13 @@ async fn receive(listener: &TcpListener) -> BackendResult<Reply> {
             }
         }
         let head = String::from_utf8_lossy(&buf);
-        let target = head
-            .lines()
-            .next()
-            .and_then(|l| l.strip_prefix("GET "))
-            .and_then(|l| l.split_whitespace().next())
-            .unwrap_or("");
-        let reply = parse_reply(target).filter(|_| target.contains('?'));
+        let request_line = head.lines().next().unwrap_or("");
+        let reply = redirect_reply(request_line, expected_state);
         let (status, page) = match &reply {
             Some(Reply::Code { .. }) => ("200 OK", DONE_PAGE),
-            Some(Reply::Error(_)) => ("200 OK", FAILED_PAGE),
+            Some(Reply::Error { .. }) => ("200 OK", FAILED_PAGE),
+            // The right path but not this sign-in's state: refused.
+            None if request_line.starts_with("GET /?") => ("400 Bad Request", FAILED_PAGE),
             // A favicon or a stray request: not ours.
             None => ("404 Not Found", FAILED_PAGE),
         };
@@ -243,6 +286,9 @@ pub async fn sign_in(http: &reqwest::Client, client: &GoogleClient, options: Sig
         timeout,
         mut show,
     } = options;
+    for (url, what) in [(&client.auth_uri, "authorization endpoint"), (&client.token_uri, "token endpoint")] {
+        crate::endpoints::check(url, &format!("the Google client's {what}")).map_err(BackendError::Config)?;
+    }
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .map_err(|e| BackendError::Network(format!("cannot listen on the loopback address: {e}")))?;
@@ -257,13 +303,13 @@ pub async fn sign_in(http: &reqwest::Client, client: &GoogleClient, options: Sig
             if open(&req.url).is_err() {
                 show(&format!("Could not open a browser. Open this address to sign in:\n\n{}\n", req.url));
             }
-            wait(timeout, receive(&listener)).await?
+            wait(timeout, receive(&listener, &req.state)).await?
         }
         Mode::Print => {
             show(&format!("Open this address in a browser on this Mac to sign in:\n\n{}\n", req.url));
-            wait(timeout, receive(&listener)).await?
+            wait(timeout, receive(&listener, &req.state)).await?
         }
-        Mode::Paste(mut reader) => {
+        Mode::Paste(reader) => {
             drop(listener);
             show(&format!(
                 "Open this address in any browser to sign in:\n\n{}\n\n\
@@ -275,29 +321,32 @@ pub async fn sign_in(http: &reqwest::Client, client: &GoogleClient, options: Sig
             let line = wait(
                 timeout,
                 async move {
-                    tokio::task::spawn_blocking(move || {
-                        let mut line = String::new();
-                        reader.read_line(&mut line).map(|_| line)
-                    })
-                    .await
-                    .map_err(|_| BackendError::Protocol("reading the pasted address failed".into()))?
-                    .map_err(|e| BackendError::Protocol(format!("reading the pasted address failed: {e}")))
+                    tokio::task::spawn_blocking(reader)
+                        .await
+                        .map_err(|_| BackendError::Protocol("reading the pasted address failed".into()))?
+                        .map_err(|e| BackendError::Protocol(format!("reading the pasted address failed: {e}")))
                 },
             )
             .await?;
-            parse_reply(&line).ok_or_else(|| BackendError::Auth("nothing was pasted".into()))?
+            let reply = parse_reply(&line).ok_or_else(|| BackendError::Auth("nothing was pasted".into()))?;
+            // An address must be this sign-in's redirect; only a bare code
+            // has no state to check (and Google's own error page, which
+            // can only end the sign-in).
+            let from_google_error_page = matches!(&reply, Reply::Error { state: None, .. });
+            if !is_bare_code(&line) && !from_google_error_page && reply.state() != Some(req.state.as_str()) {
+                return Err(BackendError::Auth(
+                    "the pasted address does not belong to this sign-in (its state is missing or wrong); start again"
+                        .into(),
+                ));
+            }
+            reply
         }
     };
     let code = match reply {
-        Reply::Error(e) if crate::auth::owner_only(&e) => {
-            return Err(BackendError::Auth(format!("{} ({e})", crate::auth::CLIENT_OWNER_ONLY)));
+        Reply::Error { error, .. } if crate::auth::owner_only(&error) => {
+            return Err(BackendError::Auth(format!("{} ({error})", crate::auth::CLIENT_OWNER_ONLY)));
         }
-        Reply::Error(e) => return Err(BackendError::Auth(format!("Google did not grant access ({e})"))),
-        Reply::Code { state: Some(s), .. } if s != req.state => {
-            return Err(BackendError::Auth(
-                "the redirect does not belong to this sign-in (state mismatch); start again".into(),
-            ));
-        }
+        Reply::Error { error, .. } => return Err(BackendError::Auth(format!("Google did not grant access ({error})"))),
         Reply::Code { code, .. } => code,
     };
     let tokens = token_request(
@@ -386,15 +435,50 @@ mod tests {
         assert_eq!(parse_reply("code=abc&state=s"), Some(code("abc", Some("s"))));
         assert_eq!(
             parse_reply("http://127.0.0.1:5000/?error=access_denied&state=st"),
-            Some(Reply::Error("access_denied".into()))
+            Some(Reply::Error {
+                error: "access_denied".into(),
+                state: Some("st".into())
+            })
         );
         // Google's error page for a Personal client used by another account.
         let blob = base64::engine::general_purpose::URL_SAFE.encode(b"\n\x14client_user_mismatch\x12\x05other");
         assert_eq!(
             parse_reply(&format!("https://accounts.google.com/signin/oauth/error?authError={blob}&client_id=x")),
-            Some(Reply::Error("client_user_mismatch".into()))
+            Some(Reply::Error {
+                error: "client_user_mismatch".into(),
+                state: None
+            })
         );
         assert_eq!(parse_reply(""), None);
         assert_eq!(parse_reply("/favicon.ico"), None);
+    }
+
+    #[test]
+    fn the_listener_takes_only_this_sign_ins_redirect_on_its_own_path() {
+        let ok = redirect_reply("GET /?state=st&code=c1&scope=x HTTP/1.1", "st");
+        assert_eq!(
+            ok,
+            Some(Reply::Code {
+                code: "c1".into(),
+                state: Some("st".into())
+            })
+        );
+        assert!(matches!(
+            redirect_reply("GET /?error=access_denied&state=st HTTP/1.1", "st"),
+            Some(Reply::Error { .. })
+        ));
+        for refused in [
+            "GET /?code=c1 HTTP/1.1",
+            "GET /?state=other&code=c1 HTTP/1.1",
+            "GET /?error=access_denied HTTP/1.1",
+            "GET /callback?state=st&code=c1 HTTP/1.1",
+            "GET /favicon.ico?state=st&code=c1 HTTP/1.1",
+            "GET //evil?state=st&code=c1 HTTP/1.1",
+            "POST /?state=st&code=c1 HTTP/1.1",
+            "GET / HTTP/1.1",
+            "",
+        ] {
+            assert_eq!(redirect_reply(refused, "st"), None, "{refused}");
+        }
     }
 }

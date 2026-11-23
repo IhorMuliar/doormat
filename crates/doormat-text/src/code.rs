@@ -84,6 +84,9 @@ pub fn find_code(subject: &str, text: &str) -> Option<String> {
     };
     scan_line(&words, &subject_info, Place::Subject, &mut found);
 
+    // The converter never produces more than `MAX_TEXT`; a caller that
+    // passes more (raw text from elsewhere) still gets bounded work.
+    let text = head(text, crate::MAX_TEXT);
     let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let mut cands = Vec::new();
     for (i, &l) in lines.iter().enumerate() {

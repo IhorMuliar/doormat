@@ -38,14 +38,23 @@ pub(crate) enum Phase {
     /// Paging through `users.messages.list`. `token` is the next page's;
     /// `back` the tokens of the pages read so far, oldest first, the last
     /// one the page read most recently (`""` for the first page), for
-    /// stepping back after a deletion.
+    /// stepping back after a deletion. `deleted` counts the deletions the
+    /// history has reported since that page in calls that stopped at their
+    /// cap before the listing could go on, so the step back before the next
+    /// page still covers them.
     List {
         token: String,
         #[serde(default)]
         back: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        deleted: usize,
     },
     /// Following `users.history.list` only.
     History,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 impl Position {
@@ -88,9 +97,20 @@ mod tests {
             Phase::List {
                 token: "t2".into(),
                 back: vec![String::new()],
+                deleted: 0,
             },
         );
-        assert_eq!(Position::decode(&list.encode()), Some(list));
+        assert_eq!(Position::decode(&list.encode()), Some(list.clone()));
+        assert!(!list.encode().0.contains("deleted"));
+        let pending = Position {
+            phase: Phase::List {
+                token: "t2".into(),
+                back: vec![String::new()],
+                deleted: 9,
+            },
+            ..list
+        };
+        assert_eq!(Position::decode(&pending.encode()), Some(pending));
         let history = Position::new(
             "me@gmail.com",
             HistoryPos { start: "120".into(), token: Some("h2".into()) },

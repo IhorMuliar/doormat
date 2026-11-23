@@ -6,9 +6,14 @@
 //! (`messages.get` in `full` format 60 units, `messages.list` 5,
 //! `history.list` 2, `messages.modify` 5). Going over brings 403 or 429
 //! answers and backoff, so every request first takes its units from this
-//! bucket: it holds up to a burst and refills continuously at the budget's
-//! rate. A request that would overdraw it waits in turn (callers queue by
-//! reserving, so a big request cannot be starved by small ones).
+//! bucket: it holds up to a small burst and refills continuously. A request
+//! that would overdraw it waits in turn (callers queue by reserving, so a
+//! big request cannot be starved by small ones).
+//!
+//! In any 60 seconds a token bucket hands out at most its burst plus a
+//! minute of refill, so the refill rate is the budget less the burst: no
+//! minute, the first included, ever spends more than the budget (5,700
+//! units by default, under Google's 6,000).
 
 use std::time::Duration;
 
@@ -53,17 +58,21 @@ struct State {
 }
 
 impl Bucket {
-    /// A bucket refilling at `per_minute` units a minute, holding at most
-    /// a fifth of a minute's worth, full at the start.
+    /// A bucket that spends at most `per_minute` units in any minute: it
+    /// holds a twentieth of that (at least one full fetch), full at the
+    /// start, and refills at the rest, so burst plus a minute's refill is
+    /// the budget.
     pub(crate) fn new(per_minute: u32) -> Self {
-        let per_minute = f64::from(per_minute.max(1));
-        let burst = (per_minute / 5.0).max(f64::from(cost::MESSAGES_GET_FULL));
+        // One full fetch must fit in the burst, and something must be left
+        // to refill with.
+        let per_minute = f64::from(per_minute.max(2 * cost::MESSAGES_GET_FULL));
+        let burst = (per_minute / 20.0).max(f64::from(cost::MESSAGES_GET_FULL));
         Bucket {
             state: Mutex::new(State {
                 units: burst,
                 at: Instant::now(),
             }),
-            rate: per_minute / 60.0,
+            rate: (per_minute - burst) / 60.0,
             burst,
         }
     }
@@ -95,23 +104,41 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_burst_then_the_budgets_rate() {
-        // 600 a minute is 10 a second, with a burst of 120.
-        let b = Bucket::new(600);
+        // 1,200 a minute: a burst of 60 and 19 a second after it.
+        let b = Bucket::new(1_200);
         let start = tokio::time::Instant::now();
-        b.take(120).await;
-        assert!(start.elapsed() < Duration::from_millis(1));
         b.take(60).await;
+        assert!(start.elapsed() < Duration::from_millis(1));
+        b.take(57).await;
         let t = start.elapsed().as_secs_f64();
-        assert!((5.9..6.1).contains(&t), "{t}");
+        assert!((2.9..3.1).contains(&t), "{t}");
         // Two more callers queue behind each other.
-        b.take(10).await;
-        b.take(10).await;
+        b.take(19).await;
+        b.take(19).await;
         let t = start.elapsed().as_secs_f64();
-        assert!((7.9..8.1).contains(&t), "{t}");
+        assert!((4.9..5.1).contains(&t), "{t}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn no_minute_spends_more_than_the_budget() {
+        // Takers as greedy as can be: in the first minute (burst included)
+        // and in every minute after, at most the budget is handed out.
+        let b = Bucket::new(DEFAULT_PER_MINUTE);
+        let start = tokio::time::Instant::now();
+        let mut spent: Vec<(f64, u32)> = Vec::new();
+        while start.elapsed() < Duration::from_secs(180) {
+            b.take(cost::MESSAGES_GET_FULL).await;
+            spent.push((start.elapsed().as_secs_f64(), cost::MESSAGES_GET_FULL));
+        }
+        for from in (0..120).map(f64::from) {
+            let in_minute: u32 = spent.iter().filter(|(t, _)| *t >= from && *t < from + 60.0).map(|(_, u)| u).sum();
+            assert!(in_minute <= DEFAULT_PER_MINUTE, "{in_minute} units in the minute from {from} s");
+        }
     }
 
     #[test]
     fn default_budget_is_under_the_limit() {
         assert_eq!(DEFAULT_PER_MINUTE, 5_700);
+        const { assert!(DEFAULT_PER_MINUTE <= USER_LIMIT_PER_MINUTE) };
     }
 }

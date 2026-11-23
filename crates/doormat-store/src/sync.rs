@@ -177,6 +177,15 @@ impl<'a> SyncBatch<'a> {
         Ok(())
     }
 
+    /// Sets [`Account::verify_due`](crate::Account): the first page of a
+    /// first full listing commits with it, so the check that follows the
+    /// listing cannot be lost to a crash.
+    pub fn set_verify_due(&mut self) -> Result<()> {
+        self.tx
+            .execute("UPDATE accounts SET verify_due = 1 WHERE id = ?1", [self.account.0])?;
+        Ok(())
+    }
+
     /// Stores the change cursor, so it commits with the changes it covers.
     pub fn set_cursor(&mut self, cursor: Option<&Cursor>) -> Result<()> {
         set_cursor(&self.tx, self.account, cursor)

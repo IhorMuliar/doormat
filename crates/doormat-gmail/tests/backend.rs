@@ -295,7 +295,8 @@ async fn every_action_is_exact_idempotent_and_keeps_user_labels() {
         (Action::Dismiss, &["Label_1", "STARRED"]),
         (Action::Junk, &["Label_1", "SPAM", "STARRED"]),
         (Action::Restore, &["INBOX", "Label_1", "STARRED"]),
-        (Action::Trash, &["INBOX", "Label_1", "STARRED", "TRASH"]),
+        // Gmail's own trash: Trash becomes the only place label.
+        (Action::Trash, &["Label_1", "STARRED", "TRASH"]),
         (Action::Dismiss, &["Label_1", "STARRED"]),
         (Action::Trash, &["Label_1", "STARRED", "TRASH"]),
         (Action::Restore, &["INBOX", "Label_1", "STARRED"]),
@@ -582,12 +583,13 @@ async fn rate_limits_are_waited_out_or_reported() {
 
 #[tokio::test]
 async fn the_quota_budget_paces_fetches() {
-    // 600 units a minute is 10 a second with a burst of 120: three full
-    // fetches (180 units) take about six seconds once the burst is spent.
+    // 1,200 units a minute is a burst of 60 and 19 a second after it:
+    // three full fetches (180 units) take about six seconds once the
+    // burst is spent.
     let f = mailbox(4);
     let b = GmailBackend::builder(client(&f), "rt-initial")
         .api_base(&f.url)
-        .units_per_minute(600)
+        .units_per_minute(1_200)
         .build()
         .unwrap();
     b.mailboxes().await.unwrap();
@@ -596,4 +598,193 @@ async fn the_quota_budget_paces_fetches() {
     assert_eq!(b.fetch(&ids).await.unwrap().len(), 3);
     let secs = t.elapsed().as_secs_f64();
     assert!((5.0..8.0).contains(&secs), "{secs}");
+}
+
+#[tokio::test]
+async fn a_capped_history_drain_still_steps_back_for_its_deletions() {
+    // Page size 7. After the first page, ten messages above the listing's
+    // position are deleted and thirty more changes follow, so the history
+    // catch-up stops at its cap several times before the listing can go on;
+    // and more history arrives meanwhile. The deletions seen in the capped
+    // calls must still make the listing step back.
+    let f = mailbox(40);
+    let b = backend(&f);
+    let mut held = BTreeSet::new();
+    let first = b.changes(None).await.unwrap();
+    for m in b.fetch(&first.listed).await.unwrap() {
+        held.insert(m.remote_id);
+    }
+    {
+        let mut s = f.state();
+        for i in 0..7 {
+            s.delete(&format!("m{i:03}"));
+        }
+        for i in 20..35 {
+            s.modify(&format!("m{i:03}"), &["STARRED"], &[]);
+        }
+    }
+    for i in 0..7 {
+        held.remove(&format!("m{i:03}"));
+    }
+    let second = b.changes(Some(&first.cursor)).await.unwrap();
+    assert!(second.listed.is_empty(), "capped: the listing waits for the history");
+    assert!(second.upserted.len() + second.removed.len() <= 2 * 7, "{second:?}");
+    for m in b.fetch(&second.upserted).await.unwrap() {
+        held.insert(m.remote_id);
+    }
+    f.state().add(simple("later", 1_900_000_000_000, &["INBOX"], "More history"));
+    follow(&b, Some(second.cursor), &mut held).await;
+    assert_eq!(held, all_ids(&f));
+}
+
+#[tokio::test]
+async fn one_call_hands_back_about_a_page_however_much_history_waits() {
+    let f = mailbox(30);
+    let b = backend(&f);
+    let first = b.changes(None).await.unwrap();
+    for i in 7..30 {
+        f.state().modify(&format!("m{i:03}"), &["STARRED"], &[]);
+        f.state().modify(&format!("m{i:03}"), &[], &["STARRED"]);
+    }
+    let mut cursor = first.cursor;
+    loop {
+        let c = b.changes(Some(&cursor)).await.unwrap();
+        let n = c.upserted.len() + c.listed.len() + c.removed.len();
+        assert!(n <= 3 * 7, "{n} ids in one call");
+        cursor = c.cursor;
+        if !c.has_more {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_page_token_gmail_rejects_is_an_expired_cursor() {
+    let f = mailbox(20);
+    let b = backend(&f);
+    let first = b.changes(None).await.unwrap();
+    // The listing token as Gmail would reject it (expired, or not its own).
+    f.state().scripted.push_back(Scripted {
+        path: "/messages".into(),
+        status: 400,
+        retry_after: None,
+        body: json!({"error": {"code": 400, "message": "Invalid pageToken", "errors": [{"reason": "invalidArgument"}]}}),
+    });
+    assert!(matches!(b.changes(Some(&first.cursor)).await, Err(BackendError::CursorExpired)));
+    // A history page token, too: 404 and 400 alike.
+    let mut held = BTreeSet::new();
+    let (cursor, _) = follow(&b, None, &mut held).await;
+    for status in [400, 404] {
+        f.state().scripted.push_back(Scripted {
+            path: "/history".into(),
+            status,
+            retry_after: None,
+            body: json!({"error": {"code": status, "message": "Invalid pageToken", "errors": [{"reason": "invalidArgument"}]}}),
+        });
+        assert!(matches!(b.changes(Some(&cursor)).await, Err(BackendError::CursorExpired)), "{status}");
+    }
+    // The fake itself refuses tokens it did not issue.
+    let other = Fake::start(ME);
+    for i in 0..10 {
+        other.state().add(simple(&format!("o{i}"), 1_800_000_000_000 - i * 1000, &["INBOX"], "o"));
+    }
+    let b2 = backend(&other);
+    let theirs = b2.changes(None).await.unwrap();
+    // A cursor whose page token is this fake's, read by the other: refused.
+    let mut v: serde_json::Value = serde_json::from_str(&theirs.cursor.0).unwrap();
+    v["account"] = json!(ME);
+    v["token"] = json!("not-a-token");
+    assert!(matches!(b2.changes(Some(&Cursor(v.to_string()))).await, Err(BackendError::CursorExpired)));
+}
+
+#[tokio::test]
+async fn a_missing_body_part_is_a_fetch_failure_not_a_gone_message() {
+    let f = Fake::start(ME);
+    let mut m = load(&f, include_str!("fixtures/message-nested.json"));
+    // The HTML body's attachment id is no longer served.
+    m.attachments.clear();
+    f.state().add(m);
+    f.state().add(simple("ok", 1_800_000_000_000, &["INBOX"], "fine"));
+    let b = backend(&f);
+    let id = "18c9a0f2b3d4e5f6".to_owned();
+    assert!(matches!(b.fetch(std::slice::from_ref(&id)).await, Err(BackendError::Protocol(m)) if m.contains("body part")));
+    // In a batch, it fails the batch (the engine retries one by one and
+    // records this one as unfetched); it is never left out as gone.
+    assert!(matches!(b.fetch(&[id, "ok".to_owned()]).await, Err(BackendError::Protocol(_))));
+    // A body whose base64 is malformed, likewise.
+    let mut bad = simple("bad", 1_800_000_000_001, &["INBOX"], "bad");
+    bad.payload["body"]["data"] = json!("@@@ not base64 @@@");
+    f.state().add(bad);
+    assert!(matches!(b.fetch(&["bad".to_owned()]).await, Err(BackendError::Protocol(m)) if m.contains("base64")));
+}
+
+#[tokio::test]
+async fn a_403_for_one_message_is_a_refusal_and_for_the_account_an_auth_failure() {
+    let f = mailbox(2);
+    let b = backend(&f);
+    let forbidden = || Scripted {
+        path: String::new(),
+        status: 403,
+        retry_after: None,
+        body: json!({"error": {"code": 403, "message": "Insufficient Permission", "errors": [{"reason": "insufficientPermissions"}]}}),
+    };
+    f.state().scripted.push_back(Scripted {
+        path: "/messages/m000/modify".into(),
+        ..forbidden()
+    });
+    assert!(matches!(b.apply(&"m000".to_owned(), &Action::SetSeen(true)).await, Err(BackendError::Refused(_))));
+    f.state().scripted.push_back(Scripted {
+        path: "/labels".into(),
+        ..forbidden()
+    });
+    assert!(matches!(b.mailboxes().await, Err(BackendError::Auth(_))));
+}
+
+#[tokio::test]
+async fn a_pause_google_asks_for_outlives_the_call_and_is_reported() {
+    let f = mailbox(1);
+    let b = backend(&f);
+    b.mailboxes().await.unwrap();
+    assert_eq!(b.paused_until(), None);
+    f.state().scripted.push_back(Scripted {
+        path: "/labels".into(),
+        status: 429,
+        retry_after: Some(600),
+        body: json!({"error": {"code": 429, "message": "slow down", "errors": [{"reason": "rateLimitExceeded"}]}}),
+    });
+    assert!(matches!(b.mailboxes().await, Err(BackendError::RateLimited)));
+    let left = b.paused_until().unwrap().saturating_duration_since(Instant::now());
+    assert!(left > Duration::from_secs(590), "{left:?}");
+    // The quota refusal without Retry-After, after its retries: a minute.
+    let f = mailbox(1);
+    let b = backend(&f);
+    for _ in 0..4 {
+        f.state().scripted.push_back(Scripted {
+            path: "/labels".into(),
+            status: 403,
+            retry_after: None,
+            body: json!({"error": {"code": 403, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded",
+                "errors": [{"reason": "rateLimitExceeded"}]}}),
+        });
+    }
+    assert!(matches!(b.mailboxes().await, Err(BackendError::RateLimited)));
+    let left = b.paused_until().unwrap().saturating_duration_since(Instant::now());
+    assert!(left > Duration::from_secs(55) && left <= Duration::from_secs(60), "{left:?}");
+    let before = f.state().calls.len();
+    assert!(matches!(b.changes(None).await, Err(BackendError::RateLimited)));
+    assert_eq!(f.state().calls.len(), before, "no request during the pause");
+}
+
+#[tokio::test]
+async fn an_api_address_or_client_that_is_not_googles_is_refused() {
+    let f = mailbox(1);
+    for base in ["https://gmail.evil.example/", "http://gmail.googleapis.com/", "http://10.0.0.1/"] {
+        assert!(
+            matches!(GmailBackend::builder(client(&f), "rt-initial").api_base(base).build(), Err(BackendError::Config(_))),
+            "{base}"
+        );
+    }
+    let mut c = client(&f);
+    c.token_uri = "https://tokens.evil.example/token".into();
+    assert!(matches!(GmailBackend::builder(c, "rt-initial").build(), Err(BackendError::Config(_))));
 }

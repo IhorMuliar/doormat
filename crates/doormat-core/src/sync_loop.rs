@@ -27,6 +27,11 @@
 //!   the thread but [`SyncLoop::stop`].
 //! - **Unsent actions** (refused, deferred, or not due yet) keep the state
 //!   from reading as a clean success: "1 action not sent yet".
+//! - **Actions the server would not take**: one it refused again and again
+//!   is dropped by the engine and its message shown as the server has it;
+//!   the state says so ("1 action refused by the server") for
+//!   [`REFUSED_NOTICE`] after the last such drop, so the owner learns why
+//!   a put-away came undone.
 //! - **Stale text** (a new converter): reconverted on this thread before
 //!   the first pass, never on the caller's. If it fails, the pass still
 //!   runs, so queued actions are still sent.
@@ -80,11 +85,11 @@ pub struct SyncState {
     /// A sync or flush of this database is running (here, or in another
     /// process this loop is waiting for).
     pub busy: bool,
-    /// When a full pass last finished with every account in order and no
-    /// local action left unsent.
+    /// When a full pass last finished with every account in order, no
+    /// local action left unsent and none refused within [`REFUSED_NOTICE`].
     pub last_success: Option<SystemTime>,
     /// What is wrong, in a few words for a caption: the captions of
-    /// [`caption`], [`NO_ACCOUNT`] and [`unsent`], distinct ones joined with
+    /// [`caption`], [`NO_ACCOUNT`], [`unsent`] and [`refused`], distinct ones joined with
     /// " · ". The full reasons go to standard error. `None` when all is
     /// well.
     pub error: Option<String>,
@@ -164,6 +169,10 @@ const RETRY_GAVE_UP: Duration = Duration::from_secs(30 * 60);
 /// the long push timer.
 const RETRY_UNFETCHED: Duration = Duration::from_secs(5);
 const RETRY_UNFETCHED_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// How long the notice of actions the server refused for good stays in
+/// the state after the last one.
+pub const REFUSED_NOTICE: Duration = Duration::from_secs(3600);
 
 /// After a pass asked for by push fails, a full pass follows this soon.
 /// Push said there is something to fetch, and the longer push timer must
@@ -520,6 +529,17 @@ pub fn unsent(n: u64) -> String {
     }
 }
 
+/// The notice for local actions the server refused for good (dropped, the
+/// message shown as the server has it): "1 action refused by the server",
+/// "3 actions refused by the server".
+pub fn refused(n: u64) -> String {
+    if n == 1 {
+        "1 action refused by the server".into()
+    } else {
+        format!("{n} actions refused by the server")
+    }
+}
+
 /// The caption for one account's failure; the full reason goes to the log.
 fn account_caption(o: &crate::SyncOutcome) -> Option<String> {
     let e = o.result.as_ref().err()?;
@@ -535,7 +555,7 @@ fn log(detail: &str) {
 
 /// The state's error: every distinct caption among the parts, joined with
 /// " · ".
-fn join(parts: [&Option<String>; 4]) -> Option<String> {
+fn join(parts: [&Option<String>; 5]) -> Option<String> {
     let mut out: Vec<&str> = Vec::new();
     for c in parts.iter().filter_map(|p| p.as_deref()).flat_map(|p| p.split(" · ")) {
         if !out.contains(&c) {
@@ -616,6 +636,9 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
     let mut pass_error: Option<String> = None;
     let mut account_errors: BTreeMap<i64, String> = BTreeMap::new();
     let mut flush_error: Option<String> = None;
+    // Actions dropped after refusals: how many since the notice began, and
+    // when the last one was.
+    let mut refused_actions: Option<(u64, Instant)> = None;
     let mut accounts: Vec<AccountInfo> = Vec::new();
     // Push news arrives on the push thread; it only sets flags here, and
     // the loop relays it on its own thread.
@@ -710,6 +733,19 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
         // A pass that stopped at its pull budget with pages to come: the
         // next one follows at once, after this one's news is out.
         let more = matches!(&result, Ok(outcomes) if outcomes.iter().any(|o| o.result.as_ref().is_ok_and(|r| r.more)));
+        // Actions the server refused for good in this job.
+        let dropped: u64 = match &result {
+            Ok(outcomes) => outcomes
+                .iter()
+                .filter_map(|o| o.result.as_ref().ok())
+                .map(|r| r.actions_refused)
+                .sum(),
+            Err(_) => 0,
+        };
+        if dropped > 0 {
+            let before = refused_actions.map_or(0, |(n, _)| n);
+            refused_actions = Some((before + dropped, now));
+        }
         // How many messages the pass left unfetched or unconfirmed.
         let result_unfetched: Result<u64, ()> = match &result {
             Ok(outcomes) => Ok(outcomes
@@ -855,12 +891,21 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
         };
         let accounts_caption =
             (!account_errors.is_empty()).then(|| account_errors.values().cloned().collect::<Vec<_>>().join(" · "));
+        if refused_actions.is_some_and(|(_, at)| at.elapsed() >= REFUSED_NOTICE) {
+            refused_actions = None;
+        }
+        let refused_caption = refused_actions.map(|(n, _)| refused(n));
         let mut state = SyncState {
             busy: false,
-            error: join([&pass_error, &accounts_caption, &flush_error, &notice]),
+            error: join([&pass_error, &accounts_caption, &flush_error, &notice, &refused_caption]),
             ..report.state.clone()
         };
-        if job.is_pass() && pass_error.is_none() && account_errors.is_empty() && pending == Some(0) {
+        if job.is_pass()
+            && pass_error.is_none()
+            && account_errors.is_empty()
+            && pending == Some(0)
+            && refused_actions.is_none()
+        {
             state.last_success = Some(SystemTime::now());
         }
         report.set(state);
@@ -915,9 +960,13 @@ mod tests {
         assert_eq!(unsent(3), "3 actions not sent yet");
         let off = Some("Offline".to_owned());
         let n = Some(unsent(2));
-        assert_eq!(join([&off, &None, &None, &n]).as_deref(), Some("Offline · 2 actions not sent yet"));
-        assert_eq!(join([&None, &None, &None, &None]), None);
+        assert_eq!(join([&off, &None, &None, &n, &None]).as_deref(), Some("Offline · 2 actions not sent yet"));
+        assert_eq!(join([&None, &None, &None, &None, &None]), None);
         let store = Some("Local storage problem".to_owned());
-        assert_eq!(join([&store, &off, &None, &store]).as_deref(), Some("Local storage problem · Offline"));
+        assert_eq!(join([&store, &off, &None, &store, &None]).as_deref(), Some("Local storage problem · Offline"));
+        assert_eq!(refused(1), "1 action refused by the server");
+        assert_eq!(refused(2), "2 actions refused by the server");
+        let r = Some(refused(1));
+        assert_eq!(join([&None, &None, &None, &None, &r]).as_deref(), Some("1 action refused by the server"));
     }
 }

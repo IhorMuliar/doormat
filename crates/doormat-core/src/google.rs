@@ -17,9 +17,23 @@
 //!   client that issued it:
 //!   `{"type":"google-oauth-refresh-token","client":"<name>","refresh_token":"..."}`.
 //!   A sign-in through another client replaces it whole.
+//! - **The token and the account agree on the client.** A token is only
+//!   ever refreshed through the client that issued it. When the client the
+//!   account records and the one its token names differ, the account reads
+//!   "Sign in again" (no refresh is tried), with one exception: a sign-in
+//!   that moves an account to another client first stores the new token
+//!   with the old pairing beside it (`previous`), then records the new
+//!   client, then drops `previous`. Interrupted anywhere, the account is
+//!   left with the old pairing or the new one, never a mix.
+//! - **Names are never reused silently.** Importing a client under a name
+//!   that holds a client with another client id is refused; with
+//!   `replace` it is allowed only while no account uses that name.
 //! - The single client of earlier builds, item [`LEGACY_CLIENT_ITEM`], is
 //!   moved to the named scheme the first time clients are read: under its
-//!   project id (or `default`), and the old item removed.
+//!   project id (or `default`), and the old item removed. Its name is kept
+//!   in [`LEGACY_NAME_ITEM`]: a token an earlier build stored names no
+//!   client, and is always that one's, however many clients are imported
+//!   later.
 //!
 //! Access tokens are never stored: the backend keeps them in memory.
 
@@ -27,6 +41,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use doormat_gmail::{GoogleClient, Mode, SignIn};
+
+/// Lets loopback addresses stand in for Google's in a debug build, for
+/// tests against a fake server (see `doormat_gmail::endpoints`). Does
+/// nothing in a release build.
+#[doc(hidden)]
+pub use doormat_gmail::endpoints::allow_loopback_for_tests;
 
 use crate::facade::{CoreError, CoreResult};
 use crate::secrets::{Secret, SecretStore};
@@ -40,6 +60,10 @@ pub const CLIENT_LIST_ITEM: &str = "google-oauth-clients";
 
 /// The name a client gets when its file names no project.
 pub const DEFAULT_CLIENT_NAME: &str = "default";
+
+/// The Keychain item naming the client of earlier builds once it moved to
+/// the named scheme: the client every token that names none belongs to.
+pub const LEGACY_NAME_ITEM: &str = "google-oauth-legacy-client";
 
 /// The `type` of a stored refresh token.
 const REFRESH_TYPE: &str = "google-oauth-refresh-token";
@@ -106,12 +130,28 @@ fn migrate_legacy(secrets: &dyn SecretStore) -> CoreResult<()> {
         n += 1;
     }
     secrets.set(&item(&name), &Secret::new(client.to_json()))?;
+    secrets.set(LEGACY_NAME_ITEM, &Secret::new(name.clone()))?;
     if !list.contains(&name) {
         list.push(name);
         set_names(secrets, &list)?;
     }
     secrets.delete(LEGACY_CLIENT_ITEM)?;
     Ok(())
+}
+
+/// The client a token that names none belongs to: the client of the
+/// earlier build that stored it, as recorded when it moved to the named
+/// scheme; failing that, the first client stored (the one that build's
+/// client became, since every later one is imported after it).
+pub(crate) fn legacy_client_name(secrets: &dyn SecretStore) -> CoreResult<Option<String>> {
+    migrate_legacy(secrets)?;
+    let list = names(secrets)?;
+    if let Some(n) = secrets.get(LEGACY_NAME_ITEM)?
+        && list.iter().any(|l| l == n.expose())
+    {
+        return Ok(Some(n.expose().to_owned()));
+    }
+    Ok(list.into_iter().next())
 }
 
 fn client_named(secrets: &dyn SecretStore, name: &str) -> CoreResult<NamedClient> {
@@ -135,16 +175,42 @@ pub fn clients(secrets: &dyn SecretStore) -> CoreResult<Vec<NamedClient>> {
 
 /// Reads the client file Google's Cloud console downloads and stores the
 /// client under `name` (by default the file's `project_id`, or
-/// [`DEFAULT_CLIENT_NAME`]), replacing a client of that name. Returns what
-/// was stored, to confirm it; the secret is never shown.
+/// [`DEFAULT_CLIENT_NAME`]). A client of that name with the same client id
+/// is updated (a new secret, say); one with another client id is not
+/// replaced: that is refused, as accounts may sign in through it (see
+/// `Syncer::import_google_client` for replacing an unused one). Returns
+/// what was stored, to confirm it; the secret is never shown.
 pub fn import_client(secrets: &dyn SecretStore, json: &str, name: Option<&str>) -> CoreResult<NamedClient> {
+    put_client(secrets, json, name, false)
+}
+
+/// The name `json`'s client would be stored under, and the client.
+pub(crate) fn read_client_file(json: &str, name: Option<&str>) -> CoreResult<NamedClient> {
     let client = GoogleClient::from_google_json(json).map_err(CoreError::Invalid)?;
-    migrate_legacy(secrets)?;
     let name = name
         .map(str::to_owned)
         .or_else(|| client.project_id.clone())
         .unwrap_or_else(|| DEFAULT_CLIENT_NAME.to_owned());
     check_name(&name)?;
+    Ok(NamedClient { name, client })
+}
+
+/// [`import_client`], replacing a client of another id under the name only
+/// with `replace` (the caller has checked that no account uses it).
+pub(crate) fn put_client(secrets: &dyn SecretStore, json: &str, name: Option<&str>, replace: bool) -> CoreResult<NamedClient> {
+    let NamedClient { name, client } = read_client_file(json, name)?;
+    migrate_legacy(secrets)?;
+    if !replace
+        && let Some(old) = secrets.get(&item(&name))?
+        && let Ok(old) = GoogleClient::from_google_json(old.expose())
+        && old.client_id != client.client_id
+    {
+        return Err(CoreError::Invalid(format!(
+            "another Google client (client id {}) is stored as {name:?}; import this one under another --name, \
+             or replace it with --replace once no account uses it",
+            old.client_id
+        )));
+    }
     secrets.set(&item(&name), &Secret::new(client.to_json()))?;
     let mut list = names(secrets)?;
     if !list.contains(&name) {
@@ -198,6 +264,20 @@ pub(crate) fn wrap_refresh_token(token: &str, client: &str) -> Secret {
     Secret::new(serde_json::json!({ "type": REFRESH_TYPE, "client": client, "refresh_token": token }).to_string())
 }
 
+/// The item a sign-in that moves an account from one client to another
+/// stores first: the new token, and the old pairing beside it, so the
+/// account works with whichever client it records at every moment of the
+/// move.
+pub(crate) fn wrap_moving_refresh_token(token: &str, client: &str, previous: (&str, &str)) -> Secret {
+    Secret::new(
+        serde_json::json!({
+            "type": REFRESH_TYPE, "client": client, "refresh_token": token,
+            "previous": { "client": previous.1, "refresh_token": previous.0 },
+        })
+        .to_string(),
+    )
+}
+
 /// The refresh token in a stored item and the client it names (`None` for
 /// an item an earlier build wrote), or `None` when the item is not a
 /// Google sign-in (a password, say).
@@ -208,6 +288,66 @@ pub(crate) fn unwrap_refresh_token(item: &Secret) -> Option<(String, Option<Stri
     }
     let token = v["refresh_token"].as_str().filter(|t| !t.is_empty())?.to_owned();
     Some((token, v["client"].as_str().map(str::to_owned)))
+}
+
+/// The old pairing a move between clients left beside the new token
+/// (token, client), if it is still there.
+fn previous_pairing(item: &Secret) -> Option<(String, String)> {
+    let v: serde_json::Value = serde_json::from_str(item.expose()).ok()?;
+    let p = &v["previous"];
+    Some((p["refresh_token"].as_str()?.to_owned(), p["client"].as_str()?.to_owned()))
+}
+
+/// What an account signs in with: a refresh token and the stored client
+/// that issued it.
+pub(crate) struct Pairing {
+    pub token: String,
+    pub client: NamedClient,
+}
+
+/// The refresh token in the account's stored `item` and the client to
+/// refresh it through, given the client the account records (`recorded`).
+///
+/// - Both name the same client, or only one names any: that client (a
+///   token that names none being the earlier build's client's, see
+///   [`legacy_client_name`]).
+/// - They differ: the old pairing an interrupted move between clients
+///   left beside the token, if it is for the recorded client; else
+///   [`CoreError::SignIn`], without refreshing anything through a client
+///   that did not issue the token.
+pub(crate) fn pairing(
+    secrets: &dyn SecretStore,
+    address: &str,
+    item: &Secret,
+    recorded: Option<&str>,
+) -> CoreResult<Pairing> {
+    let sign_in = |reason: String| CoreError::SignIn {
+        address: address.to_owned(),
+        reason,
+    };
+    let (token, issued_by) =
+        unwrap_refresh_token(item).ok_or_else(|| sign_in("the saved item is not a Google sign-in".into()))?;
+    let (token, name) = match (recorded, issued_by) {
+        (Some(r), Some(i)) if r == i => (token, i),
+        (Some(r), Some(i)) => match previous_pairing(item) {
+            Some((old, client)) if client == r => (old, client),
+            _ => {
+                return Err(sign_in(format!(
+                    "its saved sign-in was issued by the Google client {i:?}, but the account uses {r:?}"
+                )));
+            }
+        },
+        (Some(r), None) => (token, r.to_owned()),
+        (None, Some(i)) => (token, i),
+        (None, None) => match legacy_client_name(secrets)? {
+            Some(n) => (token, n),
+            None => return choose_client(secrets, None).map(|client| Pairing { token, client }),
+        },
+    };
+    Ok(Pairing {
+        token,
+        client: choose_client(secrets, Some(&name))?,
+    })
 }
 
 /// A hook that stores a refresh token Google issued in place of the old
