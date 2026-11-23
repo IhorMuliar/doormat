@@ -33,8 +33,10 @@ Mail
   sync [--verify]       send queued actions, then fetch what changed; with
                         --verify also compare everything with the server
   flush                 send queued actions only
-  reconvert             rebuild every message's readable text from its
-                        stored originals with this build's converter
+  reconvert [--all]     rebuild every message's readable text from its
+                        stored originals with this build's converter;
+                        --all rewrites even unchanged ones, which also
+                        repairs a damaged search index
   list [inbox|junk|kept] [-n N]
   show <id>             headers, readable text, numbered links
   dismiss <id>...       out of the inbox, kept forever (archive)
@@ -216,14 +218,16 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
         }
         "reconvert" => {
             let wait = !args.flag("--no-wait");
+            let all = args.flag("--all");
             args.done()?;
             let core = open()?;
-            let r = waiting(wait, || core.reconvert())?;
+            let r = waiting(wait, || core.reconvert(all))?;
             println!(
-                "reconverted {} messages with converter version {}: {} changed in {:.2} s",
+                "reconverted {} messages with converter version {}: {} {} in {:.2} s",
                 r.examined,
                 r.version,
                 r.changed,
+                if all { "rewritten" } else { "changed" },
                 r.duration.as_secs_f64()
             );
             if r.need_refetch > 0 {
@@ -443,6 +447,15 @@ fn pass_line(r: &PassReport) -> String {
     if r.unfetched > 0 {
         line.push_str(&format!("; {} message(s) not fetchable, retried next sync", r.unfetched));
     }
+    if r.unconfirmed > 0 {
+        line.push_str(&format!(
+            "; {} local message(s) could not be checked against the server, retried next sync",
+            r.unconfirmed
+        ));
+    }
+    if let Some(e) = &r.retry_error {
+        line.push_str(&format!("; retrying earlier unfetched mail failed: {e}"));
+    }
     line
 }
 
@@ -480,8 +493,8 @@ fn sync(core: &Doormat, verify: bool, wait: bool) -> Res {
         for v in waiting(wait, || core.verify())? {
             match v.result {
                 Ok(r) => println!(
-                    "{}: verify: server {}, local {}; fetched {} missing, removed {} extra, {} confirmed by id, {} kept for a queued action{} in {:.2} s",
-                    v.address,
+                    "{}: verify: server {}, local {}; fetched {} missing, removed {} extra, {} confirmed by id, {} kept for a queued action{}{} in {:.2} s",
+                    out::line(&v.address),
                     r.server,
                     r.local,
                     r.fetched,
@@ -489,6 +502,7 @@ fn sync(core: &Doormat, verify: bool, wait: bool) -> Res {
                     r.confirmed,
                     r.kept_pending,
                     if r.unfetched > 0 { format!(", {} not fetchable", r.unfetched) } else { String::new() },
+                    if r.unconfirmed > 0 { format!(", {} could not be checked (kept, retried next sync)", r.unconfirmed) } else { String::new() },
                     r.duration.as_secs_f64()
                 ),
                 Err(e) => eprintln!("{}: verify failed: {}", out::line(&v.address), out::line(&e.message)),

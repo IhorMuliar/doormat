@@ -93,7 +93,8 @@ struct SyncLock {
     _file: std::fs::File,
 }
 
-/// The lock file of the database at `db`.
+/// The lock file of the database at `db`, which should be the file's
+/// canonical path (the facade resolves it).
 pub fn sync_lock_path(db: &Path) -> PathBuf {
     let mut p = db.as_os_str().to_owned();
     p.push(".sync-lock");
@@ -111,6 +112,9 @@ pub fn sync_lock_path(db: &Path) -> PathBuf {
 /// main thread while a sync runs on another.
 pub struct Doormat {
     path: PathBuf,
+    /// The lock file, from the database's canonical path, so every path
+    /// to the same file (a symlink, `..`, a different spelling) shares it.
+    lock_path: PathBuf,
     ui: Mutex<Store>,
     sync: Mutex<SyncSide>,
     secrets: Box<dyn SecretStore>,
@@ -195,12 +199,17 @@ impl Doormat {
                 .map_err(|e| CoreError::Invalid(format!("cannot create {}: {e}", dir.display())))?;
         }
         let mut store = Store::open(&path)?;
+        // Resolved now that the file exists.
+        let canonical = std::fs::canonicalize(&path)
+            .map_err(|e| CoreError::Invalid(format!("cannot resolve {}: {e}", path.display())))?;
+        let lock_path = sync_lock_path(&canonical);
         // A new, empty store's text is by definition this converter's.
         if store.converter_version()?.is_none() && store.role_counts()?.is_empty() {
             store.set_converter_version(doormat_text::CONVERTER_VERSION)?;
         }
         Ok(Doormat {
             path,
+            lock_path,
             ui: Mutex::new(store),
             sync: Mutex::new(SyncSide::default()),
             secrets,
@@ -533,8 +542,9 @@ impl Doormat {
     /// [`crate::reconvert`]). No network. Takes the sync lock, because it
     /// rewrites what syncs write: a sync running elsewhere (perhaps an
     /// older build) makes it return [`CoreError::Busy`]. Reads and local
-    /// actions go on meanwhile.
-    pub fn reconvert(&self) -> CoreResult<crate::ReconvertReport> {
+    /// actions go on meanwhile. With `all`, every message with originals is
+    /// rewritten even if unchanged, repairing a damaged search index.
+    pub fn reconvert(&self, all: bool) -> CoreResult<crate::ReconvertReport> {
         let _held = self.sync_lock()?;
         let mut guard = lock(&self.sync);
         let side = &mut *guard;
@@ -546,6 +556,7 @@ impl Doormat {
             store,
             &crate::reconvert::current,
             doormat_text::CONVERTER_VERSION,
+            all,
         )?)
     }
 
@@ -559,7 +570,7 @@ impl Doormat {
     /// the open file, so two threads of this process exclude each other
     /// just as two processes do.
     fn sync_lock(&self) -> CoreResult<SyncLock> {
-        let path = sync_lock_path(&self.path);
+        let path = &self.lock_path;
         let io = |source| CoreError::Lock {
             path: path.display().to_string(),
             source,
@@ -569,7 +580,7 @@ impl Doormat {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&path)
+            .open(path)
             .map_err(io)?;
         match file.try_lock() {
             Ok(()) => Ok(SyncLock { _file: file }),
@@ -774,11 +785,40 @@ mod tests {
         let other = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(sync_lock_path(&db))
+            .open(sync_lock_path(&std::fs::canonicalize(&db).unwrap()))
             .unwrap();
         other.lock().unwrap();
         assert!(busy(a.sync()));
         drop(other);
+        assert!(a.sync().is_ok());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod symlink_tests {
+    use super::*;
+    use crate::secrets::MemorySecrets;
+
+    /// The same file through a symlink (and through a `..` path) shares
+    /// one lock with the real path.
+    #[test]
+    fn every_path_to_one_database_shares_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("data").join("doormat.db");
+        let a = Doormat::open_with_secrets(&real, Box::new(MemorySecrets::new())).unwrap();
+        let link = dir.path().join("link.db");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let b = Doormat::open_with_secrets(&link, Box::new(MemorySecrets::new())).unwrap();
+        let dotted = dir.path().join("data").join("..").join("data").join("doormat.db");
+        let c = Doormat::open_with_secrets(&dotted, Box::new(MemorySecrets::new())).unwrap();
+
+        let held = a.sync_lock().unwrap();
+        assert!(matches!(b.sync(), Err(CoreError::Busy)));
+        assert!(matches!(c.sync(), Err(CoreError::Busy)));
+        drop(held);
+        let held = b.sync_lock().unwrap();
+        assert!(matches!(a.sync(), Err(CoreError::Busy)));
+        drop(held);
         assert!(a.sync().is_ok());
     }
 }

@@ -63,7 +63,7 @@ fn reconvert_rewrites_text_preview_links_and_search_and_keeps_everything_else() 
     s.apply_action(id, &Action::Dismiss).unwrap();
     let file_id = s.search_files("label", 10, None).unwrap()[0].id;
 
-    let r = reconvert(&mut s, &newer, 7).unwrap();
+    let r = reconvert(&mut s, &newer, 7, false).unwrap();
     assert_eq!((r.examined, r.changed, r.need_refetch, r.version), (1, 1, 1, 7));
     assert_eq!(s.converter_version().unwrap(), Some(7));
 
@@ -87,7 +87,7 @@ fn reconvert_rewrites_text_preview_links_and_search_and_keeps_everything_else() 
     assert_eq!(s.count(ListKind::Inbox).unwrap(), 1);
 
     // Running it again changes nothing.
-    assert_eq!(reconvert(&mut s, &newer, 7).unwrap().changed, 0);
+    assert_eq!(reconvert(&mut s, &newer, 7, false).unwrap().changed, 0);
     s.connection()
         .execute("INSERT INTO message_fts(message_fts) VALUES ('integrity-check')", [])
         .unwrap();
@@ -103,7 +103,48 @@ fn a_store_knows_when_its_text_is_stale() {
     Store::open(&db).unwrap().set_converter_version(0).unwrap();
     let core = Doormat::open_with_secrets(&db, Box::new(MemorySecrets::new())).unwrap();
     assert!(core.text_is_stale().unwrap());
-    let r = core.reconvert().unwrap();
+    let r = core.reconvert(false).unwrap();
     assert_eq!((r.examined, r.version), (0, doormat_text::CONVERTER_VERSION));
     assert!(!core.text_is_stale().unwrap());
+}
+
+#[test]
+fn reconvert_all_rewrites_unchanged_text_and_repairs_the_index() {
+    let mut s = Store::open_in_memory().unwrap();
+    let a = s.add_account(AccountKind::Jmap, "me@example.com", None).unwrap();
+    let m = FetchedMessage {
+        remote_id: "r1".into(),
+        mailbox_ids: vec!["in".into()],
+        subject: "Parcel".into(),
+        html: Some("<p>x</p>".into()),
+        ..Default::default()
+    };
+    let current = newer(None, m.html.as_deref());
+    let mut batch = s.begin_sync(a).unwrap();
+    let id = batch
+        .upsert(
+            &m,
+            &Body {
+                text: &current.text,
+                preview: Some(&current.preview),
+                links: &current.links,
+                html: m.html.as_deref(),
+                text_plain: None,
+            },
+        )
+        .unwrap()
+        .id;
+    batch.commit().unwrap();
+    // Damage the index: the message's row is gone.
+    s.connection().execute("DELETE FROM message_fts WHERE rowid = ?1", [id.0]).unwrap();
+    assert!(s.search("quokka", 10, None).unwrap().is_empty());
+
+    // The text is already current: the default run writes nothing...
+    assert_eq!(reconvert(&mut s, &newer, 7, false).unwrap().changed, 0);
+    assert!(s.search("quokka", 10, None).unwrap().is_empty());
+    // ...and --all rewrites it, index rows included.
+    let r = reconvert(&mut s, &newer, 7, true).unwrap();
+    assert_eq!((r.examined, r.changed), (1, 1));
+    assert_eq!(s.search("quokka", 10, None).unwrap().len(), 1);
+    assert_eq!(s.search("parcel", 10, None).unwrap().len(), 1);
 }

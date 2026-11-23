@@ -260,6 +260,10 @@ impl Fetched {
     }
 }
 
+/// How the retry list marks a local message whose existence a relisting or
+/// verify could not confirm (as opposed to one never fetched).
+const UNCONFIRMED: &str = "could not confirm it still exists: ";
+
 /// How many times one pass may start a relisting. A server that expires a
 /// fresh listing's cursor again and again is broken, not slow.
 const MAX_RELISTS: u32 = 2;
@@ -283,6 +287,13 @@ enum Sent {
 }
 
 /// One account's sync, over a borrowed store connection and backend.
+///
+/// **The caller must hold the database's single-syncer lock** for as long
+/// as it drives this, or be certain nothing else syncs the file. The
+/// facade ([`crate::Doormat`]) takes the lock around every step it runs;
+/// code that uses the engine directly (tests, tools) is on its own. The
+/// generation and cursor checks below stop a stale write, but two
+/// unlocked syncers can still undo each other's sends and repeat work.
 pub struct AccountSync<'a, B: Backend> {
     store: &'a mut Store,
     account: AccountId,
@@ -309,11 +320,11 @@ impl<'a, B: Backend> AccountSync<'a, B> {
         let mut report = PassReport::default();
         // What earlier passes could not fetch; this pass's own failures wait
         // for the next one.
-        let earlier: Vec<RemoteId> = self
+        let earlier: Vec<(RemoteId, String)> = self
             .store
             .unfetched(self.account)?
             .into_iter()
-            .map(|(id, _, _)| id)
+            .map(|(id, error, _)| (id, error))
             .collect();
         self.push(&mut report).await?;
         self.refresh_mailboxes().await?;
@@ -337,8 +348,9 @@ impl<'a, B: Backend> AccountSync<'a, B> {
     ///   retried later.
     /// - `Network`: that action is rescheduled with backoff and the rest of
     ///   its message's actions wait for the next push; other messages'
-    ///   actions are still sent. Two unanswered in a row stop the push with
-    ///   the error: the server is out of reach.
+    ///   actions are still sent. Two unanswered in a row (with no answer of
+    ///   any kind, a refusal included, in between) stop the push with the
+    ///   error: the server is out of reach.
     /// - `RateLimited`: rescheduled, and the push stops at once.
     /// - `Auth` or `Config`: the push stops and the action stays as it was;
     ///   only the owner can fix that.
@@ -379,6 +391,7 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                 Ok(Sent::Refused(why)) => {
                     self.defer(&op, &why)?;
                     report.actions_deferred += 1;
+                    unanswered = 0;
                 }
                 Err(e @ BackendError::Network(_)) => {
                     self.defer(&op, &e.to_string())?;
@@ -395,9 +408,11 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                     return Err(e.into());
                 }
                 Err(e @ (BackendError::Auth(_) | BackendError::Config(_))) => return Err(e.into()),
+                // The server answered, if only to refuse.
                 Err(e) => {
                     self.defer(&op, &e.to_string())?;
                     report.actions_deferred += 1;
+                    unanswered = 0;
                 }
             }
         }
@@ -475,6 +490,17 @@ impl<'a, B: Backend> AccountSync<'a, B> {
             let changes = match self.backend.changes(cursor.as_ref()).await {
                 Ok(c) => c,
                 Err(BackendError::CursorExpired) if cursor.is_some() && relists < MAX_RELISTS => {
+                    // The expired cursor must still be the stored one: if
+                    // another writer moved on meanwhile, follow it instead
+                    // of throwing its progress away.
+                    let now_stored = self.store.account(self.account)?.and_then(|a| a.cursor);
+                    if now_stored != cursor || self.store.sync_generation(self.account)? != generation {
+                        stale += 1;
+                        if stale > MAX_STALE {
+                            return Err(SyncError::Concurrent);
+                        }
+                        continue;
+                    }
                     self.store.begin_relist(self.account)?;
                     relists += 1;
                     report.relisted = true;
@@ -568,7 +594,7 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                     answered.push(p.message.remote_id.clone());
                 }
                 for (id, error) in &fetched.failed {
-                    batch.note_unfetched(id, &format!("could not confirm it still exists: {error}"))?;
+                    batch.note_unfetched(id, &format!("{UNCONFIRMED}{error}"))?;
                     answered.push(id.clone());
                 }
                 report.updated += fetched.ok.len() as u64;
@@ -590,7 +616,17 @@ impl<'a, B: Backend> AccountSync<'a, B> {
     /// server does not return are gone: forgotten, and removed locally if a
     /// copy is stored and no action is queued for it (a queued action is
     /// settled by its own `NotFound`).
-    async fn retry_unfetched(&mut self, ids: &[RemoteId], report: &mut PassReport) -> SyncResult<()> {
+    ///
+    /// Each one that fails again is counted in the report, as unconfirmed
+    /// if it was recorded by a relisting or verify that could not confirm
+    /// it, as unfetched otherwise, so such a pass is never reported clean.
+    async fn retry_unfetched(&mut self, earlier: &[(RemoteId, String)], report: &mut PassReport) -> SyncResult<()> {
+        let unconfirmed: HashSet<&str> = earlier
+            .iter()
+            .filter(|(_, e)| e.starts_with(UNCONFIRMED))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        let ids: Vec<RemoteId> = earlier.iter().map(|(id, _)| id.clone()).collect();
         for chunk in ids.chunks(self.options.fetch_batch.max(1)) {
             let mut stale = 0;
             loop {
@@ -614,7 +650,13 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                     }
                 }
                 for (id, error) in &fetched.failed {
-                    batch.note_unfetched(id, error)?;
+                    if unconfirmed.contains(id.as_str()) {
+                        batch.note_unfetched(id, &format!("{UNCONFIRMED}{error}"))?;
+                        report.unconfirmed += 1;
+                    } else {
+                        batch.note_unfetched(id, error)?;
+                        report.unfetched += 1;
+                    }
                 }
                 batch.forget_unfetched(&gone)?;
                 report.removed += batch.remove(&removable)? as u64;
@@ -758,7 +800,7 @@ impl<'a, B: Backend> AccountSync<'a, B> {
                     batch.upsert(&p.message, &p.body())?;
                 }
                 for (id, error) in &fetched.failed {
-                    batch.note_unfetched(id, &format!("could not confirm it still exists: {error}"))?;
+                    batch.note_unfetched(id, &format!("{UNCONFIRMED}{error}"))?;
                 }
                 report.confirmed += fetched.ok.len() as u64;
                 report.unconfirmed += fetched.failed.len() as u64;

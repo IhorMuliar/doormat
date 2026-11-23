@@ -202,16 +202,34 @@ fn near_empty(t: &str, html: &str) -> bool {
     html.len() > 2000 && t.split_whitespace().count() < 8
 }
 
+/// Bytes of a tag looked at, and `<img` tags examined, per message: the
+/// check reads tags one bounded slice at a time, so its cost is linear.
+const MAX_TAG: usize = 2048;
+const MAX_IMAGES: usize = 2000;
+
 fn image_only(t: &str, html: &str) -> bool {
     let words = t.split_whitespace().count();
     if words >= 50 {
         return false;
     }
-    // Images that are not pixels and carry no alt text.
-    let lower = html.to_ascii_lowercase();
+    // Images that are not pixels and carry no alt text, in the same prefix
+    // of the body that the converter reads.
+    let mut cut = html.len().min(crate::dom::MAX_INPUT);
+    while !html.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let lower = html[..cut].to_ascii_lowercase();
     let mut silent = 0;
-    for (i, _) in lower.match_indices("<img") {
-        let tag = &lower[i..lower[i..].find('>').map_or(lower.len(), |j| i + j)];
+    for (i, _) in lower.match_indices("<img").take(MAX_IMAGES) {
+        let window = &lower.as_bytes()[i..lower.len().min(i + MAX_TAG)];
+        let end = window.iter().position(|&c| c == b'>').unwrap_or(window.len());
+        // `<img` and `>` are ASCII, but the window may end inside a
+        // character; fall back to the nearest boundary.
+        let mut e = i + end;
+        while !lower.is_char_boundary(e) {
+            e -= 1;
+        }
+        let tag = &lower[i..e];
         let tiny = ["width=\"1\"", "height=\"1\"", "width=1 ", "height=1 ", "width:1px", "display:none", "display: none"]
             .iter()
             .any(|p| tag.contains(p));
@@ -295,6 +313,15 @@ mod tests {
         let logos = r#"<img src="logo.png" width="120"><img src="icon.png" style="width:24px">"#;
         assert!(!image_only("Your code is 123456", logos));
         assert!(!leftover_markup("> <image002.png>\n> <logo.jpg>\n> <image003.png>"));
+    }
+
+    #[test]
+    fn image_check_is_linear() {
+        // Many `<img` and no `>`: each tag slice is bounded.
+        let html = "<img".repeat(1_000_000);
+        let t = std::time::Instant::now();
+        let _ = image_only("", &html);
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

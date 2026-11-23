@@ -217,10 +217,13 @@ fn hostile_queries_never_fail() {
     // An embedded NUL or other control character separates words instead
     // of breaking the query, and a term that tokenizes to nothing (a lone
     // Ukrainian apostrophe) is dropped instead of matching nothing.
-    for q in ["near\u{0}quoted", "near\u{0}", "\u{0}near", "near\u{1b}", "near ʼ", "ʼ near", "near ʼʼ '"] {
+    for q in ["near\u{0}quoted", "near\u{0}", "\u{0}near", "near\u{1b}", "near ʼ", "ʼ near", "near ʼʼ '", "near \u{345}", "\u{301}\u{345} near"] {
         assert_eq!(s.search(q, 10, None).unwrap().len(), 1, "{q:?}");
     }
     assert!(fts_query("ʼ").is_none());
+    assert!(fts_query("\u{345}").is_none());
+    // Letters with combining marks are still words.
+    assert_eq!(fts_query("cafe\u{301}").as_deref(), Some("\"cafe\u{301}\"*"));
     assert_eq!(s.search("\"quoted", 10, None).unwrap().len(), 1);
     assert_eq!(s.search("col:value", 10, None).unwrap().len(), 1);
 }

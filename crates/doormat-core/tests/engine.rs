@@ -66,6 +66,7 @@ struct Fake {
     /// Run at the start of every `apply` / `fetch`.
     apply_hook: Mutex<Option<Hook>>,
     fetch_hook: Mutex<Option<Hook>>,
+    changes_hook: Mutex<Option<Hook>>,
 }
 
 const INBOX: &str = "mb-inbox";
@@ -159,6 +160,10 @@ impl Fake {
         *self.apply_hook.lock().unwrap() = Some(Box::new(hook));
     }
 
+    fn on_changes(&self, hook: impl FnMut() + Send + 'static) {
+        *self.changes_hook.lock().unwrap() = Some(Box::new(hook));
+    }
+
     fn on_fetch(&self, hook: impl FnMut() + Send + 'static) {
         *self.fetch_hook.lock().unwrap() = Some(Box::new(hook));
     }
@@ -199,6 +204,7 @@ impl Backend for Fake {
     }
 
     async fn changes(&self, since: Option<&Cursor>) -> BackendResult<Changes> {
+        Fake::run_hook(&self.changes_hook);
         self.enter(Method::Changes).await?;
         let s = self.lock();
         let page = self.page;
@@ -640,9 +646,11 @@ async fn a_message_that_cannot_be_fetched_is_kept_for_retry_not_dropped() {
     assert_eq!(unfetched.len(), 1);
     assert_eq!(unfetched[0].0, ids[2]);
 
-    // Still broken: retried, counted, kept.
-    pass(&mut store, a, &fake).await.unwrap();
+    // Still broken: retried, counted, kept, and the pass is not clean.
+    let r = pass(&mut store, a, &fake).await.unwrap();
     assert_eq!(store.unfetched(a).unwrap()[0].2, 2);
+    assert_eq!(r.unfetched, 1);
+    assert!(!r.is_clean());
 
     fake.lock().unfetchable.clear();
     let r = pass(&mut store, a, &fake).await.unwrap();
@@ -781,6 +789,12 @@ async fn a_relisting_confirmation_that_fails_is_kept_for_retry_and_not_clean() {
     assert!(!r.is_clean());
     assert!(store.find_message(a, &ids[2]).unwrap().is_some(), "not removed");
     assert_eq!(store.unfetched(a).unwrap()[0].0, ids[2]);
+
+    // Still failing: the retry counts it as unconfirmed again.
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert!(!r.relisted);
+    assert_eq!((r.unconfirmed, r.unfetched), (1, 0));
+    assert!(!r.is_clean());
 
     // Fetchable again: the retry confirms it and the record goes.
     fake.lock().unfetchable.clear();
@@ -954,4 +968,49 @@ async fn a_writer_that_never_stops_makes_the_step_give_up_instead_of_overwriting
     });
     assert!(matches!(pass(&mut store, a, &fake).await, Err(SyncError::Concurrent)));
     assert!(store.remote_ids(a).unwrap().is_empty(), "nothing stale was written");
+}
+
+#[tokio::test]
+async fn an_expired_cursor_another_writer_already_replaced_is_followed_not_relisted() {
+    let fake = Fake::new(10);
+    fake.deliver(3);
+    let (_dir, path, mut store, a) = setup_file();
+    pass(&mut store, a, &fake).await.unwrap();
+    fake.deliver(2);
+    // The stored cursor is reported expired, but by then another writer
+    // has stored a newer, valid one (from the start of the change log).
+    let n = fake.calls(Method::Changes);
+    fake.fault(Method::Changes, n + 1, Fault::Fail(|| BackendError::CursorExpired));
+    let other_path = path.clone();
+    let generation = fake.lock().generation;
+    let mut once = Some(());
+    fake.on_changes(move || {
+        if once.take().is_some() {
+            let mut other = Store::open(&other_path).unwrap();
+            let mut batch = other.begin_sync(a).unwrap();
+            batch.set_cursor(Some(&Cursor(format!("log:{generation}:0")))).unwrap();
+            batch.commit().unwrap();
+        }
+    });
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert!(!r.relisted, "followed the stored cursor instead of relisting");
+    assert!(!store.account(a).unwrap().unwrap().relisting);
+    assert_eq!(local_ids(&store, a), fake.ids());
+}
+
+#[tokio::test]
+async fn any_answer_between_two_timeouts_resets_the_stop_rule() {
+    let fake = Fake::new(10);
+    let ids = fake.deliver(3);
+    let (mut store, a) = setup();
+    pass(&mut store, a, &fake).await.unwrap();
+    fake.lock().timeouts.insert(ids[0].clone());
+    fake.lock().timeouts.insert(ids[2].clone());
+    for id in &ids {
+        store.apply_action(local(&store, a, id), &Action::Dismiss).unwrap();
+    }
+    // Timeout, refusal, timeout: not two unanswered in a row.
+    fake.fault(Method::Apply, 2, Fault::Fail(|| BackendError::Protocol("invalidProperties".into())));
+    let r = pass(&mut store, a, &fake).await.unwrap();
+    assert_eq!((r.actions_sent, r.actions_deferred), (0, 3));
 }

@@ -213,10 +213,20 @@ pub(crate) struct Sheet {
     pub readable: HashSet<String>,
 }
 
+/// Style sheet bytes read per message; real mail carries a few tens of KiB.
+pub(crate) const MAX_CSS: usize = 256 * 1024;
+/// How deep `@media`/`@supports` blocks are followed. Real sheets nest one
+/// or two levels.
+const MAX_AT_DEPTH: u32 = 3;
+
 pub(crate) fn sheet(css: &str) -> Sheet {
     let mut out = Sheet::default();
-    let css = strip_comments(css);
-    each_rule(&css, true, &mut |selector, body, top| {
+    let mut cut = css.len().min(MAX_CSS);
+    while !css.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let css = strip_comments(&css[..cut]);
+    each_rule(&css, 0, &mut |selector, body, top| {
         let st = parse_inline(body);
         for sel in selector.split(',') {
             let sel = sel.trim().trim_start_matches("<!--").trim();
@@ -245,8 +255,10 @@ pub(crate) fn sheet(css: &str) -> Sheet {
 }
 
 /// Calls `f(selector, declarations, is_top_level)` for every style rule,
-/// descending into `@media` and other block at-rules.
-fn each_rule(css: &str, top: bool, f: &mut impl FnMut(&str, &str, bool)) {
+/// descending into `@media` and other block at-rules up to
+/// [`MAX_AT_DEPTH`]. Each level scans its text once, so the work is linear
+/// in the sheet and the recursion depth is fixed.
+fn each_rule(css: &str, depth: u32, f: &mut impl FnMut(&str, &str, bool)) {
     let b = css.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -265,24 +277,30 @@ fn each_rule(css: &str, top: bool, f: &mut impl FnMut(&str, &str, bool)) {
         let selector = css[start..i].trim();
         // Find the matching close brace.
         let body_start = i + 1;
-        let mut depth = 1;
+        let mut open = 1;
         i += 1;
-        while i < b.len() && depth > 0 {
+        while i < b.len() && open > 0 {
             match b[i] {
-                b'{' => depth += 1,
-                b'}' => depth -= 1,
+                b'{' => open += 1,
+                b'}' => open -= 1,
                 _ => {}
             }
             i += 1;
         }
-        let body = &css[body_start..i.saturating_sub(1).max(body_start)];
+        // An unclosed block runs to the end; `i` is then past the last byte,
+        // which may be inside a multi-byte character.
+        let body_end = if open == 0 { i - 1 } else { b.len() };
+        let body = &css[body_start..body_end];
         if selector.starts_with('@') {
-            if !selector.starts_with("@font-face") && !selector.starts_with("@page") {
-                each_rule(body, false, f);
+            if depth < MAX_AT_DEPTH
+                && !selector.starts_with("@font-face")
+                && !selector.starts_with("@page")
+            {
+                each_rule(body, depth + 1, f);
             }
             continue;
         }
-        f(selector, body, top);
+        f(selector, body, depth == 0);
     }
 }
 
@@ -376,6 +394,19 @@ mod tests {
         assert!(r.contains("big"));
         assert!(!r.contains("a"));
         assert!(!r.contains("footer"));
+    }
+
+    #[test]
+    fn hostile_sheets() {
+        // Unclosed block ending in a multi-byte character.
+        assert!(sheet(".a{color:é").hidden.is_empty());
+        // Deep at-rule nesting: bounded depth, linear time.
+        let deep = "@media x{".repeat(400_000) + ".h{display:none}";
+        let t = std::time::Instant::now();
+        assert!(sheet(&deep).hidden.is_empty());
+        assert!(t.elapsed() < std::time::Duration::from_secs(2));
+        // Rules nested within the limit still count.
+        assert!(sheet("@media a{@supports b{.r{font-size:12px}}}").readable.contains("r"));
     }
 
     #[test]

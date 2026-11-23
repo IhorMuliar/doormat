@@ -462,13 +462,15 @@ impl Store {
     /// Rewrites the readable text, preview and links of these messages
     /// (only those fields of each [`Body`] are used) and their rows in both
     /// full-text indexes, in one transaction. Ids, mailboxes, markers,
-    /// attachments and queued actions are untouched. Returns how many
-    /// messages actually changed; unknown ids are skipped.
-    pub fn rewrite_texts(&mut self, rewrites: &[(MessageId, Body<'_>)]) -> Result<usize> {
+    /// attachments and queued actions are untouched. Only messages whose
+    /// text, preview or links differ are written, unless `always`, which
+    /// rewrites every one with its index rows (a repair for a damaged
+    /// index). Returns how many were written; unknown ids are skipped.
+    pub fn rewrite_texts(&mut self, rewrites: &[(MessageId, Body<'_>)], always: bool) -> Result<usize> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut changed = 0;
         for (id, body) in rewrites {
-            if sync::rewrite_text(&tx, *id, body)? {
+            if sync::rewrite_text(&tx, *id, body, always)? {
                 changed += 1;
             }
         }

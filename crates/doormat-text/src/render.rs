@@ -74,6 +74,8 @@ struct R<'a> {
     /// Visible text length (bytes, approximate) under each node.
     len: Vec<u32>,
     preheader: Option<String>,
+    /// Hidden elements examined for a preheader, capped.
+    preheader_tries: u32,
     visible_seen: bool,
     /// The sender escaped entities twice (`&amp;#58;`), so the text shows
     /// `&#58;`; decode them once more.
@@ -98,6 +100,7 @@ pub(crate) fn render(dom: &Dom, limit: usize) -> Rendered {
         readable,
         len,
         preheader: None,
+        preheader_tries: 0,
         visible_seen: false,
         double_escaped: entities >= 3,
         limit,
@@ -415,22 +418,31 @@ impl R<'_> {
     /// Records the first hidden element's text, if it comes before anything
     /// visible: mail senders put the list-row preview there.
     fn maybe_preheader(&mut self, id: u32) {
-        if self.visible_seen || self.preheader.is_some() {
+        if self.visible_seen || self.preheader.is_some() || self.preheader_tries >= 64 {
             return;
         }
+        self.preheader_tries += 1;
         let tag = self.dom.nodes[id as usize].tag;
         if !matches!(tag, Tag::Div | Tag::Other(_) | Tag::P | Tag::Td | Tag::Table | Tag::Tr) {
             return;
         }
+        // Bounded: at most 4096 nodes and about 600 bytes of text.
         let mut s = String::new();
         let mut stack = vec![id];
+        let mut visited = 0;
         while let Some(n) = stack.pop() {
-            if s.len() > 600 {
+            visited += 1;
+            if s.len() > 600 || visited > 4096 {
                 break;
             }
             let node = &self.dom.nodes[n as usize];
             if node.tag == Tag::Text {
-                s.push_str(self.dom.text(node.text));
+                let t = self.dom.text(node.text);
+                let mut cut = t.len().min(700);
+                while !t.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                s.push_str(&t[..cut]);
                 s.push(' ');
             } else if !matches!(node.tag, Tag::Style | Tag::Script | Tag::Title | Tag::Head) {
                 let kids: Vec<u32> = self.dom.children(n).collect();
@@ -661,17 +673,26 @@ fn flush_run(out: &mut Out, run: &mut Vec<Vec<Cell>>) {
     let total: usize = widths.iter().sum::<usize>() + GAP * widths.len().saturating_sub(1);
     let aligned = rows.len() >= 2 && cols.len() >= 2 && total <= MAX_ALIGNED_WIDTH;
     // A column of numbers (below a possible header row) is right-aligned.
-    let numeric_col: Vec<bool> = (0..cols.len())
-        .map(|p| {
-            let mut cells = rows
-                .iter()
-                .skip(1)
-                .flatten()
-                .filter(|c| c.span <= 1 && pos(c.col) == p)
-                .peekable();
-            cells.peek().is_some() && cells.all(|c| c.numeric)
-        })
-        .collect();
+    // One pass over the cells: a column is numeric when it has cells below
+    // the header row and all of them are numbers.
+    let mut seen = vec![false; cols.len()];
+    let mut numeric_col = vec![true; cols.len()];
+    for cell in rows.iter().skip(1).flatten().filter(|c| c.span <= 1) {
+        let p = pos(cell.col);
+        seen[p] = true;
+        numeric_col[p] &= cell.numeric;
+    }
+    for (n, s) in numeric_col.iter_mut().zip(&seen) {
+        *n &= *s;
+    }
+    // Column start offsets, so placing a cell is not a sum over columns.
+    let mut starts = Vec::with_capacity(widths.len() + 1);
+    let mut acc = 0usize;
+    for (p, w) in widths.iter().enumerate() {
+        starts.push(acc + GAP * p);
+        acc += w;
+    }
+    starts.push(acc + GAP * widths.len());
 
     let mut prev_chars = 0usize;
     for row in &rows {
@@ -688,9 +709,9 @@ fn flush_run(out: &mut Out, run: &mut Vec<Vec<Cell>>) {
             };
             let p = pos(cell.col);
             if aligned {
-                let start: usize = widths[..p].iter().sum::<usize>() + GAP * p;
+                let start = starts[p];
                 let end = cell_end(&cols, cell);
-                let room: usize = widths[p..=end].iter().sum::<usize>() + GAP * (end - p);
+                let room = starts[end] + widths[end] - start;
                 let mut target = start;
                 let right = cell.right || (cell.span <= 1 && numeric_col[p] && (cell.numeric || i > 0));
                 if right && room > cell.width {

@@ -109,10 +109,19 @@ pub fn fts_query(input: &str) -> Option<String> {
     }
 }
 
-/// A character the index's tokenizer keeps in a token: a letter or digit
-/// that is not one of its extra separators (see `schema::TOKENIZE`).
+/// A character that makes a token for the index's tokenizer: FTS5's
+/// `unicode61` keeps the general categories `L*`, `N*` and `Co`, minus its
+/// extra separators (see `schema::TOKENIZE`). Marks (`M*`) do not count:
+/// Rust's `is_alphanumeric` accepts some of them (U+0345 is alphabetic),
+/// and a term of marks alone would become an empty phrase.
 fn is_token_char(c: char) -> bool {
-    c.is_alphanumeric() && !crate::schema::SEPARATORS.contains(c)
+    use icu_properties::CodePointMapData;
+    use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
+    let gc = CodePointMapData::<GeneralCategory>::new().get(c);
+    (GeneralCategoryGroup::Letter.contains(gc)
+        || GeneralCategoryGroup::Number.contains(gc)
+        || GeneralCategoryGroup::PrivateUse.contains(gc))
+        && !crate::schema::SEPARATORS.contains(c)
 }
 
 const ROW_COLUMNS: &str = "m.id, m.account_id, m.received_at, m.sender_name, m.sender_email, \

@@ -66,6 +66,53 @@ fn deep_inline_with_stray_end_tags() {
 }
 
 #[test]
+fn deep_style_sheet_nesting() {
+    // Nested at-rules once recursed without limit: a stack overflow here,
+    // quadratic time at smaller depths.
+    let html = format!("<style>{}</style><p>ok</p>", "@media x{".repeat(400_000));
+    let t = Instant::now();
+    let r = small_stack(move || from_html(&html));
+    assert_eq!(r.text, "ok");
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn unclosed_style_rule_with_multibyte_text() {
+    let r = from_html("<style>.a{color:é</style><p>ok</p>");
+    assert_eq!(r.text, "ok");
+}
+
+#[test]
+fn many_unclosed_img_tags() {
+    // Every `<img` once scanned to the end of the body for its `>`.
+    let html = format!("<p>x</p>{}", "<img".repeat(1_000_000));
+    let t = Instant::now();
+    let r = readable(Some("a plain part with a few words in it"), Some(&html));
+    let _ = doormat_text::assess(&from_html(&html), Some(&html));
+    assert!(!r.text.is_empty());
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn wide_aligned_table() {
+    // Many rows by many columns: column layout must stay linear.
+    let row = format!("<tr>{}</tr>", "<td>12</td>".repeat(400));
+    let html = format!("<table>{}</table>", row.repeat(400));
+    let t = Instant::now();
+    let r = from_html(&html);
+    assert!(!r.text.is_empty());
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn many_hidden_elements_before_text() {
+    let html = format!("{}<p>body</p>", "<div style=\"display:none\"><span></span>x</div>".repeat(60_000));
+    let t = Instant::now();
+    assert_eq!(from_html(&html).text, "body");
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
 fn huge_input_is_cut() {
     let para = "<p>Lorem ipsum dolor sit amet, consectetur adipiscing elit.</p>\n";
     let html = para.repeat(100_000); // ~6.5 MB

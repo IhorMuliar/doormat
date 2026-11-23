@@ -13,6 +13,10 @@ thiserror.workspace = true
 # depends on the system library's build options or version.
 rusqlite.workspace = true
 serde_json.workspace = true
+# Unicode general categories, to tell which characters the full-text
+# tokenizer keeps (letters, numbers, private use; not marks). Already in the
+# tree through reqwest -> url -> idna, so it adds no new crate.
+icu_properties = { version = "2.4", default-features = false, features = ["compiled_data"] }
 
 [dev-dependencies]
 tempfile.workspace = true

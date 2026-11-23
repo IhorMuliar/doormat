@@ -735,7 +735,9 @@ impl Builder {
         let top = self.top_tag();
         match top {
             Tag::Style => {
-                if let Ok(s) = std::str::from_utf8(value) {
+                if self.dom.css.len() < css::MAX_CSS
+                    && let Ok(s) = std::str::from_utf8(value)
+                {
                     self.dom.css.push_str(s);
                 }
                 return;

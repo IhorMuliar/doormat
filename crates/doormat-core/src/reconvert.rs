@@ -52,7 +52,8 @@ pub fn current(text_plain: Option<&str>, html: Option<&str>) -> Converted {
 pub struct ReconvertReport {
     /// Messages with stored originals that were converted again.
     pub examined: u64,
-    /// Of those, how many came out different and were rewritten.
+    /// Of those, how many were rewritten: the ones that came out
+    /// different, or all of them with `all`.
     pub changed: u64,
     /// Messages without stored originals: their text can only be rebuilt
     /// by fetching them again.
@@ -65,10 +66,12 @@ pub struct ReconvertReport {
 /// Converts every message with stored originals again with `convert` and
 /// rewrites what changed (text, preview, links, both index rows), `BATCH`
 /// messages per transaction, then records `version` as the store's
-/// converter version. Ids, mailboxes, markers, attachments and queued
+/// converter version. With `all`, every such message and its index rows are
+/// rewritten whether or not the text changed, which also repairs a damaged
+/// search index. Ids, mailboxes, markers, attachments and queued
 /// actions are untouched. Interrupted, it leaves the old version recorded,
 /// so it runs again; rewriting is idempotent.
-pub fn reconvert(store: &mut Store, convert: &Converter, version: u32) -> StoreResult<ReconvertReport> {
+pub fn reconvert(store: &mut Store, convert: &Converter, version: u32, all: bool) -> StoreResult<ReconvertReport> {
     let started = Instant::now();
     let mut report = ReconvertReport {
         version,
@@ -101,7 +104,7 @@ pub fn reconvert(store: &mut Store, convert: &Converter, version: u32) -> StoreR
             })
             .collect();
         report.examined += page.len() as u64;
-        report.changed += store.rewrite_texts(&rewrites)? as u64;
+        report.changed += store.rewrite_texts(&rewrites, all)? as u64;
     }
     report.need_refetch = store.count_without_originals()?;
     store.set_converter_version(version)?;

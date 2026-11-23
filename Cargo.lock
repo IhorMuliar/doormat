@@ -195,6 +195,7 @@ name = "doormat-store"
 version = "0.1.0"
 dependencies = [
  "doormat-model",
+ "icu_properties",
  "rusqlite",
  "serde_json",
  "tempfile",

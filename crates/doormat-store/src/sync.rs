@@ -488,8 +488,10 @@ pub(crate) fn mailbox_with_role(conn: &Connection, account: AccountId, role: Rol
 /// Replaces a stored message's readable text, preview and links (the rest
 /// of `body` is ignored) and rewrites its rows in both full-text indexes,
 /// leaving its id, mailboxes, markers, attachments and queued actions
-/// alone. Returns whether anything changed.
-pub(crate) fn rewrite_text(tx: &Transaction<'_>, id: MessageId, body: &Body<'_>) -> Result<bool> {
+/// alone. Returns whether it rewrote anything: only if something changed,
+/// unless `always`, which rewrites the stored text and both index rows
+/// regardless (a repair for a damaged index).
+pub(crate) fn rewrite_text(tx: &Transaction<'_>, id: MessageId, body: &Body<'_>, always: bool) -> Result<bool> {
     type Row = (String, i64, String, String, String, String, String, String, Option<String>);
     let row: Option<Row> = tx
         .prepare_cached(
@@ -506,7 +508,7 @@ pub(crate) fn rewrite_text(tx: &Transaction<'_>, id: MessageId, body: &Body<'_>)
     };
     let preview = body.preview.map_or_else(|| preview(body.text), str::to_owned);
     let links = json_links(body.links);
-    if old_text == body.text && old_preview == preview && old_links == links {
+    if !always && old_text == body.text && old_preview == preview && old_links == links {
         return Ok(false);
     }
     let files: Vec<(i64, Option<String>)> = tx
@@ -522,7 +524,7 @@ pub(crate) fn rewrite_text(tx: &Transaction<'_>, id: MessageId, body: &Body<'_>)
         .execute(params![id.0, body.text, links])?;
     tx.prepare_cached("UPDATE messages SET preview = ?2, fts_hash = ?3 WHERE id = ?1")?
         .execute(params![id.0, preview, hash])?;
-    if hash != old_hash {
+    if always || hash != old_hash {
         tx.prepare_cached("DELETE FROM message_fts WHERE rowid = ?1")?.execute([id.0])?;
         tx.prepare_cached(
             "INSERT INTO message_fts (rowid, subject, sender, recipients, body, attachments)
