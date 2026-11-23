@@ -56,7 +56,10 @@ final class SystemBannerCenter: NSObject, BannerCenter, UNUserNotificationCenter
         _ = await center.notificationCategories()
     }
 
-    func add(_ banner: Banner, failed: @escaping @MainActor (String) -> Void) {
+    /// The user-info key holding the store's identity.
+    nonisolated static let storeKey = "store"
+
+    func add(_ banner: Banner, completion: @escaping @MainActor (String?) -> Void) {
         let content = UNMutableNotificationContent()
         content.title = banner.title
         content.subtitle = banner.subtitle
@@ -64,11 +67,11 @@ final class SystemBannerCenter: NSObject, BannerCenter, UNUserNotificationCenter
         content.categoryIdentifier = banner.categoryID
         content.sound = .default
         content.interruptionLevel = .active
+        content.userInfo = [Self.storeKey: banner.storeID]
         let request = UNNotificationRequest(identifier: banner.id, content: content, trigger: nil)
         center.add(request) { error in
-            guard let error else { return }
-            let reason = error.localizedDescription
-            DispatchQueue.main.async { MainActor.assumeIsolated { failed(reason) } }
+            let reason = error?.localizedDescription
+            DispatchQueue.main.async { MainActor.assumeIsolated { completion(reason) } }
         }
     }
 
@@ -78,8 +81,10 @@ final class SystemBannerCenter: NSObject, BannerCenter, UNUserNotificationCenter
         center.removePendingNotificationRequests(withIdentifiers: ids)
     }
 
-    func delivered() async -> [(id: String, categoryID: String)] {
-        await center.deliveredNotifications().map { ($0.request.identifier, $0.request.content.categoryIdentifier) }
+    func delivered() async -> [(id: String, categoryID: String, storeID: String?)] {
+        await center.deliveredNotifications().map {
+            ($0.request.identifier, $0.request.content.categoryIdentifier, $0.request.content.userInfo[Self.storeKey] as? String)
+        }
     }
 
     // MARK: UNUserNotificationCenterDelegate
@@ -92,12 +97,13 @@ final class SystemBannerCenter: NSObject, BannerCenter, UNUserNotificationCenter
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let id = response.notification.request.identifier
+        let store = response.notification.request.content.userInfo[Self.storeKey] as? String
         let kind: BannerResponse.Kind = switch response.actionIdentifier {
         case UNNotificationDefaultActionIdentifier: .open
         case UNNotificationDismissActionIdentifier: .dismiss
         default: .action(response.actionIdentifier)
         }
-        await MainActor.run { self.deliver(BannerResponse(bannerID: id, kind: kind)) }
+        await MainActor.run { self.deliver(BannerResponse(bannerID: id, kind: kind, storeID: store)) }
     }
 
     // MARK: Private

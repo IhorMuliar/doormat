@@ -18,17 +18,22 @@ public struct Banner: Equatable, Sendable {
     public var body: String
     /// Which `BannerCategory` gives its actions.
     public var categoryID: String
+    /// The store it was posted for (`MailCore.storeID`), carried in the
+    /// notification's user info: a response or a leftover banner from
+    /// another store is never acted on.
+    public var storeID: String = ""
 }
 
-/// A button on a banner. Without `.foreground` (never set here) the system
-/// runs it in the background: the app is told, nothing comes forward.
+/// The button on a banner (there is one; see `BannerRules.categories`).
+/// Without `.foreground` (never set here) the system runs it in the
+/// background: the app is told, nothing comes forward.
 public struct BannerAction: Hashable, Sendable {
     public var id: String
     public var title: String
 }
 
-/// A kind of banner and its buttons, most important first: the system shows
-/// as many as fit and puts the rest under its "Options" menu.
+/// A kind of banner and its button. The system shows one action as a
+/// button and puts two or more under its "Options" menu.
 public struct BannerCategory: Hashable, Sendable {
     public var id: String
     public var actions: [BannerAction]
@@ -46,10 +51,13 @@ public struct BannerResponse: Equatable, Sendable {
     }
     public var bannerID: String
     public var kind: Kind
+    /// The store named in the notification's user info; nil when it had none.
+    public var storeID: String?
 
-    public init(bannerID: String, kind: Kind) {
+    public init(bannerID: String, kind: Kind, storeID: String? = nil) {
         self.bannerID = bannerID
         self.kind = kind
+        self.storeID = storeID
     }
 }
 
@@ -87,13 +95,14 @@ public protocol BannerCenter: AnyObject {
     /// Registers every category (replacing the previous set) and returns once
     /// the system holds them, so a banner added next shows its buttons.
     func setCategories(_ categories: Set<BannerCategory>) async
-    /// Hands one banner to the system; `failed` is told if it refused it.
-    func add(_ banner: Banner, failed: @escaping @MainActor (String) -> Void)
+    /// Hands one banner to the system; `completion` gets nil once the system
+    /// has accepted it, or why it refused it.
+    func add(_ banner: Banner, completion: @escaping @MainActor (String?) -> Void)
     /// Withdraws banners, on screen or in Notification Center.
     func remove(_ ids: [String])
     /// The banners the system still holds (on screen or in Notification
-    /// Center), with their categories, e.g. from before a restart.
-    func delivered() async -> [(id: String, categoryID: String)]
+    /// Center), with their categories and stores, e.g. from before a restart.
+    func delivered() async -> [(id: String, categoryID: String, storeID: String?)]
     /// Where responses go; responses that came before it was set (the click
     /// that launched the app) are delivered as soon as it is.
     var onResponse: (@MainActor (BannerResponse) -> Void)? { get set }
@@ -167,8 +176,12 @@ public enum BannerRules {
                       body: clip(body, 240), categoryID: batchCategory)
     }
 
-    /// The categories behind a set of banners. A code's button carries the
-    /// code in its title ("Copy 482913 and put away"), and the system takes
+    /// The categories behind a set of banners: exactly one button each.
+    /// macOS puts two or more actions under an "Options" button that must be
+    /// clicked first, so the main action is one press only when it is the
+    /// only one: "Copy <code> and put away" for mail with a code, "Put away"
+    /// for any other; everything else is in the letter a click opens. A
+    /// code's button carries the code in its title, and the system takes
     /// button titles from the category, so each code has its own category.
     public static func categories(for categoryIDs: some Sequence<String>) -> Set<BannerCategory> {
         var set: Set<BannerCategory> = [
@@ -179,7 +192,6 @@ public enum BannerRules {
             guard let code = code(ofCategory: id) else { continue }
             set.insert(BannerCategory(id: id, actions: [
                 BannerAction(id: copyActionPrefix + code, title: "Copy \(code) and put away"),
-                BannerAction(id: putAwayAction + ":" + code, title: "Put away"),
             ]))
         }
         return set
@@ -188,7 +200,7 @@ public enum BannerRules {
     /// What a button does: put the message away, copying `code` first.
     public static func meaning(ofAction id: String) -> (putAway: Bool, copying: String?)? {
         if id.hasPrefix(copyActionPrefix) { return (true, String(id.dropFirst(copyActionPrefix.count))) }
-        if id == putAwayAction || id.hasPrefix(putAwayAction + ":") { return (true, nil) }
+        if id == putAwayAction { return (true, nil) }
         return nil
     }
 
@@ -222,6 +234,9 @@ public final class InMemoryBannerCenter: BannerCenter {
     /// Banners added while permission was not allowed are refused, as the
     /// system does.
     public private(set) var refused: [Banner] = []
+    /// Refuse every banner although the setting reads allowed (the system
+    /// can refuse a request for its own reasons).
+    public var refuseAdds = false
     public var onResponse: (@MainActor (BannerResponse) -> Void)? {
         didSet { flush() }
     }
@@ -246,29 +261,36 @@ public final class InMemoryBannerCenter: BannerCenter {
         self.categories = permissionValue == .allowed ? categories : []
     }
 
-    public func add(_ banner: Banner, failed: @escaping @MainActor (String) -> Void) {
-        guard permissionValue == .allowed else {
+    public func add(_ banner: Banner, completion: @escaping @MainActor (String?) -> Void) {
+        guard permissionValue == .allowed, !refuseAdds else {
             refused.append(banner)
-            return failed("Notifications are not allowed for this application")
+            return completion("Notifications are not allowed for this application")
         }
         added.append(banner)
         shown[banner.id] = banner
+        completion(nil)
     }
 
     public func remove(_ ids: [String]) {
         for id in ids where shown.removeValue(forKey: id) != nil { removed.append(id) }
     }
 
-    public func delivered() async -> [(id: String, categoryID: String)] {
-        shown.values.sorted { $0.id < $1.id }.map { ($0.id, $0.categoryID) }
+    public func delivered() async -> [(id: String, categoryID: String, storeID: String?)] {
+        shown.values.sorted { $0.id < $1.id }.map { ($0.id, $0.categoryID, $0.storeID) }
     }
 
     /// A banner the system kept from before (to test a restart).
     public func keep(_ banner: Banner) { shown[banner.id] = banner }
 
     /// The owner acts on a banner: the system takes it off the screen and
-    /// tells the app, as it does for a click or a button.
+    /// tells the app, as it does for a click or a button. The response
+    /// carries the banner's store, as the system's carries its user info,
+    /// unless the test names another.
     public func respond(_ response: BannerResponse) {
+        var response = response
+        if response.storeID == nil {
+            response.storeID = (shown[response.bannerID] ?? added.last { $0.id == response.bannerID })?.storeID
+        }
         shown[response.bannerID] = nil
         waitingResponses.append(response)
         flush()

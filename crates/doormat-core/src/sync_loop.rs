@@ -41,10 +41,18 @@
 //!   at once, so mail is never later than the timer would have had it.
 //!   [`SyncWaker::sync_now`] also makes the streams check their connections,
 //!   as a network change does.
-//! - **New mail**: after every pass, what it stored as new mail and is
-//!   still unseen in the inbox goes to [`SyncObserver::arrived`] in one
-//!   call, newest first; see `Store::take_arrivals` and
-//!   [`crate::ANNOUNCE_WINDOW`].
+//! - **New mail**: after every pass, every arrival still waiting and still
+//!   worth a notification goes to [`SyncObserver::arrived`] in one call,
+//!   newest first, again after each pass until the app acknowledges it
+//!   (`Local::acknowledge_arrivals`); see `Store::deliverable_arrivals`
+//!   and [`crate::ANNOUNCE_WINDOW`].
+//! - **Unfetched mail**: a pass that leaves messages it could not fetch is
+//!   followed by a full pass 5 s later, doubling to 5 min while it keeps
+//!   happening.
+//! - **The network**: the push thread starts with the loop, so the
+//!   system's network-change notification is heard from the start; after a
+//!   failed pass, a change syncs at once instead of waiting out the
+//!   backoff.
 //! - **Stopping** cancels the network wait in progress (the engine makes
 //!   dropping a step safe), ends the push thread, shuts the runtime down
 //!   without waiting for its blocking tasks, and joins the thread. No
@@ -85,11 +93,11 @@ pub trait SyncObserver: Send + Sync {
     fn changed(&self);
     /// The state moved: a job started or ended, or its error changed.
     fn state(&self, state: &SyncState);
-    /// New mail that deserves a notification, newest first: everything
-    /// one pass brought, in one call (after its `changed`), so a batch can
-    /// be shown as one summary. Each message is announced at most once,
-    /// ever (see `Store::take_arrivals` for the rules). Not called when
-    /// there is none.
+    /// New mail that deserves a notification, newest first, all in one
+    /// call (after the pass's `changed`), so a batch can be shown as one
+    /// summary: arrivals not acknowledged yet and still worth one (see
+    /// `Store::deliverable_arrivals`). The same rows come again after later
+    /// passes until acknowledged. Not called when there is none.
     fn arrived(&self, mail: &[crate::Arrival]) {
         let _ = mail;
     }
@@ -145,6 +153,13 @@ const MAX_BUSY_RETRY: Duration = Duration::from_secs(60);
 /// How long after a stream gave up for a reason other than a refused
 /// password (no push on the server, a set-up problem) it is tried again.
 const RETRY_GAVE_UP: Duration = Duration::from_secs(30 * 60);
+
+/// After a pass leaves messages it could not fetch, a full pass follows
+/// this soon, doubling for each such pass in a row up to
+/// [`RETRY_UNFETCHED_MAX`], instead of waiting for the next push event or
+/// the long push timer.
+const RETRY_UNFETCHED: Duration = Duration::from_secs(5);
+const RETRY_UNFETCHED_MAX: Duration = Duration::from_secs(5 * 60);
 
 /// After a pass asked for by push fails, a full pass follows this soon.
 /// Push said there is something to fetch, and the longer push timer must
@@ -585,8 +600,10 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
     // When the last full pass ended: the timer counts from there.
     let mut last_full: Option<Instant> = None;
     let mut next_pass = Instant::now();
-    // A full pass soon, after a pass asked for by push failed.
+    // A full pass soon: after a pass asked for by push failed, after a
+    // network change while failing, or to fetch what a pass could not.
     let mut retry_soon: Option<Instant> = None;
+    let mut unfetched_passes: u32 = 0;
     let mut blocked_until = None;
     let mut text_checked = false;
     // What is wrong: the last full pass as a whole (or "no account"),
@@ -610,6 +627,11 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
         }),
         options.network_key.clone(),
     );
+    // The network watcher runs from the start, so a loop launched offline
+    // hears the network come back.
+    if options.network_key.is_some() {
+        push.start();
+    }
     // Commits by other connections up to now are in what the window's
     // first read will show.
     let _ = syncer.foreign_change();
@@ -620,6 +642,12 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
             }
             if *kick {
                 push.kick();
+            }
+            let failing = failed_passes > 0 || !account_errors.is_empty();
+            if failing && notices.iter().any(|n| n.kind == PushNoticeKind::NetworkChanged) {
+                // Launched offline, or the network went away: it may be
+                // back, so try now instead of at the end of the backoff.
+                retry_soon = Some(Instant::now());
             }
             if let Some(end) = last_full {
                 next_pass = after(end, options.timed_wait(failed_passes, push_covers(&push, &accounts)));
@@ -674,6 +702,15 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
         }
         let now = Instant::now();
         let mut ok: Vec<i64> = Vec::new();
+        // How many messages the pass left unfetched or unconfirmed.
+        let result_unfetched: Result<u64, ()> = match &result {
+            Ok(outcomes) => Ok(outcomes
+                .iter()
+                .filter_map(|o| o.result.as_ref().ok())
+                .map(|r| r.unfetched + r.unconfirmed)
+                .sum()),
+            Err(_) => Err(()),
+        };
         match result {
             Err(CoreError::Stopped) => return,
             Err(CoreError::Busy) => {
@@ -756,8 +793,21 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
             }
         }
         if job.is_pass() {
+            // Messages left unfetched are tried again soon, backing off.
+            if let Ok(outcomes) = &result_unfetched {
+                if *outcomes > 0 {
+                    unfetched_passes += 1;
+                    let wait = RETRY_UNFETCHED
+                        .saturating_mul(1 << (unfetched_passes - 1).min(16))
+                        .min(RETRY_UNFETCHED_MAX);
+                    let at = after(now, wait);
+                    retry_soon = Some(retry_soon.map_or(at, |t| t.min(at)));
+                } else if job == Job::Pass {
+                    unfetched_passes = 0;
+                }
+            }
             // New mail, after the reload it belongs to.
-            match syncer.take_arrivals() {
+            match syncer.deliverable_arrivals() {
                 Ok(mail) => report.arrived(&mail),
                 Err(e) => log(&format!("reading new mail: {e}")),
             }

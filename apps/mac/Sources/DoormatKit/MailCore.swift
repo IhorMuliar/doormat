@@ -38,9 +38,13 @@ public protocol MailCore: AnyObject, Sendable {
   func letter(id: Int64) throws -> Letter
   func row(id: Int64) throws -> MailRow?   // the current state of one message; nil when it is gone
   func apply(_ action: MailAction, to ids: [Int64]) throws   // commits locally and returns at once; all or nothing
-  // Callbacks arrive on a background thread. onArrival: mail that just reached
-  // the inbox and deserves announcing, after a pass, each message at most once
-  // ever, newest first; a pass after a night away reports the whole batch in one call.
+  func putAwayIfWaiting(id: Int64) throws -> MailRow?   // puts away only if in the inbox at that instant; the row as it was, nil when nothing was done
+  func acknowledgeArrivals(ids: [Int64])   // announced: no longer delivered by onArrival (a failed write means they come again)
+  func storeID() -> String   // the store's identity, kept in each notification
+  // Callbacks arrive on a background thread. onArrival: mail that reached the
+  // inbox and deserves announcing, after a pass, newest first, all of a pass in
+  // one call (an account's first sync reports its recent unread inbox mail as
+  // one batch); delivered again on later passes until acknowledged.
   func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void,
              onArrival: @escaping @Sendable ([MailRow]) -> Void)
   func syncNow()

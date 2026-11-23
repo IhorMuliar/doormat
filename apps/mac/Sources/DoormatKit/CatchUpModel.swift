@@ -145,9 +145,6 @@ public final class CatchUpModel {
     /// Bumped when the core says letters may have changed; a letter read
     /// under an older epoch is not cached.
     @ObservationIgnored private var letterEpoch = 0
-    /// A message a banner click asked to show in the open list, waiting for
-    /// the reload that lists it.
-    @ObservationIgnored private var pendingReveal: Int64?
 
     /// - Parameters:
     ///   - limit: the most rows asked of the core.
@@ -224,6 +221,17 @@ public final class CatchUpModel {
     func arrived(_ rows: [MailRow], heardAt: TimeInterval) {
         reload()
         onArrivals?(rows, heardAt)
+    }
+
+    /// Asks the core for a pass now, which also makes its push streams
+    /// reconnect: after the Mac wakes (a wake on the same network may bring
+    /// no network-change event, so a dead stream would otherwise wait for
+    /// the next timed pass), each time the panel is shown, and from "Check
+    /// for Mail Now". Through the worker, because the first call may wait
+    /// for the store to open; the core only wakes its own thread.
+    public func checkNow() {
+        let core = self.core
+        worker.submit({ core.syncNow() }) { _ in }
     }
 
     /// True when the core says it has no account to sync: the empty list
@@ -564,9 +572,9 @@ public final class CatchUpModel {
     }
 
     /// A banner was clicked. With the panel open on the list (`listShowing`)
-    /// the row is selected and opened there; otherwise the letter is shown
-    /// alone, once its text is read, so the panel opens on the finished
-    /// view. A message that has left the mat since is not shown: the toast
+    /// and the row in it, the row is selected and opened there; otherwise
+    /// (the panel hidden, or the row not listed) the letter is shown alone,
+    /// once its text is read, so the panel opens on the finished view. A message that has left the mat since is not shown: the toast
     /// says where it went (`.notThere`).
     public func openFromNotification(
         _ id: Int64, listShowing: Bool, completion: @escaping @MainActor (NotificationOpening) -> Void
@@ -590,11 +598,12 @@ public final class CatchUpModel {
                 return completion(.notThere)
             }
             if case .success(let text)? = letter, epoch == self.letterEpoch { self.letters[id] = text }
-            if inList {
-                // In the core but not yet in the list: shown once it is.
-                if self.row(id: id) != nil { self.reveal(id) } else { self.pendingReveal = id; self.reload() }
+            if inList, self.row(id: id) != nil {
+                self.reveal(id)
                 return completion(.inList)
             }
+            // Not in the list (past its length, or its read is still on the
+            // way): shown alone, so the keys never stay on another row.
             self.enterSingle(self.row(id: id) ?? found)
             completion(.single)
         }
@@ -609,7 +618,6 @@ public final class CatchUpModel {
     }
 
     private func enterSingle(_ row: MailRow) {
-        pendingReveal = nil
         close()
         single = row
         open(row.id)
@@ -660,32 +668,52 @@ public final class CatchUpModel {
     // MARK: Banner actions
 
     /// A banner's "Put away" or "Copy <code> and put away", run without the
-    /// panel: the same put-away as ⌫, so Z takes it back. The code is the
-    /// one the banner showed. The message's state is read from the core
-    /// first, so a message handled elsewhere since (and not yet off the
-    /// list) is left alone: a button never acts on a message in another
-    /// state than its banner showed. If it is the selected row of the open
-    /// list, the keys that act on the selection wait as after a sync, since
-    /// the owner did not choose the next row.
-    public func putAwayFromNotification(_ id: Int64, copying code: String?) {
-        if let code { copyText(code) }
+    /// panel. The core puts the message away only if it is in the inbox at
+    /// that instant (`putAwayIfWaiting`), so a button never acts on mail
+    /// handled elsewhere since, even a moment before. When it did, the list
+    /// follows as for ⌫ (toast, take-back entry, the row off the list), and
+    /// the code copied is the one of the row the core put away, copied only
+    /// then; when it did nothing, nothing changes here and the list is read
+    /// again. If it was the selected row of the open list, the keys that act
+    /// on the selection wait as after a sync, since the owner did not choose
+    /// the next row.
+    public func putAwayFromNotification(_ id: Int64, copying: Bool) {
         let core = self.core
-        worker.submit({ Result { try core.row(id: id) } }) { [weak self] result in
+        worker.submit({ Result { try core.putAwayIfWaiting(id: id) } }) { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(let row?) where row.place == .inbox:
+            case .success(let row?):
+                let code = copying ? row.code : nil
+                if let code { self.copyText(code) }
                 let shown = self.row(id: id) ?? self.single.flatMap { $0.id == id ? $0 : nil } ?? row
-                self.putAway(shown, toast: code.map { "Copied \($0) and put away." } ?? "Put away. Search finds it.",
-                             byOwner: false)
+                self.remove(shown, byOwner: false)
+                self.counts.inbox = max(0, self.counts.inbox - 1)
+                self.recordDone(.putAway, row: shown)
+                self.showToast(code.map { "Copied \($0) and put away." } ?? "Put away. Search finds it.", canTakeBack: true)
+                self.statusChanged()
+                self.mailChanged()
                 if self.single?.id == id { self.finishSingle() }
-            case .success(let row):
-                let whereabouts = Self.whereabouts(row?.place)
-                self.showToast(code.map { "Copied \($0). \(whereabouts)" } ?? whereabouts, canTakeBack: false)
+            case .success(nil):
                 self.reload()
             case .failure(let error):
                 self.showToast("Not done: \(Self.describe(error))", canTakeBack: false)
             }
         }
+    }
+
+    /// Tells the core these arrivals were announced (a banner or a summary
+    /// the system accepted), so it stops delivering them again.
+    public func acknowledgeArrivals(_ ids: [Int64]) {
+        guard !ids.isEmpty else { return }
+        let core = self.core
+        worker.submit({ core.acknowledgeArrivals(ids: ids) }) { _ in }
+    }
+
+    /// The store's identity, read on the worker (the store may still be
+    /// opening).
+    public func storeID(_ completion: @escaping @MainActor (String) -> Void) {
+        let core = self.core
+        worker.submit({ core.storeID() }, deliver: completion)
     }
 
     /// Whether each message is still waiting for the owner: on the mat and
@@ -762,6 +790,15 @@ public final class CatchUpModel {
     /// never pushes out an older one before it has gone through). If the
     /// core refuses it, its entry is dropped, the list is read again (which
     /// puts the row back where it really is) and the toast says why.
+    /// A take-back entry for an action the core has already carried out.
+    private func recordDone(_ kind: UndoKind, row: MailRow) {
+        undoTokens += 1
+        let outcome = ActionOutcome()
+        outcome.record(true)
+        undoStack.append(UndoEntry(token: undoTokens, row: row, kind: kind, outcome: outcome))
+        if undoStack.count > Self.undoLimit { undoStack.removeFirst(undoStack.count - Self.undoLimit) }
+    }
+
     private func perform(_ action: MailAction, on row: MailRow, undo kind: UndoKind) {
         undoTokens += 1
         let entry = UndoEntry(token: undoTokens, row: row, kind: kind, outcome: ActionOutcome())
@@ -796,10 +833,7 @@ public final class CatchUpModel {
             select(rows.isEmpty ? nil : rows[min(oldIndex ?? 0, rows.count - 1)].id)
         }
         if let id = openID, index(of: id) == nil, single?.id != id { close() }
-        if let id = pendingReveal, index(of: id) != nil {
-            pendingReveal = nil
-            reveal(id)
-        }
+
         if selectedID != before, selectedID != nil, shownBefore {
             // The sync moved the selection, not the owner (or put one into a
             // list that was empty): hold the keys that act on it until it has

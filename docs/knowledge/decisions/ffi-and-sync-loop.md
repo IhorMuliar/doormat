@@ -52,9 +52,9 @@ sources:
 |---|---|
 | Who the window talks to | `Local`: one SQLite connection of its own behind a mutex only its own callers share. Lists, a message, counts, search and actions. It never touches the network, the runtime or the sync lock[^core] |
 | Who talks to servers | `Syncer`: its own connection (opened on first use), the current-thread tokio runtime and the cached backends, owned by one thread with `&mut self` methods. It is generic over a `Connector` that makes backends, so tests can put a blocking backend behind the real loop[^core] |
-| Where the sync loop lives | `SyncLoop` in doormat-core, one thread named `doormat-sync`, so the iPhone app and the relay reuse it unchanged[^brief]. Once an account has a push stream, a second thread, `doormat-push`, keeps the streams open (see [push and arrivals](/decisions/push-and-arrivals.md)) |
+| Where the sync loop lives | `SyncLoop` in doormat-core, one thread named `doormat-sync`, so the iPhone app and the relay reuse it unchanged[^brief]. A second thread, `doormat-push`, started with the loop, watches the network and keeps the push streams open (see [push and arrivals](/decisions/push-and-arrivals.md)) |
 | When it syncs | A full pass at once (after reconverting stale text), then `interval` (60 s) after each full pass ends, or 5 min while every account's push stream is connected; a pass of one account when its stream connects or reports a change; `sync_now` for a full pass now (it also makes push streams check their connections); after a local action, `flush_soon` sends only the queued actions, with no pull behind them |
-| New mail | After every pass, `arrived` with what it stored as new mail and is still unseen in the inbox, newest first, in one call after `changed` (rules in [push and arrivals](/decisions/push-and-arrivals.md)) |
+| New mail | After every pass, `arrived` with the arrivals still worth a notification and not acknowledged, newest first, in one call after `changed`, again after each pass until `acknowledgeArrivals(ids:)` (rules in [push and arrivals](/decisions/push-and-arrivals.md)) |
 | How it waits | A condition variable with a deadline. No polling and no timer thread. While another process holds the sync lock, it retries every second and reports busy. Push news sets flags under the same mutex and signals it |
 | Errors | Shown in `SyncState.error` as a short caption (see State below), with the full reason on standard error; each account's caption is kept as of its latest pass, full or push-asked. The next timed pass waits the interval doubled per failed full pass in a row, up to 15 min; a wake still runs at once, and a failed push-asked pass is followed by a full pass 2 s later. A reconvert that fails does not stop the pass from pushing. Nothing ends the thread except `stop` |
 | Stopping | `stop` cancels the network wait in progress (a `Cancel` raced against every engine step and checked between reconvert batches) and joins the thread. Dropping a step mid-await is safe because the engine holds no transaction across an await |
@@ -121,8 +121,10 @@ Sendable`. Records are `Equatable, Hashable, Sendable` but not
 constructors are `MailCore.open(path:)` and
 `MailCore.openWithKeychain(path:keychain:)`; the second takes a test
 keychain file. `MailCore.row(id:)` reads one row again (nil once the
-message is gone) and `MailRow.code` carries the one-time code found at
-sync.[^ffi]
+message is gone), `putAwayIfWaiting(id:)` puts a message away only if it
+is still in the inbox, `acknowledgeArrivals(ids:)` ends an arrival's
+delivery, `storeId()` names the store, and `MailRow.code` carries the
+one-time code found at sync.[^ffi]
 
 ## Measurements
 
@@ -148,8 +150,8 @@ one the converter review found.[^measured][^converter]
 
 ## What this gives up
 
-The app holds two SQLite connections and one extra thread, two while push
-runs. A local action
+The app holds two SQLite connections and two extra threads (the sync
+loop's and the push thread). A local action
 can still wait behind one sync transaction, about 50 ms at worst when the
 largest message is being indexed. A first sync makes eight times as many
 page round trips as it would with 200-message pages. `catchUp` spends most of its time copying records into Swift,

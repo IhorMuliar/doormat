@@ -954,26 +954,26 @@ fn coalesced_moves_end_as_the_moves_one_by_one() {
     assert_eq!(queue(&s), [Action::Restore]);
 }
 
-/// Stores messages first seen by a sync and records each as an arrival,
-/// in one batch, as the engine does for new mail.
+/// Stores messages in one sync batch; each one stored for the first time
+/// is recorded as an arrival by the store itself.
 fn arrive(s: &mut Store, a: AccountId, messages: &[FetchedMessage]) {
     let mut batch = s.begin_sync(a).unwrap();
     for m in messages {
-        let up = batch.upsert(m, &Body { code: Some("4821"), ..Body::text("x") }).unwrap();
-        if up.created {
-            batch.note_arrival(&m.remote_id, m.received_at).unwrap();
-        }
+        batch.upsert(m, &Body { code: Some("4821"), ..Body::text("x") }).unwrap();
     }
     batch.commit().unwrap();
 }
 
 /// Only unseen inbox mail with nothing done to it, received since the
-/// cutoff, is announced; newest first; every arrival is decided once and
-/// for all; a message removed and stored again is never announced twice.
+/// cutoff, is delivered; newest first; the same rows come again until
+/// acknowledged; a row no longer worth a notification is dropped for good;
+/// a message removed and stored again is never recorded twice.
 #[test]
-fn arrivals_are_announced_once_and_only_when_still_new() {
+fn arrivals_are_delivered_until_acknowledged_and_while_still_worth_it() {
     let (mut s, a) = setup();
-    let now = 1_800_000_000;
+    // Arrivals are recorded with the real clock.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let (cutoff, forget) = (now - 12 * 3600, now - 36 * 3600);
     let mut seen = msg("seen", now - 10, "in", "read elsewhere");
     seen.seen = true;
     arrive(
@@ -985,67 +985,76 @@ fn arrivals_are_announced_once_and_only_when_still_new() {
             msg("new2", now - 30, "in", "second"),
             msg("junk", now - 20, "junk", "spam"),
             seen,
-            msg("acted", now - 5, "in", "put away here"),
-            msg("both", now - 4, "in", "in junk too"),
+            msg("acted", now - 5, "in", "flagged here"),
         ],
     );
-    // In the inbox and in Junk: Junk wins, never announced.
-    let mut both = msg("both", now - 4, "in", "in junk too");
-    both.mailbox_ids.push("junk".into());
-    s.upsert_message(a, &both, "x", None).unwrap();
     let acted = s.find_message(a, "acted").unwrap().unwrap();
     s.apply_action(acted, &Action::SetFlagged(true)).unwrap();
-    assert_eq!(s.pending_arrivals().unwrap(), 7);
+    assert_eq!(s.waiting_arrivals().unwrap(), 6);
 
-    let got = s.take_arrivals(now - 12 * 3600, now - 36 * 3600).unwrap();
-    assert_eq!(subjects(&got), ["second", "first"], "newest first, the rest passed over");
+    let got = s.deliverable_arrivals(cutoff, forget).unwrap();
+    assert_eq!(subjects(&got), ["second", "first"], "newest first");
     assert_eq!(got[0].code.as_deref(), Some("4821"));
-    assert_eq!(s.pending_arrivals().unwrap(), 0);
-    assert!(s.take_arrivals(now - 12 * 3600, now - 36 * 3600).unwrap().is_empty());
+    assert_eq!(s.waiting_arrivals().unwrap(), 2, "the rest dropped, these two still waiting");
+    assert_eq!(subjects(&s.deliverable_arrivals(cutoff, forget).unwrap()), ["second", "first"], "delivered again");
 
-    // Marked unseen again, or removed and listed again by a relisting:
-    // still never announced a second time.
+    // Acknowledged: never again.
     let first = s.find_message(a, "new1").unwrap().unwrap();
+    assert_eq!(s.acknowledge_arrivals(&[first, MessageId(999)]).unwrap(), 1);
+    assert_eq!(subjects(&s.deliverable_arrivals(cutoff, forget).unwrap()), ["second"]);
+
+    // Read on another device, then unread again: dropped for good.
+    let mut second = msg("new2", now - 30, "in", "second");
+    second.seen = true;
+    s.upsert_message(a, &second, "x", None).unwrap();
+    assert!(s.deliverable_arrivals(cutoff, forget).unwrap().is_empty());
+    second.seen = false;
+    s.upsert_message(a, &second, "x", None).unwrap();
+    assert!(s.deliverable_arrivals(cutoff, forget).unwrap().is_empty());
+
+    // Removed and stored again (a relisting, a verify): not recorded again.
     let mut batch = s.begin_sync(a).unwrap();
-    batch.remove(&["new1".to_owned(), "seen".to_owned()]).unwrap();
+    batch.remove(&["new1".to_owned()]).unwrap();
     batch.commit().unwrap();
-    let mut again = msg("seen", now - 10, "in", "read elsewhere");
-    again.seen = false;
-    arrive(&mut s, a, &[msg("new1", now - 60, "in", "first"), again, msg("new3", now, "in", "third")]);
+    arrive(&mut s, a, &[msg("new1", now - 60, "in", "first"), msg("new3", now, "in", "third")]);
     assert_ne!(s.find_message(a, "new1").unwrap().unwrap(), first, "stored anew");
-    assert_eq!(subjects(&s.take_arrivals(now - 12 * 3600, now - 36 * 3600).unwrap()), ["third"]);
+    assert_eq!(subjects(&s.deliverable_arrivals(cutoff, forget).unwrap()), ["third"]);
 
-    // Decided arrivals are forgotten once too old to matter.
-    let kept: i64 = s.connection().query_row("SELECT count(*) FROM arrivals", [], |r| r.get(0)).unwrap();
-    s.take_arrivals(now, now + 1).unwrap();
-    let left: i64 = s.connection().query_row("SELECT count(*) FROM arrivals", [], |r| r.get(0)).unwrap();
-    assert_eq!((kept, left), (8, 0));
-}
-
-/// The caught-up mark: set by a page that reached the end of the feed,
-/// cleared by a relisting, set again when it finishes; removing an account
-/// removes its arrivals.
-#[test]
-fn caught_up_follows_the_feed_and_relistings() {
-    let (mut s, a) = setup();
-    assert!(!s.account(a).unwrap().unwrap().caught_up, "a new account has not synced");
-    let mut batch = s.begin_sync(a).unwrap();
-    batch.set_cursor(Some(&Cursor("c1".into()))).unwrap();
-    batch.set_caught_up().unwrap();
-    batch.commit().unwrap();
-    assert!(s.account(a).unwrap().unwrap().caught_up);
-    s.begin_relist(a).unwrap();
-    let acc = s.account(a).unwrap().unwrap();
-    assert!(acc.relisting && !acc.caught_up);
-    let mut batch = s.begin_sync(a).unwrap();
-    batch.finish_relist().unwrap();
-    batch.commit().unwrap();
-    assert!(s.account(a).unwrap().unwrap().caught_up);
-
-    arrive(&mut s, a, &[msg("r1", 1, "in", "x")]);
-    s.remove_account(a).unwrap();
+    // Pruned by when they were recorded, whatever the mail's dates.
+    let far = i64::MAX / 2;
+    s.deliverable_arrivals(cutoff, far).unwrap();
     let left: i64 = s.connection().query_row("SELECT count(*) FROM arrivals", [], |r| r.get(0)).unwrap();
     assert_eq!(left, 0);
+}
+
+/// A banner's put-away acts only on mail in the inbox, deciding and writing
+/// at once, and hands back the row as it was.
+#[test]
+fn put_away_if_in_inbox_checks_and_writes_together() {
+    let (mut s, a) = setup();
+    arrive(&mut s, a, &[msg("r1", 10, "in", "Sign in"), msg("j1", 11, "junk", "spam")]);
+    let r1 = s.find_message(a, "r1").unwrap().unwrap();
+    let before = s.put_away_if_in_inbox(r1).unwrap().unwrap();
+    assert_eq!((before.role, before.code.as_deref()), (Some(Role::Inbox), Some("4821")));
+    assert_eq!(s.row(r1).unwrap().unwrap().role, Some(Role::Archive));
+    assert_eq!(s.pending_operations().unwrap().len(), 1, "queued like any put-away");
+    assert!(s.put_away_if_in_inbox(r1).unwrap().is_none(), "not in the inbox any more");
+    let j1 = s.find_message(a, "j1").unwrap().unwrap();
+    assert!(s.put_away_if_in_inbox(j1).unwrap().is_none());
+    assert_eq!(s.row(j1).unwrap().unwrap().role, Some(Role::Junk), "untouched");
+    assert!(s.put_away_if_in_inbox(MessageId(999)).unwrap().is_none());
+    assert_eq!(s.pending_operations().unwrap().len(), 1);
+}
+
+/// Every store has its own identity, kept across opens.
+#[test]
+fn a_store_keeps_its_own_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (p1, p2) = (dir.path().join("a.db"), dir.path().join("b.db"));
+    let id = Store::open(&p1).unwrap().store_id().unwrap();
+    assert_eq!(id.len(), 32);
+    assert_eq!(Store::open(&p1).unwrap().store_id().unwrap(), id);
+    assert_ne!(Store::open(&p2).unwrap().store_id().unwrap(), id);
 }
 
 /// One row by id, with its code; `None` once the message is gone.

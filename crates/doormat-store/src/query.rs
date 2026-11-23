@@ -236,21 +236,39 @@ fn bound(before: Option<ListPosition>) -> (i64, i64) {
     before.map_or((i64::MAX, i64::MAX), |p| (p.received_at, p.id))
 }
 
-/// The rows of recorded arrivals that may be announced as of now (see
-/// `Store::take_arrivals`), newest first, inside the caller's transaction.
+/// The condition under which the message `m` is worth a notification now:
+/// in the inbox (so not junk), unseen, nothing queued for it here, and
+/// received at or after `?1`.
+pub(crate) fn worth_announcing() -> String {
+    format!(
+        "m.role = {} AND m.seen = 0 AND m.received_at >= ?1
+         AND NOT EXISTS (SELECT 1 FROM pending_ops p
+                         WHERE p.account_id = m.account_id AND p.remote_id = m.remote_id)",
+        RoleRank::INBOX
+    )
+}
+
+/// The rows of waiting arrivals worth a notification as of now (see
+/// `Store::deliverable_arrivals`), newest first, inside the caller's
+/// transaction.
 pub(crate) fn announceable(conn: &Connection, not_before: Timestamp) -> Result<Vec<MessageRow>> {
     let sql = format!(
         "SELECT {ROW_COLUMNS} FROM arrivals a
          JOIN messages m ON m.account_id = a.account_id AND m.remote_id = a.remote_id
-         WHERE a.state = 0 AND m.role = {} AND m.seen = 0 AND m.received_at >= ?1
-           AND NOT EXISTS (SELECT 1 FROM pending_ops p
-                           WHERE p.account_id = m.account_id AND p.remote_id = m.remote_id)
+         WHERE a.state = 0 AND {}
          ORDER BY m.received_at DESC, m.id DESC",
-        RoleRank::INBOX
+        worth_announcing()
     );
     let mut stmt = conn.prepare_cached(&sql)?;
     let rows = stmt.query_map([not_before], message_row)?;
     rows.map(|r| finish(r?)).collect()
+}
+
+/// One message's list row inside the caller's transaction.
+pub(crate) fn row_in(conn: &Connection, id: MessageId) -> Result<Option<MessageRow>> {
+    let sql = format!("SELECT {ROW_COLUMNS} FROM messages m WHERE m.id = ?1");
+    let row = conn.prepare_cached(&sql)?.query_row([id.0], message_row).optional()?;
+    row.map(finish).transpose()
 }
 
 impl Store {
@@ -258,9 +276,7 @@ impl Store {
     /// what a notification shows, read again to act on it or to withdraw
     /// it once the message was dealt with elsewhere.
     pub fn row(&self, id: MessageId) -> Result<Option<MessageRow>> {
-        let sql = format!("SELECT {ROW_COLUMNS} FROM messages m WHERE m.id = ?1");
-        let row = self.conn.prepare_cached(&sql)?.query_row([id.0], message_row).optional()?;
-        row.map(finish).transpose()
+        row_in(&self.conn, id)
     }
 
     /// Up to `limit` rows of a list, newest first, starting after `before`

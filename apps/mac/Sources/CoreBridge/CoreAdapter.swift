@@ -63,6 +63,20 @@ public final class CoreAdapter: DoormatKit.MailCore {
         try call { try $0.row(id: id).map(Convert.row) }
     }
 
+    public func putAwayIfWaiting(id: Int64) throws -> DoormatKit.MailRow? {
+        try call { try $0.putAwayIfWaiting(id: id).map(Convert.row) }
+    }
+
+    /// Nothing if the store is not open; the arrivals then come again.
+    public func acknowledgeArrivals(ids: [Int64]) {
+        (try? core())?.acknowledgeArrivals(ids: ids)
+    }
+
+    /// Empty when the store cannot be opened: no notification belongs to it.
+    public func storeID() -> String {
+        (try? core())?.storeId() ?? ""
+    }
+
     public func apply(_ action: DoormatKit.MailAction, to ids: [Int64]) throws {
         try call { try $0.apply(action: Convert.action(action), ids: ids) }
     }

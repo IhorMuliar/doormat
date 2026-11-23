@@ -172,12 +172,6 @@ pub struct Account {
     pub cursor: Option<Cursor>,
     /// A full relisting is in progress (see [`Store::begin_relist`]).
     pub relisting: bool,
-    /// The change feed has been followed to its end since the account was
-    /// added or last relisted ([`SyncBatch::set_caught_up`]): messages
-    /// stored for the first time from now on are new mail, to announce.
-    /// False through the first full sync and a relisting, which bring old
-    /// mail.
-    pub caught_up: bool,
 }
 
 /// One message in full, as shown when it is opened.
@@ -268,6 +262,7 @@ impl Store {
         conn.busy_handler(Some(wait_for_lock))?;
         schema::migrate(&mut conn)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        ensure_identity(&conn)?;
         Ok(Store {
             conn,
             longest_write: Cell::new(Duration::ZERO),
@@ -351,7 +346,7 @@ impl Store {
     /// Every account, in the order they were added.
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, kind, address, server_url, cursor, relisting, caught_up FROM accounts ORDER BY id",
+            "SELECT id, kind, address, server_url, cursor, relisting FROM accounts ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -361,12 +356,11 @@ impl Store {
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, bool>(5)?,
-                r.get::<_, bool>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, kind, address, server_url, cursor, relisting, caught_up) = row?;
+            let (id, kind, address, server_url, cursor, relisting) = row?;
             out.push(Account {
                 id: AccountId(id),
                 kind: AccountKind::parse(&kind)
@@ -375,7 +369,6 @@ impl Store {
                 server_url,
                 cursor: cursor.map(Cursor),
                 relisting,
-                caught_up,
             });
         }
         Ok(out)
@@ -456,15 +449,14 @@ impl Store {
     /// Starts a full relisting of an account whose change cursor has
     /// expired: clears the cursor (so the next `changes` lists everything),
     /// forgets any earlier relisting's marks and sets
-    /// [`Account::relisting`] (and clears [`Account::caught_up`]: what
-    /// the listing brings is not new mail), in one transaction. The sync then marks every
+    /// [`Account::relisting`], in one transaction. The sync then marks every
     /// listed id with [`SyncBatch::mark_listed`] and, once the listing and
     /// its catch-up are done, removes what [`Store::relist_unseen`] names
     /// and calls [`SyncBatch::finish_relist`]. All of it survives a crash.
     pub fn begin_relist(&mut self, account: AccountId) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let n = tx.execute(
-            "UPDATE accounts SET cursor = NULL, relisting = 1, caught_up = 0 WHERE id = ?1",
+            "UPDATE accounts SET cursor = NULL, relisting = 1 WHERE id = ?1",
             [account.0],
         )?;
         if n == 0 {
@@ -666,46 +658,74 @@ impl Store {
         Ok(())
     }
 
-    /// New mail to announce now, newest first, marking every recorded
-    /// arrival as decided, all in one short write transaction. An arrival
-    /// (see [`SyncBatch::note_arrival`]) is announced if, as of now, its
-    /// message is in the inbox (and so not junk), unseen, has no local
-    /// action queued (the owner already did something with it) and was
-    /// received at or after `not_before`. Every other one is passed over,
-    /// for good: a later change never brings it back. Decided arrivals
-    /// received before `forget_before` are deleted; they could not be
-    /// announced again anyway.
-    pub fn take_arrivals(&mut self, not_before: Timestamp, forget_before: Timestamp) -> Result<Vec<MessageRow>> {
+    /// New mail worth a notification now, newest first: the waiting
+    /// arrivals whose message is in the inbox (and so not junk), unseen,
+    /// has no local action queued and was received at or after
+    /// `not_before`. Nothing is consumed: the same rows come back on every
+    /// call until [`acknowledge_arrivals`](Store::acknowledge_arrivals)
+    /// takes them, so a crash, a quit or a refused banner loses nothing.
+    /// A waiting arrival that is no longer worth a notification is dropped
+    /// for good (a later change never brings it back), and every arrival
+    /// recorded before `forget_before` is deleted. One short write
+    /// transaction.
+    ///
+    /// An arrival is recorded the first time a message is stored
+    /// ([`SyncBatch::upsert`]), by any kind of pass, once per remote id:
+    /// old mail is kept out by being seen or older than `not_before`.
+    pub fn deliverable_arrivals(&mut self, not_before: Timestamp, forget_before: Timestamp) -> Result<Vec<MessageRow>> {
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let started = Instant::now();
-        let mut rows = Vec::new();
-        let pending: i64 = tx
-            .prepare_cached("SELECT count(*) FROM arrivals WHERE state = 0")?
-            .query_row([], |r| r.get(0))?;
-        if pending > 0 {
-            rows = query::announceable(&tx, not_before)?;
-            let mut mark = tx.prepare_cached(
-                "UPDATE arrivals SET state = 1
-                 WHERE state = 0 AND (account_id, remote_id) = (SELECT account_id, remote_id FROM messages WHERE id = ?1)",
-            )?;
-            for r in &rows {
-                mark.execute([r.id.0])?;
-            }
-            tx.execute("UPDATE arrivals SET state = 2 WHERE state = 0", [])?;
-        }
-        tx.prepare_cached("DELETE FROM arrivals WHERE state != 0 AND received_at < ?1")?
+        tx.prepare_cached("DELETE FROM arrivals WHERE recorded_at < ?1")?
             .execute([forget_before])?;
+        tx.prepare_cached(&format!(
+            "UPDATE arrivals SET state = 2 WHERE state = 0 AND NOT EXISTS (
+                 SELECT 1 FROM messages m
+                 WHERE m.account_id = arrivals.account_id AND m.remote_id = arrivals.remote_id AND {})",
+            query::worth_announcing()
+        ))?
+        .execute([not_before])?;
+        let rows = query::announceable(&tx, not_before)?;
         tx.commit()?;
         note_write(&self.longest_write, started);
         Ok(rows)
     }
 
-    /// Arrivals recorded and not decided yet, for tests and diagnostics.
-    pub fn pending_arrivals(&self) -> Result<u64> {
+    /// The app showed these messages' notifications (or a summary of
+    /// them): they are never delivered again. Ids of messages that are
+    /// gone, or not waiting, are ignored. Returns how many it took.
+    pub fn acknowledge_arrivals(&mut self, messages: &[MessageId]) -> Result<usize> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let started = Instant::now();
+        let mut n = 0;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE arrivals SET state = 1 WHERE state = 0
+                 AND (account_id, remote_id) = (SELECT account_id, remote_id FROM messages WHERE id = ?1)",
+            )?;
+            for m in messages {
+                n += stmt.execute([m.0])?;
+            }
+        }
+        tx.commit()?;
+        note_write(&self.longest_write, started);
+        Ok(n)
+    }
+
+    /// Arrivals waiting to be announced, for tests and diagnostics.
+    pub fn waiting_arrivals(&self) -> Result<u64> {
         let n: i64 = self
             .conn
             .query_row("SELECT count(*) FROM arrivals WHERE state = 0", [], |r| r.get(0))?;
         Ok(n.max(0) as u64)
+    }
+
+    /// This store's identity: random, made when the store was first opened
+    /// by this version or later, and kept in its settings. A notification
+    /// carries it, so one left over from another store (a reset, another
+    /// database) never acts on this one.
+    pub fn store_id(&self) -> Result<String> {
+        self.setting("store_id")?
+            .ok_or_else(|| StoreError::Corrupt("the store has no identity".into()))
     }
 
     /// The local id of a message by its remote id, e.g. to open the message
@@ -718,6 +738,38 @@ impl Store {
             .optional()?
             .map(MessageId))
     }
+}
+
+/// Gives the store its identity (see [`Store::store_id`]) if it has none.
+/// Read first, so opening an established store writes nothing; two
+/// processes creating it at once keep the first.
+fn ensure_identity(conn: &Connection) -> Result<()> {
+    let have = conn
+        .prepare_cached("SELECT 1 FROM settings WHERE key = 'store_id'")?
+        .exists([])?;
+    if !have {
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES ('store_id', ?1)",
+            [random_id()],
+        )?;
+    }
+    Ok(())
+}
+
+/// 128 random bits as 32 hex digits, from the system's random source
+/// (with the clock and process id mixed in should it be unreadable).
+fn random_id() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    if std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_err() {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mixed = t ^ (u128::from(std::process::id()) << 64) ^ (&bytes as *const _ as usize as u128);
+        bytes = mixed.to_le_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Keeps the longer of `started.elapsed()` and what `longest` holds.

@@ -1,6 +1,8 @@
 //! `doormat watch`: the app's sync loop in the terminal, printing what its
-//! push streams report and what each resulting pass announced, with
-//! timestamps, until interrupted (or for `--for` seconds). It is how push
+//! push streams report and what each resulting pass would announce, with
+//! timestamps, until interrupted (or for `--for` seconds). It never
+//! acknowledges what it prints, so it cannot take an announcement from the
+//! app: the app is shown the same mail when it next syncs. It is how push
 //! is checked against a real server: the same loop, streams and rules the
 //! app runs, with the app's observer replaced by lines on standard output.
 
@@ -31,6 +33,9 @@ struct Printer {
     /// Whether the last state printed was busy, so each pass prints once
     /// as it starts and once as it ends.
     busy: Mutex<bool>,
+    /// Messages already printed as new: the loop delivers them again after
+    /// every pass until the app acknowledges them, which this never does.
+    shown: Mutex<std::collections::HashSet<i64>>,
 }
 
 impl Printer {
@@ -69,9 +74,15 @@ impl SyncObserver for Printer {
 
     fn arrived(&self, mail: &[Arrival]) {
         let at = SystemTime::now();
+        let mut shown = self.shown.lock().unwrap_or_else(|e| e.into_inner());
+        let mail: Vec<&Arrival> = mail.iter().filter(|a| shown.insert(a.summary.id)).collect();
+        drop(shown);
+        if mail.is_empty() {
+            return;
+        }
         let noun = if mail.len() == 1 { "message" } else { "messages" };
         self.say(at, "new", &format!("{} {noun}, newest first", mail.len()));
-        for a in mail {
+        for a in &mail {
             let m = &a.summary;
             let code = m.code.as_deref().map(|c| format!("  code {c}")).unwrap_or_default();
             self.say(
@@ -97,7 +108,8 @@ impl SyncObserver for Printer {
                 format!("lost: {}; retrying in {:.1} s", out::line(reason), retry_in.as_secs_f64())
             }
             PushNoticeKind::GaveUp { reason } => format!("gave up: {}", out::line(reason)),
-            PushNoticeKind::Kicked => "network changed: checking connections".to_owned(),
+            PushNoticeKind::Kicked => "sync asked for: checking connections".to_owned(),
+            PushNoticeKind::NetworkChanged => "network changed: checking connections".to_owned(),
         };
         self.say(notice.at, "push", &format!("{who}: {what}"));
     }
@@ -116,6 +128,7 @@ pub fn watch(
     let printer = Arc::new(Printer {
         addresses,
         busy: Mutex::new(false),
+        shown: Mutex::default(),
     });
     let syncer = Syncer::new(&local, secrets, SyncOptions::default());
     let options = LoopOptions {

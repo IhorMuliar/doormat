@@ -260,14 +260,16 @@ pub trait MailObserver: Send + Sync {
     fn changed(&self);
     /// The sync went busy, idle, or its error changed.
     fn state(&self, state: SyncState);
-    /// New mail to notify about, newest first: everything one pass
-    /// brought, in one call (after that pass's `changed`), so many at once
-    /// (the morning after a night asleep) can be one summary instead of a
-    /// banner each. Each message comes at most once, ever, across
-    /// restarts, relistings and verifies. Only mail in the inbox, unseen,
-    /// not acted on in this app and received in the last 12 hours; never
-    /// during an account's first full sync or a relisting. Read a row
-    /// again with `MailCore.row(id:)` before acting on its banner.
+    /// New mail worth a notification, newest first, all of it in one call
+    /// after a pass's `changed`, so many at once (the morning after a night
+    /// asleep, a first sync) can be one summary instead of a banner each.
+    /// A row is mail in the inbox, unseen, with nothing done to it in this
+    /// app, received in the last 12 hours, and not yet acknowledged. The
+    /// same rows come again after later passes until
+    /// `MailCore.acknowledgeArrivals(ids:)` takes them (de-duplicate by
+    /// id), and stop coming once they no longer qualify (read, moved,
+    /// acted on, too old). Each message can arrive once per store, ever:
+    /// the first time it is stored. Never called with nothing.
     fn arrived(&self, rows: Vec<MailRow>);
 }
 
@@ -450,6 +452,39 @@ impl MailCore {
     /// no network.
     pub fn row(&self, id: i64) -> Result<Option<MailRow>, MailError> {
         Ok(self.local.row(id)?.map(|(summary, address)| row(summary, address)))
+    }
+
+    /// The system accepted these messages' banners (or the app showed a
+    /// summary of them on purpose): `arrived` delivers them no more. Ids of
+    /// messages that are gone or were not waiting are ignored. A write
+    /// that fails is logged; the rows then simply come again.
+    pub fn acknowledge_arrivals(&self, ids: Vec<i64>) {
+        if let Err(e) = self.local.acknowledge_arrivals(&ids) {
+            eprintln!("doormat: acknowledging arrivals: {e}");
+        }
+    }
+
+    /// A banner's put-away: if the message is in the inbox right now it is
+    /// put away (queued for the server like any put-away, and the sync
+    /// thread woken) and its row as it was just before is returned, to copy
+    /// the code from; otherwise nothing changes and it returns `nil`. The
+    /// check and the write are one transaction, so a move made meanwhile is
+    /// never overwritten.
+    pub fn put_away_if_waiting(&self, id: i64) -> Result<Option<MailRow>, MailError> {
+        let before = self.local.put_away_if_waiting(id)?;
+        if before.is_some()
+            && let Some(running) = self.running()
+        {
+            running.flush_soon();
+        }
+        Ok(before.map(|(summary, address)| row(summary, address)))
+    }
+
+    /// This store's identity: random, made with the store and kept in it.
+    /// Put it in every notification, and ignore a notification whose
+    /// identity differs (left over from another store).
+    pub fn store_id(&self) -> String {
+        self.local.store_id().to_owned()
     }
 
     /// Applies `action` to every message in `ids` locally and queues it for

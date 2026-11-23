@@ -49,4 +49,4 @@ pub use reconvert::ReconvertReport;
 pub use secrets::{KeychainSecrets, MemorySecrets, Secret, SecretError, SecretStore};
 pub use sync_loop::{LoopOptions, NO_ACCOUNT, SyncLoop, SyncObserver, SyncState, SyncWaker, caption, unsent};
 pub use push::{NETWORK_CHANGE, PushNotice, PushNoticeKind, PushStatus};
-pub use syncer::{ANNOUNCE_WINDOW, Cancel, Connector, JmapConnector, Syncer, error_kind, sync_lock_path};
+pub use syncer::{ANNOUNCE_WINDOW, ARRIVAL_MEMORY, Cancel, Connector, JmapConnector, Syncer, error_kind, sync_lock_path};

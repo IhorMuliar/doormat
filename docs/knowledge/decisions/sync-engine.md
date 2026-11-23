@@ -40,8 +40,8 @@ sources:
 | `NotFound` for an action | The message is fetched by id; if nothing comes back it is removed locally with its queued actions |
 | Expired cursor | Relist from scratch, recording listed ids with each page; then remove only what the server, asked by id, no longer returns, and never a message with a queued action. A failed confirmation is kept and retried, not counted as checked |
 | Safety net | A separate verify pass refreshes mailboxes, diffs a full id listing with the store and repairs both ways without touching the stored cursor |
-| New mail | A message the pull (or the retry of an unfetched one) stores for the first time, once the account has followed its feed to the end (`accounts.caught_up`, cleared by a relisting), is recorded in `arrivals` in the same transaction as its page; the page that reaches the end sets `caught_up`. The first sync, a relisting and a verify record none. Announcing reads that table (see [push and arrivals](/decisions/push-and-arrivals.md)) |
-| The code on the row | `doormat_text::find_code(subject, text)` runs when a message is converted, at sync and at reconvert, into `messages.code`; a reconvert also finds it again in the stored text of messages without originals. Schema version 5 adds the column and forgets the converter version, so the next reconvert fills it in |
+| New mail | Every message the store holds for the first time, whatever step stores it, is recorded in `arrivals` in the same transaction (`SyncBatch::upsert`). The engine does not decide what is new; announcing reads that table (see [push and arrivals](/decisions/push-and-arrivals.md)) |
+| The code on the row | `doormat_text::find_code(subject, text)` runs when a message is converted, at sync and at reconvert, into `messages.code`; a reconvert also finds it again in the stored text of messages without originals. Schema version 5 adds the column and forgets the converter version, so the next reconvert fills it in. A pass that leaves messages unfetched is followed by another within seconds (see [push and arrivals](/decisions/push-and-arrivals.md)) |
 
 ## Why
 

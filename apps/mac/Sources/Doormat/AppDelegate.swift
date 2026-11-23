@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKey: HotKey?
     private var bench: Bench?
     private var reportedReady = false
+    private var wakeObserver: (any NSObjectProtocol)?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         LaunchMarks.mark("willFinish")
@@ -87,13 +88,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         announcer.start()
         let hotKey = HotKey { [weak panel] time in panel?.toggleFromHotKey(eventTime: time) }
         status.onClick = { [weak panel] time in panel?.toggleFromStatusItem(eventTime: time) }
-        status.onCheckNow = { core.syncNow() }
-        // With no account yet, opening the panel looks for one at once, so
-        // an account just added in the terminal shows without waiting for
-        // the next timed pass.
+        status.onCheckNow = { [weak model] in model?.checkNow() }
+        // Every show asks for a pass (which also reconnects the push
+        // streams), so the list is fresh and an account just added in the
+        // terminal shows at once.
         panel.onShow = { [weak model, weak announcer] in
-            if model?.needsAccount == true { core.syncNow() }
+            model?.checkNow()
             announcer?.refreshPermission()
+        }
+        // A wake on the same network may bring no network-change event, so
+        // the core's push streams could stay dead until the next timed pass.
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak model] _ in
+            MainActor.assumeIsolated { model?.checkNow() }
         }
         panel.anchor = { [weak status] in status?.buttonFrame }
         // A bench or a test build registers a combination nobody types

@@ -30,6 +30,10 @@ struct CatchUpModelTests {
         model = CatchUpModel(core: core, worker: worker, toastDuration: .seconds(3600), now: { clock.now })
         model.start()
         worker.drain()
+        // The fake reports its first state from its own queue: let it land
+        // now, not in the middle of a test that counts the worker's jobs.
+        core.settle()
+        worker.drain()
     }
 
     private var ids: [Int64] { model.rows.map(\.id) }

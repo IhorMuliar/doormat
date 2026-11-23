@@ -35,7 +35,7 @@ pub(crate) const PREFIX: &str = "1 2 3";
 pub(crate) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// The migrations, in order. Never edit one that has shipped; append.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
 
 /// Version 1. (Its accounts and message details gained columns in version
 /// 2.)
@@ -311,6 +311,30 @@ CREATE INDEX arrivals_pending ON arrivals(account_id) WHERE state = 0;
 DELETE FROM settings WHERE key = 'converter_version';
 "#;
 
+/// Version 6: arrivals are recorded whenever a message is first stored,
+/// and announced in two phases.
+///
+/// - `arrivals.recorded_at`: when the row was written. Rows are pruned by
+///   it, so neither mail dated in the future nor a store synced only by
+///   the CLI (which never announces) makes the table grow.
+/// - `arrivals.state` now means: 0 waiting to be announced (delivered on
+///   every pass while it is still worth a notification), 1 acknowledged by
+///   the app (its banner was shown), 2 dropped (no longer worth one).
+///   Version 5's 1 (announced) and 2 (passed over) keep their place.
+/// - Every message already stored gets a dropped row, so nothing stored
+///   before this version is ever announced, whatever pass it came from
+///   (a first sync interrupted before the upgrade included).
+/// - `accounts.caught_up` is dropped: whether a message is new no longer
+///   depends on the kind of pass that stored it.
+const V6: &str = r#"
+ALTER TABLE arrivals ADD COLUMN recorded_at INTEGER NOT NULL DEFAULT 0;
+UPDATE arrivals SET recorded_at = CAST(strftime('%s', 'now') AS INTEGER);
+UPDATE arrivals SET state = 2 WHERE state = 0;
+INSERT OR IGNORE INTO arrivals (account_id, remote_id, received_at, state, recorded_at)
+    SELECT account_id, remote_id, received_at, 2, CAST(strftime('%s', 'now') AS INTEGER) FROM messages;
+ALTER TABLE accounts DROP COLUMN caught_up;
+"#;
+
 /// Brings the schema up to [`VERSION`].
 ///
 /// Each step runs in an immediate (write-locked) transaction that reads the
@@ -364,13 +388,12 @@ mod tests {
         migrate(&mut conn).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, VERSION);
-        let (cursor, url, relisting, caught_up): (String, Option<String>, i64, i64) = conn
-            .query_row("SELECT cursor, server_url, relisting, caught_up FROM accounts", [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        let (cursor, url, relisting): (String, Option<String>, i64) = conn
+            .query_row("SELECT cursor, server_url, relisting FROM accounts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })
             .unwrap();
         assert_eq!((cursor.as_str(), url, relisting), ("c1", None, 0));
-        assert_eq!(caught_up, 1, "an account that has synced before is caught up");
 
         // The rebuilt table still anchors the cascades, and ids are not reused.
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
@@ -381,6 +404,34 @@ mod tests {
         assert_eq!(left, 0);
         conn.execute("INSERT INTO accounts (kind, address) VALUES ('jmap', 'c@d')", []).unwrap();
         assert_eq!(conn.last_insert_rowid(), 2);
+    }
+
+    /// A version-5 store (its first sync perhaps interrupted, with waiting
+    /// arrivals for mail it listed) announces nothing it already holds
+    /// after the upgrade; mail stored after it is recorded as usual.
+    #[test]
+    fn nothing_stored_before_version_six_is_ever_announced() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for m in &MIGRATIONS[..5] {
+            conn.execute_batch(&m.replace("{TOKENIZE}", TOKENIZE).replace("{PREFIX}", PREFIX)).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 5).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (kind, address, cursor, caught_up) VALUES ('jmap', 'a@b', 'c1', 1);
+             INSERT INTO messages (account_id, remote_id, received_at, seen, flagged, has_attachments,
+                                   subject, preview, fts_hash)
+                 VALUES (1, 'listed', 100, 0, 0, 0, 's', 'p', 0), (1, 'waiting', 100, 0, 0, 0, 's', 'p', 0);
+             INSERT INTO arrivals (account_id, remote_id, received_at, state) VALUES (1, 'waiting', 100, 0);",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let waiting: i64 = conn.query_row("SELECT count(*) FROM arrivals WHERE state = 0", [], |r| r.get(0)).unwrap();
+        let dropped: i64 = conn.query_row("SELECT count(*) FROM arrivals WHERE state = 2", [], |r| r.get(0)).unwrap();
+        assert_eq!((waiting, dropped), (0, 2));
+        let has_column: i64 = conn
+            .query_row("SELECT count(*) FROM pragma_table_info('accounts') WHERE name = 'caught_up'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(has_column, 0, "caught_up is gone");
     }
 
     /// Several processes opening an old file at the same moment: every one

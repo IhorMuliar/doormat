@@ -160,7 +160,7 @@ fn apply_one(tx: &Connection, message: MessageId, action: &Action) -> Result<Ope
     Ok(OperationId(tx.last_insert_rowid()))
 }
 
-fn now() -> Timestamp {
+pub(crate) fn now() -> Timestamp {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as Timestamp)
@@ -201,6 +201,27 @@ impl Store {
         tx.commit()?;
         crate::note_write(&self.longest_write, started);
         Ok(ops)
+    }
+
+    /// Puts the message away (as [`apply_action`](Store::apply_action)
+    /// would) only if it is in the inbox right now, deciding and writing
+    /// in one transaction, so a move made meanwhile (by a sync or another
+    /// device's action) is never overwritten. Returns the row as it was
+    /// just before, or `None` when the message is not in the inbox or not
+    /// stored, and then nothing changes.
+    pub fn put_away_if_in_inbox(&mut self, message: MessageId) -> Result<Option<crate::MessageRow>> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let started = std::time::Instant::now();
+        let Some(row) = crate::query::row_in(&tx, message)? else {
+            return Ok(None);
+        };
+        if row.role != Some(Role::Inbox) {
+            return Ok(None);
+        }
+        apply_one(&tx, message, &Action::Dismiss)?;
+        tx.commit()?;
+        crate::note_write(&self.longest_write, started);
+        Ok(Some(row))
     }
 
     /// The oldest queued action that may be sent at `now` (one whose retry

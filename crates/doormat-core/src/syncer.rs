@@ -32,6 +32,11 @@ use crate::secrets::{Secret, SecretStore};
 /// firing.
 pub const ANNOUNCE_WINDOW: std::time::Duration = std::time::Duration::from_secs(12 * 3600);
 
+/// How long a recorded arrival is kept, counted from when it was recorded:
+/// long enough to outlast [`ANNOUNCE_WINDOW`], after which it could not be
+/// announced anyway, so the table stays small whatever the mail's dates.
+pub const ARRIVAL_MEMORY: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
 /// JMAP listing page size the app uses. A page commits in one transaction
 /// with its cursor, so this bounds how long a sync holds the write lock and
 /// so how long a window action can wait: on 1,500 public messages, 200 per
@@ -546,16 +551,17 @@ impl<C: Connector> Syncer<C> {
         self.backends.get(&AccountId(id)).and_then(|c| c.backend.push())
     }
 
-    /// New mail to announce now, newest first, each with its account's
-    /// address; every recorded arrival is decided by this call, once (see
-    /// `Store::take_arrivals`): announced if its message is still unseen
-    /// in the inbox, untouched here, and received within
-    /// [`ANNOUNCE_WINDOW`]. Needs no sync lock: one short transaction.
-    pub fn take_arrivals(&mut self) -> CoreResult<Vec<Arrival>> {
+    /// New mail worth a notification now, newest first, each with its
+    /// account's address (see `Store::deliverable_arrivals`): waiting
+    /// arrivals whose message is still unseen in the inbox, untouched here,
+    /// and received within [`ANNOUNCE_WINDOW`]. Consumes nothing: the same
+    /// rows come again until acknowledged ([`Local::acknowledge_arrivals`]).
+    /// Needs no sync lock: one short transaction.
+    pub fn deliverable_arrivals(&mut self) -> CoreResult<Vec<Arrival>> {
         let now = (self.options.clock)();
         let window = ANNOUNCE_WINDOW.as_secs() as i64;
         let store = self.store()?;
-        let rows = store.take_arrivals(now - window, now - 2 * window)?;
+        let rows = store.deliverable_arrivals(now - window, now - ARRIVAL_MEMORY.as_secs() as i64)?;
         if rows.is_empty() {
             return Ok(Vec::new());
         }

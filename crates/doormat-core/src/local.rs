@@ -32,6 +32,8 @@ pub struct Local {
     lock_path: PathBuf,
     store: Mutex<Store>,
     window: Arc<WindowMark>,
+    /// The store's identity, read once at open (see `Store::store_id`).
+    store_id: String,
 }
 
 /// What the window last read of the catch-up list: the limit it asked for
@@ -115,11 +117,13 @@ impl Local {
         if store.converter_version()?.is_none() && store.role_counts()?.is_empty() {
             store.set_converter_version(doormat_text::CONVERTER_VERSION)?;
         }
+        let store_id = store.store_id()?;
         Ok(Local {
             path,
             lock_path: sync_lock_path(&canonical),
             store: Mutex::new(store),
             window: Arc::default(),
+            store_id,
         })
     }
 
@@ -271,6 +275,33 @@ impl Local {
             Ok(Some((MessageSummary::from_row(r), address)))
         })?;
         Ok(read)
+    }
+
+    /// The app has shown these messages' notifications (or a summary of
+    /// them): they are not delivered again. Unknown ids are ignored.
+    /// Returns how many were waiting. One short write, no sync lock.
+    pub fn acknowledge_arrivals(&self, ids: &[i64]) -> CoreResult<usize> {
+        let ids: Vec<MessageId> = ids.iter().copied().map(MessageId).collect();
+        Ok(self.store().acknowledge_arrivals(&ids)?)
+    }
+
+    /// Puts the message away only if it is in the inbox right now, deciding
+    /// and writing in one transaction (see `Store::put_away_if_in_inbox`),
+    /// for a notification's button: its row as it was just before, with its
+    /// account's address, or `None` and nothing changed.
+    pub fn put_away_if_waiting(&self, id: i64) -> CoreResult<Option<(MessageSummary, String)>> {
+        let mut store = self.store();
+        let Some(row) = store.put_away_if_in_inbox(MessageId(id))? else {
+            return Ok(None);
+        };
+        let address = store.account(row.account)?.map(|a| a.address).unwrap_or_default();
+        Ok(Some((MessageSummary::from_row(row), address)))
+    }
+
+    /// This store's identity (see `Store::store_id`), read when it was
+    /// opened.
+    pub fn store_id(&self) -> &str {
+        &self.store_id
     }
 
     /// The message's original HTML, when it was stored.

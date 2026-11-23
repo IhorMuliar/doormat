@@ -25,7 +25,9 @@
 //!   platforms the hub hears of network changes itself, through the
 //!   system's `com.apple.system.config.network_change` notification, which
 //!   configd posts whenever the network configuration changes (also on
-//!   wake, when interfaces come back). Elsewhere only `kick` does.
+//!   wake, when interfaces come back). Elsewhere only `kick` does. The
+//!   loop starts the thread at once for this, before any account has a
+//!   stream, and syncs at once on a network change after a failed pass.
 //! - **Stopping**: the thread waits on a notification, so [`PushHub::stop`]
 //!   ends it at once; the runtime is shut down without waiting for blocking
 //!   tasks (a DNS lookup).
@@ -86,9 +88,13 @@ pub enum PushNoticeKind {
     /// a server without push. The account relies on the timer until a
     /// pass gives it a new stream.
     GaveUp { reason: String },
-    /// The network changed, or a sync was asked for: every stream checks
-    /// its connection now. Account 0.
+    /// A sync was asked for: every stream checks its connection now.
+    /// Account 0.
     Kicked,
+    /// The system says the network changed: every stream checks its
+    /// connection now, and a loop whose last pass failed syncs at once.
+    /// Account 0.
+    NetworkChanged,
 }
 
 /// How one account's stream is doing.
@@ -162,8 +168,10 @@ impl PushHub {
         }
     }
 
-    /// Keeps `stream` open for `account`, replacing a stream it had.
-    pub(crate) fn watch(&mut self, account: i64, identity: (String, Option<String>), stream: Box<dyn PushStream>) {
+    /// Starts the thread now, if it is not running: the network watcher
+    /// then works before any account has a stream (launched offline, the
+    /// network coming back still says so). True when it runs.
+    pub(crate) fn start(&mut self) -> bool {
         if self.thread.is_none() {
             let shared = self.shared.clone();
             let news = self.news.clone();
@@ -173,11 +181,16 @@ impl PushHub {
                 .spawn(move || run(shared, news, key))
             {
                 Ok(t) => self.thread = Some(t),
-                Err(e) => {
-                    eprintln!("doormat-sync: cannot start the push thread: {e}");
-                    return;
-                }
+                Err(e) => eprintln!("doormat-sync: cannot start the push thread: {e}"),
             }
+        }
+        self.thread.is_some()
+    }
+
+    /// Keeps `stream` open for `account`, replacing a stream it had.
+    pub(crate) fn watch(&mut self, account: i64, identity: (String, Option<String>), stream: Box<dyn PushStream>) {
+        if !self.start() {
+            return;
         }
         let mut st = lock(&self.shared.state);
         st.entries.insert(
@@ -280,12 +293,12 @@ async fn hub(shared: Arc<HubShared>, news: News, network_key: Option<String>) {
             tasks.insert(id, (task, control));
         }
         if kick {
-            kick_all(&tasks, &news);
+            kick_all(&tasks, &news, PushNoticeKind::Kicked);
         }
         match &network {
             Some(n) => {
                 if let Either::B(()) = race(woken, n.changed()).await {
-                    kick_all(&tasks, &news);
+                    kick_all(&tasks, &news, PushNoticeKind::NetworkChanged);
                 }
             }
             None => woken.await,
@@ -296,14 +309,14 @@ async fn hub(shared: Arc<HubShared>, news: News, network_key: Option<String>) {
     }
 }
 
-fn kick_all(tasks: &HashMap<i64, (tokio::task::JoinHandle<()>, Arc<Control>)>, news: &News) {
+fn kick_all(tasks: &HashMap<i64, (tokio::task::JoinHandle<()>, Arc<Control>)>, news: &News, kind: PushNoticeKind) {
     for (_, control) in tasks.values() {
         control.kick.notify_one();
     }
     news(PushNotice {
         account_id: 0,
         at: SystemTime::now(),
-        kind: PushNoticeKind::Kicked,
+        kind,
     });
 }
 

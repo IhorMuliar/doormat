@@ -51,5 +51,11 @@ build/Doormat.app/Contents/MacOS/Doormat --fake-core   # invented mail, no core
 ```
 
 Keys: ↓/↑ or j/k move, Enter opens in place, ⌫ puts away, ⇧⌫ erases, `i`
-rescues a junk row, Z takes back, Esc hides. Add the account first with
+rescues a junk row, C copies a one-time code, Z takes back, Esc hides.
+
+New mail arrives over a push stream from the server and is announced with a
+banner: one button ("Put away", or "Copy <code> and put away"), and a click
+opens just that letter. The app registers itself to open at login; the
+menu-bar menu has the toggle. `doormat watch` prints push events and what
+each pass would announce. Add the account first with
 `doormat account add`; the window picks it up by itself.

@@ -107,6 +107,17 @@ struct CoreAdapterTests {
         #expect(try adapter().row(id: 99) == nil)
     }
 
+    @Test func nothingIsPutAwayThatIsNotThereAndTheStoreHasAnIdentity() throws {
+        let core = adapter()
+        #expect(try core.putAwayIfWaiting(id: 99) == nil)
+        core.acknowledgeArrivals(ids: [99])
+        let id = core.storeID()
+        #expect(!id.isEmpty)
+        #expect(core.storeID() == id)
+        let broken = CoreAdapter(path: "/dev/null/doormat/doormat.db", keychain: folder.appendingPathComponent("k").path)
+        #expect(broken.storeID() == "")
+    }
+
     @Test func anUnknownMessageIsASentenceNotACrash() {
         let core = adapter()
         #expect(throws: CoreError(message: "That message is no longer there.", unknownMessage: true)) {

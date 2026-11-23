@@ -10,10 +10,17 @@ import Observation
 ///
 /// - **One banner per message**: the sender, the subject, the first line of
 ///   the preview; a one-time code leads the body (`BannerRules.letter`).
-///   Buttons: "Put away", and for a code "Copy <code> and put away" first.
+///   One button: "Copy <code> and put away" for a code, else "Put away".
 /// - **A batch**: one arrivals call with more than
-///   `BannerRules.batchThreshold` messages gets one summary banner, which
-///   opens the list, instead of a banner each.
+///   `BannerRules.batchThreshold` messages not announced yet gets one
+///   summary banner, which opens the list, instead of a banner each.
+/// - **Announced at least once, shown exactly once.** The core delivers an
+///   arrival again on later passes until it is acknowledged, and it is
+///   acknowledged only once the system accepted its banner or the summary
+///   it went into; so a crash, a quit, a refused banner or notifications
+///   being off lose nothing, and mail is announced when permission comes,
+///   while it is still eligible. Mail already in a banner or summary in this
+///   run is never posted again nor counted toward the batch.
 /// - **Always announced**, also while the panel is open on the list, as in
 ///   the prototype (`notify()` shows the banner whatever the view; clicking
 ///   it then selects and opens the row in the list).
@@ -23,9 +30,15 @@ import Observation
 ///   wait (`CatchUpModel.waiting`), and a batch goes when none of its
 ///   messages wait. So no banner is left whose button would act on a message
 ///   in another state than it shows.
-/// - **Buttons run in the background** through the model's put-away path,
-///   the same as ⌫ (so Z takes it back); a click on the banner opens the
+/// - **Buttons run in the background**: the core puts the message away
+///   only if it is still in the inbox at that instant, and the model then
+///   follows as for ⌫ (so Z takes it back); a click on the banner opens the
 ///   letter (`onOpenLetter`) or, for a batch, the list (`onOpenList`).
+/// - **Each response acts once**: a second delivery of the same response, a
+///   second press, or a response to a banner already withdrawn does
+///   nothing. Every notification carries the store's identity; responses
+///   and leftover banners of another store are ignored, and the leftovers
+///   withdrawn at launch.
 ///
 /// Permission is asked at first launch; while notifications are off,
 /// `permission.silent` is true and the panel's caption says so.
@@ -45,9 +58,16 @@ public final class MailAnnouncer {
 
     /// What a banner on screen stands for.
     private enum Tracked: Equatable {
-        /// A message, and the category it was posted with (its buttons).
+        /// A message, and the category it was posted with (its button).
         case letter(Int64, category: String)
         case batch([Int64])
+
+        var messages: [Int64] {
+            switch self {
+            case .letter(let id, _): [id]
+            case .batch(let ids): ids
+            }
+        }
     }
 
     private let model: CatchUpModel
@@ -55,6 +75,14 @@ public final class MailAnnouncer {
     private let clock: @Sendable () -> TimeInterval
     @ObservationIgnored private var tracked: [String: Tracked] = [:]
     @ObservationIgnored private var registered: Set<String> = []
+    /// Messages put in a banner or summary in this run (posted or waiting
+    /// for the system's answer): never posted again.
+    @ObservationIgnored private var announced = RecentSet<Int64>(capacity: 4096)
+    /// Banners whose response was acted on, and banners withdrawn: a later
+    /// response to either does nothing.
+    @ObservationIgnored private var finished = RecentSet<String>(capacity: 1024)
+    /// This store's identity, put into every notification.
+    @ObservationIgnored private var store: String?
     /// Work on the centre runs in order, start first.
     @ObservationIgnored private var queue: Task<Void, Never>?
     /// The first registration of the categories is done.
@@ -67,29 +95,41 @@ public final class MailAnnouncer {
         self.clock = clock
     }
 
-    /// Asks for permission if it was never asked, takes over the banners the
-    /// system still holds from before a restart (so they are withdrawn when
-    /// their mail is handled), registers the categories, and starts
-    /// listening. Arrivals that come meanwhile wait for it.
+    /// Reads the store's identity, asks for permission if it was never
+    /// asked, withdraws banners another store left behind and takes over
+    /// this store's (so they are withdrawn when their mail is handled),
+    /// registers the categories, and only then listens for responses, so a
+    /// click that launched the app finds its banner known. Arrivals that
+    /// come meanwhile wait for it.
     public func start() {
         model.onArrivals = { [weak self] rows, heard in self?.arrived(rows, heardAt: heard) }
         model.onMailChanged = { [weak self] in self?.recheck() }
-        center.onResponse = { [weak self] response in self?.handle(response) }
         enqueue { [self] in
+            let model = self.model
+            store = await withCheckedContinuation { done in model.storeID { done.resume(returning: $0) } }
             var setting = await center.permission()
             if setting == .notDetermined { setting = await center.requestPermission() }
             permission = setting
-            for (id, categoryID) in await center.delivered() {
+            var foreign: [String] = []
+            for (id, categoryID, storeID) in await center.delivered() {
+                guard storeID == store else {
+                    foreign.append(id)
+                    continue
+                }
                 if let message = BannerRules.messageID(ofLetter: id) {
                     tracked[id] = .letter(message, category: categoryID)
                     registered.insert(categoryID)
+                    announced.insert(message)
                 } else if let ids = BannerRules.messageIDs(ofBatch: id) {
                     tracked[id] = .batch(ids)
+                    for message in ids { announced.insert(message) }
                 }
             }
+            if !foreign.isEmpty { center.remove(foreign) }
             registered.formUnion([BannerRules.letterCategory, BannerRules.batchCategory])
             await center.setCategories(BannerRules.categories(for: registered))
             started = true
+            center.onResponse = { [weak self] response in self?.handle(response) }
             recheck()
         }
     }
@@ -103,13 +143,16 @@ public final class MailAnnouncer {
     /// Takes a newly read setting. The system keeps an app's categories only
     /// once it may notify (checked on macOS 26.7: before that it accepts
     /// them and reads back none), so they are registered again whenever
-    /// notifications become allowed, or the next banners would lack buttons.
+    /// notifications become allowed, or the next banners would lack buttons;
+    /// and a pass is asked for, so mail that waited for permission is
+    /// delivered again and announced at once.
     private func adopt(_ setting: NotificationPermission) async {
         guard permission != setting else { return }
         let wasAllowed = permission == .allowed
         permission = setting
         if setting == .allowed, !wasAllowed, started {
             await center.setCategories(BannerRules.categories(for: registered))
+            model.checkNow()
         }
     }
 
@@ -123,19 +166,19 @@ public final class MailAnnouncer {
     }
 
     private func announce(_ rows: [MailRow], heardAt: TimeInterval) async {
-        let fresh = rows.filter { $0.place == .inbox && !$0.seen && tracked[BannerRules.letterID($0.id)] == nil }
+        let fresh = rows.filter { $0.place == .inbox && !$0.seen && !announced.contains($0.id) }
         onMeasure?("measure arrivals rows=\(rows.count) fresh=\(fresh.count) permission=\(permission)")
-        guard !fresh.isEmpty else { return }
-        if permission.silent {
-            // Turned back on in System Settings since? Then announce.
+        guard !fresh.isEmpty, let store else { return }
+        if permission != .allowed {
+            // Turned on in System Settings since? Otherwise nothing is
+            // posted or acknowledged: the core delivers it again later.
             await adopt(await center.permission())
-            guard !permission.silent else { return }
+            guard permission == .allowed else { return }
         }
-        let banners: [Banner]
+        var banners: [Banner]
         if fresh.count > BannerRules.batchThreshold {
-            let summary = BannerRules.batch(fresh)
-            tracked[summary.id] = .batch(fresh.map(\.id))
-            banners = [summary]
+            banners = [BannerRules.batch(fresh)]
+            tracked[banners[0].id] = .batch(fresh.map(\.id))
         } else {
             // Oldest first, so the newest ends on top.
             banners = fresh.reversed().map(BannerRules.letter)
@@ -143,6 +186,8 @@ public final class MailAnnouncer {
                 if let id = BannerRules.messageID(ofLetter: banner.id) { tracked[banner.id] = .letter(id, category: banner.categoryID) }
             }
         }
+        for i in banners.indices { banners[i].storeID = store }
+        for row in fresh { announced.insert(row.id) }
         let needed = Set(banners.map(\.categoryID))
         if !needed.isSubset(of: registered) {
             // Keep only the categories of banners still on screen, plus the new.
@@ -150,11 +195,18 @@ public final class MailAnnouncer {
             await center.setCategories(BannerRules.categories(for: registered))
         }
         for banner in banners {
-            center.add(banner) { [weak self] reason in
+            let messages = (tracked[banner.id] ?? .batch([])).messages
+            center.add(banner) { [weak self] refusal in
                 guard let self else { return }
+                guard let refusal else {
+                    // Accepted: the core may stop delivering these.
+                    return self.model.acknowledgeArrivals(messages)
+                }
+                // Refused: not acknowledged, so delivered and tried again later.
                 self.tracked[banner.id] = nil
+                for id in messages { self.announced.remove(id) }
                 self.refreshPermission()
-                self.onMeasure?("measure banner-refused reason=\(reason)")
+                self.onMeasure?("measure banner-refused reason=\(refusal)")
             }
         }
         onMeasure?(String(format: "measure arrival-to-request rows=%d banners=%d ms=%.3f",
@@ -174,48 +226,43 @@ public final class MailAnnouncer {
     /// Withdraws every banner whose message no longer waits for the owner.
     public func recheck() {
         guard !tracked.isEmpty else { return }
-        var ids: [Int64] = []
-        for item in tracked.values {
-            switch item {
-            case .letter(let id, _): ids.append(id)
-            case .batch(let batch): ids += batch
-            }
-        }
-        model.waiting(ids) { [weak self] answer in
+        model.waiting(tracked.values.flatMap(\.messages)) { [weak self] answer in
             guard let self else { return }
-            var gone: [String] = []
-            for (bannerID, item) in self.tracked {
-                switch item {
-                case .letter(let id, _):
-                    if answer[id] == false { gone.append(bannerID) }
-                case .batch(let batch):
-                    if batch.allSatisfy({ answer[$0] == false }) { gone.append(bannerID) }
-                }
-            }
+            let gone = self.tracked.filter { $0.value.messages.allSatisfy { answer[$0] == false } }.keys.sorted()
             guard !gone.isEmpty else { return }
-            for id in gone { self.tracked[id] = nil }
-            self.center.remove(gone.sorted())
+            for id in gone {
+                self.tracked[id] = nil
+                self.finished.insert(id)
+            }
+            self.center.remove(gone)
         }
     }
 
     // MARK: Responses
 
+    /// Acts on a response once. Another store's, a repeat, or one to a
+    /// banner already withdrawn does nothing (another store's banner is
+    /// taken down).
     private func handle(_ response: BannerResponse) {
-        let item = tracked.removeValue(forKey: response.bannerID)
-        if response.kind != .dismiss { center.remove([response.bannerID]) }
+        let id = response.bannerID
+        guard response.storeID == store else { return center.remove([id]) }
+        guard !finished.contains(id) else { return }
+        finished.insert(id)
+        let item = tracked.removeValue(forKey: id)
+        if response.kind != .dismiss { center.remove([id]) }
         switch response.kind {
         case .dismiss:
             return
         case .open:
-            if let id = BannerRules.messageID(ofLetter: response.bannerID) {
-                onOpenLetter?(id)
-            } else if item != nil || BannerRules.messageIDs(ofBatch: response.bannerID) != nil {
+            if let message = BannerRules.messageID(ofLetter: id) {
+                onOpenLetter?(message)
+            } else if item != nil || BannerRules.messageIDs(ofBatch: id) != nil {
                 onOpenList?()
             }
         case .action(let action):
             guard let meaning = BannerRules.meaning(ofAction: action), meaning.putAway,
-                  let id = BannerRules.messageID(ofLetter: response.bannerID) else { return }
-            model.putAwayFromNotification(id, copying: meaning.copying)
+                  let message = BannerRules.messageID(ofLetter: id) else { return }
+            model.putAwayFromNotification(message, copying: meaning.copying != nil)
         }
     }
 
@@ -223,17 +270,39 @@ public final class MailAnnouncer {
 
     private func enqueue(_ work: @escaping @MainActor () async -> Void) {
         let previous = queue
+        pending += 1
         queue = Task { @MainActor in
             await previous?.value
             await work()
+            pending -= 1
         }
     }
 
-    /// Waits until all queued work on the centre is done (tests).
-    public func settle() async {
-        while let current = queue {
-            await current.value
-            if queue == current { break }
-        }
+    /// No work on the centre is queued or running (tests step the worker
+    /// until this holds, since queued work can wait on the worker).
+    public var isIdle: Bool { pending == 0 }
+    @ObservationIgnored private var pending = 0
+}
+
+/// A set that forgets its oldest members past `capacity`, for what the
+/// announcer remembers over a long run.
+struct RecentSet<Element: Hashable> {
+    private var members: Set<Element> = []
+    private var order: [Element] = []
+    let capacity: Int
+
+    init(capacity: Int) { self.capacity = capacity }
+
+    func contains(_ element: Element) -> Bool { members.contains(element) }
+
+    mutating func insert(_ element: Element) {
+        guard members.insert(element).inserted else { return }
+        order.append(element)
+        if order.count > capacity { members.remove(order.removeFirst()) }
+    }
+
+    mutating func remove(_ element: Element) {
+        guard members.remove(element) != nil else { return }
+        order.removeAll { $0 == element }
     }
 }

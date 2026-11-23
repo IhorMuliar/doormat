@@ -1,10 +1,10 @@
 ---
 type: Decision
-title: New mail arrives by a JMAP EventSource stream on a push thread of its own, and each new message is announced at most once, from a table written with its page
-description: A backend may offer a PushStream (JMAP has one, Gmail and Graph will get theirs through a relay); the sync loop keeps one per account on a doormat-push thread, syncs only that account when it connects or reports a change, reconnects with jittered backoff from 1 s to 5 min and at once on a network change (Darwin notify), and lets the safety-net timer wait 5 min while every stream is open; a message first stored by the change feed after the account caught up is recorded in an arrivals table in its page's transaction, and after each pass the arrivals still unseen in the inbox, not acted on here and received in the last 12 hours go to MailObserver.arrived in one call, newest first; on the local Stalwart this took 9.6 ms median and 16 ms worst from SMTP delivery to the callback.
+title: New mail arrives by a JMAP EventSource stream on a push thread of its own, and each new message is announced from a table written with it, until the app acknowledges it
+description: A backend may offer a PushStream (JMAP has one, Gmail and Graph will get theirs through a relay); the sync loop keeps one per account on a doormat-push thread that starts with the loop, syncs only that account when it connects or reports a change, reconnects with jittered backoff from 1 s to 5 min and at once on a network change (Darwin notify), and lets the safety-net timer wait 5 min while every stream is open; every message is recorded as an arrival the first time it is stored, by any pass, in the same transaction, and after each pass the arrivals still unseen in the inbox, not acted on here and received in the last 12 hours go to MailObserver.arrived in one call, newest first, again after every pass until the app calls acknowledgeArrivals; on the local Stalwart this took 9.6 ms median and 16 ms worst from SMTP delivery to the callback.
 tags: [push, notifications, jmap, eventsource, stalwart, sync, measurement, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T19:20:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T19:40:00+02:00" }
 sources:
   - id: brief
     resource: "Owner's brief for push and arrivals, 2026-11-23: announce new mail within seconds and exactly once, push as an optional backend capability, one stream per account, never during a first sync or relist, one callback per pass newest first, a cutoff for mail that came while the app was closed (12 hours suggested)"
@@ -28,6 +28,8 @@ sources:
   - id: tests
     resource: crates/doormat-core/tests/push.rs, crates/doormat-store/tests/store.rs, crates/doormat-jmap/tests/stalwart.rs (push_*)
     title: Fake-server tests of push and every announce rule; store tests of arrivals; EventSource tests on the local Stalwart
+  - id: review
+    resource: "Independent review of the notifications commit (5001511), Rust side, 2026-11-23: announcements lost to a crash or a refused banner, a banner acting on a moved message, banners from another store, holes in the per-pass eligibility rules, unfetched mail waiting for the timer, the network watcher starting late"
   - id: measured
     resource: "Measurements on 2026-11-23, Apple M4, release build of `doormat watch` on local/push/watch.db against the local Stalwart v0.16.27 (dev/stalwart/), SMTP to 127.0.0.1:10025 into an account whose Sieve script keeps test mail in the Inbox; idle cost with ps, top and footprint; restarts with dev/stalwart/up.sh --restart"
 ---
@@ -43,24 +45,26 @@ new mail must be announced within seconds, and exactly once.[^brief]
 |---|---|
 | In the model | `Backend::push() -> Option<Box<dyn PushStream>>`, default `None`. A stream connects on its first `next()`, reports `Connected` or `Changed`, and returns an error when its connection is gone; `reset()` drops the connection. It never carries changes: the pass pulls them, so a lost or repeated event costs one pass, never mail[^code] |
 | JMAP | `JmapPush`: the session's `eventSourceUrl` (URI template, expanded with percent-encoding, then moved onto the configured origin like `apiUrl`), `types=Email,Mailbox&closeafter=no&ping=60`. A `state` event that names the account's mail types is `Changed`. Silence for 1.5 ping intervals plus 5 s (95 s) is a dead connection. Own reqwest client: no overall timeout, HTTP/1.1 only, TCP keep-alive 30 s[^code][^rfc] |
-| Where it runs | One `doormat-push` thread with a current-thread tokio runtime, started when the first account gets a stream. A task per account. It never touches the store or the sync lock; the loop hears from it through flags under the loop's own mutex, and relays its news to the observer on the loop's thread, so every callback stays on the sync thread[^code] |
+| Where it runs | One `doormat-push` thread with a current-thread tokio runtime, started with the loop, so the network watcher works before any account has a stream (launched offline). A task per account. It never touches the store or the sync lock; the loop hears from it through flags under the loop's own mutex, and relays its news to the observer on the loop's thread, so every callback stays on the sync thread[^code] |
 | Which streams | After every pass, each account without a live stream gets one from the backend its last good pass used. Accounts that are gone, or whose address or server changed, get their stream replaced or ended. A stream that got a refused password is not retried until a pass of that account succeeds: Stalwart bans an address after 100 failed sign-ins a day. One that found no push on the server, or a set-up problem, is retried after 30 min |
 | What an event does | `Connected` and `Changed` ask for a pass of that account alone. News arriving during a pass makes exactly one more pass after it. Stalwart already merges changes into at most one event per second per connection[^stpush][^es] |
 | Reconnecting | After an error: 1 s, then doubling to 5 min, each wait drawn between half and all of the bound. A connection that lived 60 s or more starts again from 1 s. One that fails at once never spins |
 | Network change, sleep and wake | The push thread registers `com.apple.system.config.network_change` with `notify_register_file_descriptor` and watches the descriptor on its runtime: no polling, no run loop.[^notify] On a post, a stream waiting to retry tries at once with its backoff reset, and an open connection older than 3 s is reopened. `MailCore.syncNow()` does the same, and the app should call it on `NSWorkspace.didWakeNotification`, since a wake on the same network may post nothing. Without either, a connection dead after sleep is noticed by the missed keep-alive within 95 s of waking |
-| The timer | Still a full pass of every account. It runs every 60 s (`interval`), or every 5 min while every account has a stream connected. A stream that drops brings the 60 s back at once. A push-asked pass that fails is followed by a full pass 2 s later. This failure is typical right after a server restart, when a pooled API connection is stale. Without the retry, the longer timer would leave the mail waiting for minutes |
+| The timer | Still a full pass of every account. It runs every 60 s (`interval`), or every 5 min while every account has a stream connected. A stream that drops brings the 60 s back at once. Sooner when needed: a push-asked pass that fails is followed by a full pass 2 s later (the typical cause is a pooled API connection a restarted server has closed). A pass that leaves messages it could not fetch is followed by one 5 s later, doubling to 5 min while that keeps happening. After a failed pass, a network change syncs at once rather than waiting out the backoff[^review] |
 | Stopping | `stop` ends the push thread too (a notification it waits on, a runtime shut down without waiting for DNS lookups). With a stream open it took 0.22 ms in `core-check` |
 
 ## Announcing new mail
 
 | Rule | How |
 |---|---|
-| What counts as new | A message the change feed (or the retry of an unfetched one) stores for the first time while the account is caught up: `accounts.caught_up`, set by the page that reaches the end of the feed, cleared by a relisting and set again when it ends. The first full sync, a relisting and a verify record nothing[^code] |
-| Persisted | `arrivals(account_id, remote_id, received_at, state)`, written by `SyncBatch::note_arrival` in the same transaction as the message. A crash between storing and announcing loses nothing. `INSERT OR IGNORE` on the remote id, and rows outlive their message, so a message removed and listed again (relist, verify) is never recorded twice |
-| Decided once | After every pass, `Store::take_arrivals` decides each pending row in one short transaction. It is announced (state 1) if its message is in the inbox (role Inbox, so not junk), unseen, has no queued local action and was received in the last 12 hours. Anything else is passed over for good (state 2): a message marked unread later never fires. Decided rows older than 24 h are pruned; the age rule alone keeps them from firing again |
-| Delivered | `SyncObserver::arrived` / `MailObserver.arrived(rows:)`, once per pass, after that pass's `changed()`, newest first, with the code on each row. Never with an empty list. Rows recorded by another process (the CLI) are announced by the app's next pass |
-| Closed app or asleep | The same rules on the first pass after launch or wake: what is still unseen in the inbox and at most 12 hours old comes as one batch. The window is `ANNOUNCE_WINDOW`: long enough for a night, short enough that a weekend away, or an import of old mail into the inbox, does not fire |
-| Withdrawing | `MailCore.row(id:)` reads one row (nil once the message is gone), so the app can act on a banner and withdraw banners for mail handled elsewhere. Each push `Changed` is followed by a pass and a `changed()` |
+| Recorded | Every message, the first time it is stored locally, by any kind of pass (first sync, incremental, retry of an unfetched message, relisting, verify): `SyncBatch::upsert` writes `arrivals(account_id, remote_id, received_at, recorded_at, state)` in the same transaction as the message. `INSERT OR IGNORE` on the remote id, so a message removed and listed again is never recorded twice. Whether it is new does not depend on the pass[^code][^review] |
+| Worth a notification | At delivery time: in the inbox (role Inbox, so not junk), unseen, no local action queued, received in the last 12 hours (`ANNOUNCE_WINDOW`). Old mail, a first sync's included, is kept out by being seen or older than that; a first sync's recent unseen mail comes as one batch, which the app shows as its summary |
+| Two phases | After every pass `Store::deliverable_arrivals` returns the waiting rows that qualify, newest first, without consuming them. The app calls `MailCore.acknowledgeArrivals(ids:)` once the system accepted the banner (or it showed a summary on purpose), and only then do they stop coming (state 1). Until then the same rows come after each pass and after a restart, so a crash, a quit or a refused banner loses nothing; the app de-duplicates by id. A waiting row that no longer qualifies (read, moved, acted on, too old) is dropped for good (state 2): marking it unread later never fires it |
+| Pruned | By `recorded_at`, 24 h after recording (`ARRIVAL_MEMORY`), whatever the mail's dates: mail dated in the future, or a store synced only by the CLI (which never acknowledges), cannot make the table grow |
+| Upgrade | Schema version 6 gives every message already stored a dropped row and drops version 5's waiting rows, so nothing stored before it is ever announced, a first sync interrupted before the upgrade included. Version 5's `accounts.caught_up` is removed |
+| Delivered | `SyncObserver::arrived` / `MailObserver.arrived(rows:)`, once per pass, after that pass's `changed()`, newest first, with the code on each row; never with an empty list. `doormat watch` prints each one once and never acknowledges, so it cannot take an announcement from the app |
+| Acting on a banner | `MailCore.putAwayIfWaiting(id:)` puts the message away only if it is in the inbox right now, deciding and writing in one transaction, and returns its row as it was just before (the code is copied from that row), or nil with nothing changed: a move made meanwhile is never overwritten. `MailCore.row(id:)` reads one row (nil once gone), for withdrawing banners of mail handled elsewhere |
+| Which store | `MailCore.storeId()`: 128 random bits made with the store and kept in its settings. A banner carries it, and one from another store (a reset, another database) never acts on this one |
 
 ## Why
 
@@ -76,8 +80,14 @@ new mail must be announced within seconds, and exactly once.[^brief]
 - **A table, not a high-water mark.** The feed can deliver mail out of
   `receivedAt` order: an unfetched message stored later, or mail moved in
   from elsewhere. A message can also be removed and listed again. Only a
-  per-message record says "already announced". Writing it with the page
-  gives exactly once across a crash.
+  per-message record says "already announced". Writing it with the
+  message, and consuming it only when the app acknowledges, means a
+  message is shown once its banner is accepted and never lost before.
+- **Eligibility by state, not by pass.** Guessing from the kind of pass
+  left holes: a first sync interrupted before an upgrade, a fetch retried
+  later, a message a verify stored first, mail delivered while a listing
+  ran. Being unseen in the inbox and recent is what makes mail worth a
+  banner, whoever stored it.[^review]
 - **12 hours** is the owner's suggestion, kept.[^brief]
 
 ## Measurements
@@ -94,12 +104,11 @@ new mail must be announced within seconds, and exactly once.[^brief]
 
 ## What this gives up
 
-Two threads while push runs, not one. A wake on an unchanged network is
-noticed only through `syncNow` or the 95 s keep-alive. A second message
-within a second of the first waits for Stalwart's throttle, up to 1 s.
-Mail older than 12 hours when the app first sees it is never announced.
-Mail a verify finds missing (a feed that lost it) is stored without an
-announcement.
+Two threads, not one. A wake on an unchanged network is noticed only
+through `syncNow` or the 95 s keep-alive. A second message within a second
+of the first waits for Stalwart's throttle, up to 1 s. Mail older than 12
+hours when the app first sees it is never announced. The app sees the same
+rows after each pass until it acknowledges them, and must de-duplicate.
 
 [^brief]: Owner's brief for push and arrivals, 2026-11-23
 [^spec]: Doormat spec, "How mail actually reaches the owner"
@@ -109,4 +118,5 @@ announcement.
 [^notify]: notify(3) headers in the macOS SDK
 [^code]: PushStream, JmapPush, PushHub, NetWatch, the loop and schema V5
 [^tests]: Push and announce tests
+[^review]: Independent review of the notifications commit, 2026-11-23
 [^measured]: Measurements on 2026-11-23 against the local Stalwart

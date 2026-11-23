@@ -47,6 +47,10 @@ public final class FakeMailCore: MailCore {
         var snapshots = 0
         var nextID: Int64 = 1
         var arrivals = 0
+        var syncRequests = 0
+        /// Arrived and not acknowledged: delivered again with every arrival.
+        var unacknowledged: [Int64] = []
+        var acknowledged: [Int64] = []
         var onChange: (@Sendable () -> Void)?
         var onState: (@Sendable (SyncState) -> Void)?
         var onArrival: (@Sendable ([MailRow]) -> Void)?
@@ -58,10 +62,12 @@ public final class FakeMailCore: MailCore {
     private let arrivalEvery: Duration?
     private let arrivalBatch: Int
     private let syncError: String?
+    private let store: String
 
     /// - Parameter sample: which invented mail to start with.
     public init(sample: Sample = .standard, now: Date = Date(), arrivalEvery: Duration? = nil, arrivalBatch: Int = 1,
-                syncError: String? = nil) {
+                syncError: String? = nil, storeID: String = "fake-store") {
+        self.store = storeID
         self.arrivalEvery = arrivalEvery
         self.arrivalBatch = max(1, arrivalBatch)
         self.syncError = syncError
@@ -122,6 +128,28 @@ public final class FakeMailCore: MailCore {
         }
     }
 
+    public func putAwayIfWaiting(id: Int64) throws -> MailRow? {
+        try state.withLock { s in
+            if s.refuseNext {
+                s.refuseNext = false
+                throw FakeError.refused
+            }
+            guard let row = s.messages[id]?.row, row.place == .inbox else { return nil }
+            s.messages[id]?.row.place = .archive
+            s.applied.append(.putAway)
+            return row
+        }
+    }
+
+    public func acknowledgeArrivals(ids: [Int64]) {
+        state.withLock { s in
+            s.acknowledged += ids
+            s.unacknowledged.removeAll { ids.contains($0) }
+        }
+    }
+
+    public func storeID() -> String { store }
+
     public func apply(_ action: MailAction, to ids: [Int64]) throws {
         try state.withLock { s in
             if s.refuseNext {
@@ -170,6 +198,7 @@ public final class FakeMailCore: MailCore {
     /// A sync pass: reports busy, brings the next invented mail, reports
     /// done. Lets "Check for Mail Now" show an arrival with the fake.
     public func syncNow() {
+        state.withLock { $0.syncRequests += 1 }
         queue.async { [weak self] in
             guard let self else { return }
             let onState = self.state.withLock { $0.onState }
@@ -200,6 +229,16 @@ public final class FakeMailCore: MailCore {
 
     /// Every action applied so far, in order (refused ones left out).
     var applied: [MailAction] { state.withLock { $0.applied } }
+
+    /// Waits until the fake's own queue has run everything sent to it (the
+    /// first state `start` reports there), so a test starts from rest.
+    func settle() { queue.sync {} }
+
+    /// Every id acknowledged so far, in order.
+    var acknowledged: [Int64] { state.withLock { $0.acknowledged } }
+
+    /// How many passes were asked for with `syncNow`.
+    var syncRequests: Int { state.withLock { $0.syncRequests } }
 
     /// How many list snapshots have been read.
     var snapshots: Int { state.withLock { $0.snapshots } }
@@ -246,7 +285,9 @@ public final class FakeMailCore: MailCore {
     }
 
     /// New mail, as the core reports it after a pass: the rows are stored,
-    /// `onChange` is called, then `onArrival` with them, newest first.
+    /// `onChange` is called, then `onArrival` with them, newest first,
+    /// followed by earlier arrivals not acknowledged yet and still waiting
+    /// (unread in the inbox), as the core delivers them again.
     private func arrive() {
         let (onChange, onArrival, first) = state.withLock { s in
             defer { s.arrivals += arrivalBatch }
@@ -260,8 +301,12 @@ public final class FakeMailCore: MailCore {
             let id = deliver(incoming[(first + k) % incoming.count], receivedAt: now.addingTimeInterval(Double(k - arrivalBatch)))
             if let row = state.withLock({ $0.messages[id]?.row }) { rows.append(row) }
         }
+        let again: [MailRow] = state.withLock { s in
+            defer { s.unacknowledged = rows.map(\.id) + s.unacknowledged }
+            return s.unacknowledged.compactMap { s.messages[$0]?.row }.filter { $0.place == .inbox && !$0.seen }
+        }
         onChange?()
-        onArrival?(rows.reversed())
+        onArrival?(rows.reversed() + again)
     }
 
     private static func newestFirst(_ a: MailRow, _ b: MailRow) -> Bool {

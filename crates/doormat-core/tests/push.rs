@@ -46,6 +46,11 @@ struct Server {
     expire: AtomicBool,
     /// The next `changes` fails as the network does.
     drop_next: AtomicBool,
+    /// Every call fails as the network does (the Mac is offline).
+    offline: AtomicBool,
+    /// Fetching this message fails as a malformed one does, this many
+    /// more times.
+    broken: Mutex<Option<(RemoteId, u32)>>,
     /// Passes seen, counted by their `mailboxes` call.
     passes: AtomicU32,
     /// Push: how a connection attempt ends, how many were made, and the
@@ -102,6 +107,9 @@ struct Fake(Arc<Server>);
 impl Backend for Fake {
     async fn mailboxes(&self) -> BackendResult<Vec<Mailbox>> {
         self.0.passes.fetch_add(1, Ordering::SeqCst);
+        if self.0.offline.load(Ordering::SeqCst) {
+            return Err(BackendError::Network("the network is down".into()));
+        }
         let mb = |id: &str, role| Mailbox { remote_id: id.into(), name: id.into(), role };
         Ok(vec![mb("in", Role::Inbox), mb("arch", Role::Archive), mb("junk", Role::Junk), mb("trash", Role::Trash)])
     }
@@ -123,6 +131,15 @@ impl Backend for Fake {
     }
 
     async fn fetch(&self, ids: &[RemoteId]) -> BackendResult<Vec<FetchedMessage>> {
+        let mut broken = self.0.broken.lock().unwrap();
+        if let Some((id, left)) = broken.as_mut()
+            && ids.contains(id)
+            && *left > 0
+        {
+            *left -= 1;
+            return Err(BackendError::Protocol("malformed message".into()));
+        }
+        drop(broken);
         let m = self.0.messages.lock().unwrap();
         Ok(ids.iter().filter_map(|id| m.get(id).cloned()).collect())
     }
@@ -205,7 +222,9 @@ enum Event {
     Push(PushNotice),
 }
 
-struct Observer(Mutex<Sender<Event>>);
+/// Records every callback; with `ack`, acknowledges what arrives at once,
+/// as the app does when its banners are accepted.
+struct Observer(Mutex<Sender<Event>>, Option<Arc<Local>>);
 
 impl SyncObserver for Observer {
     fn changed(&self) {
@@ -216,6 +235,10 @@ impl SyncObserver for Observer {
     }
     fn arrived(&self, mail: &[Arrival]) {
         let _ = self.0.lock().unwrap().send(Event::Arrived(mail.to_vec(), Instant::now()));
+        if let Some(local) = &self.1 {
+            let ids: Vec<i64> = mail.iter().map(|a| a.summary.id).collect();
+            local.acknowledge_arrivals(&ids).unwrap();
+        }
     }
     fn push(&self, notice: &PushNotice) {
         let _ = self.0.lock().unwrap().send(Event::Push(notice.clone()));
@@ -224,7 +247,7 @@ impl SyncObserver for Observer {
 
 struct World {
     dir: tempfile::TempDir,
-    local: Local,
+    local: Arc<Local>,
     server: Arc<Server>,
     events: Receiver<Event>,
     sync: Option<SyncLoop>,
@@ -251,7 +274,7 @@ impl World {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("doormat.db");
         Store::open(&db).unwrap().add_account(AccountKind::Jmap, ADDRESS, Some("https://fake.invalid")).unwrap();
-        let local = Local::open(&db).unwrap();
+        let local = Arc::new(Local::open(&db).unwrap());
         let (_tx, events) = channel();
         World { dir, local, server, events, sync: None }
     }
@@ -260,11 +283,17 @@ impl World {
         self.dir.path().join("doormat.db")
     }
 
+    /// Starts the loop with an observer that acknowledges what arrives.
     fn start(&mut self, options: LoopOptions) {
+        self.start_with(options, true);
+    }
+
+    fn start_with(&mut self, options: LoopOptions, ack: bool) {
         let syncer = Syncer::with_connector(&self.local, secrets(), SyncOptions::default(), FakeConnector(self.server.clone()));
         let (tx, events) = channel();
         self.events = events;
-        self.sync = Some(SyncLoop::start(syncer, Arc::new(Observer(Mutex::new(tx))), options).unwrap());
+        let observer = Observer(Mutex::new(tx), ack.then(|| self.local.clone()));
+        self.sync = Some(SyncLoop::start(syncer, Arc::new(observer), options).unwrap());
     }
 
     fn stop(&mut self) {
@@ -411,11 +440,12 @@ fn mail_from_while_the_app_was_closed_is_announced_once_after_launch() {
     assert!(arrivals(&w.settle(Duration::from_millis(300))).is_empty());
 }
 
-/// A relisting (expired cursor) brings everything again: nothing is
-/// announced, not even the message that arrived meanwhile, and mail
+/// Whatever kind of pass stores a message first, it is new mail if it is
+/// still worth a notification: a relisting announces the message that
+/// arrived while it ran, and none of the old mail it lists again; mail
 /// announced before is not announced again.
 #[test]
-fn nothing_is_announced_during_a_relisting() {
+fn a_relisting_announces_only_what_is_new() {
     let _serial = serial();
     let mut w = World::new(Server::new(20));
     w.start(options());
@@ -427,15 +457,56 @@ fn nothing_is_announced_during_a_relisting() {
     w.server.expire.store(true, Ordering::SeqCst);
     w.server.put("during", now(), "in", false);
     assert!(w.server.push(Ok(PushEvent::Changed)));
-    let seen = w.settle(Duration::from_millis(500));
-    assert!(arrivals(&seen).is_empty(), "{seen:?}");
+    let seen = w.until(Duration::from_secs(5), |e| matches!(e, Event::Arrived(..)));
+    assert_eq!(arrivals(&seen), [["Subject during"]]);
+    assert!(arrivals(&w.settle(Duration::from_millis(500))).is_empty());
     assert_eq!(w.local.count(MailList::Inbox).unwrap(), 22);
-    let acc = Store::open(w.db()).unwrap().accounts().unwrap().remove(0);
-    assert!(acc.caught_up && !acc.relisting, "caught up again after the relisting");
-    w.server.put("after", now(), "in", false);
+    assert!(!Store::open(w.db()).unwrap().accounts().unwrap()[0].relisting, "the relisting finished");
+}
+
+/// A first sync announces the recent unseen inbox mail it finds, as one
+/// batch (the app's summary), and none of the old.
+#[test]
+fn a_first_sync_announces_only_recent_unseen_mail_in_one_call() {
+    let _serial = serial();
+    let server = Server::new(30);
+    let t = now();
+    for i in 0..3 {
+        server.put(&format!("recent{i}"), t - 600 * i, "in", false);
+    }
+    server.put("recent-read", t, "in", true);
+    let mut w = World::new(server);
+    w.start(options());
+    let seen = w.until(Duration::from_secs(5), |e| matches!(e, Event::Arrived(..)));
+    assert_eq!(arrivals(&seen), [["Subject recent0", "Subject recent1", "Subject recent2"]]);
+    w.connected();
+    assert!(arrivals(&w.settle(Duration::from_millis(300))).is_empty());
+}
+
+/// Until the app acknowledges an arrival (a crash, a quit, a refused
+/// banner), it is delivered again after every pass and after a restart;
+/// once read elsewhere it stops coming.
+#[test]
+fn an_unacknowledged_arrival_comes_again_until_it_no_longer_qualifies() {
+    let _serial = serial();
+    let mut w = World::new(Server::new(3));
+    w.start_with(options(), false);
+    w.connected();
+    w.server.put("unshown", now(), "in", false);
     assert!(w.server.push(Ok(PushEvent::Changed)));
     let seen = w.until(Duration::from_secs(5), |e| matches!(e, Event::Arrived(..)));
-    assert_eq!(arrivals(&seen), [["Subject after"]]);
+    assert_eq!(arrivals(&seen), [["Subject unshown"]]);
+    assert!(w.server.push(Ok(PushEvent::Changed)));
+    let seen = w.until(Duration::from_secs(5), |e| matches!(e, Event::Arrived(..)));
+    assert_eq!(arrivals(&seen), [["Subject unshown"]], "delivered again after the next pass");
+    w.stop();
+    w.start_with(options(), false);
+    let seen = w.until(Duration::from_secs(5), |e| matches!(e, Event::Arrived(..)));
+    assert_eq!(arrivals(&seen), [["Subject unshown"]], "and after a restart");
+    w.connected();
+    w.server.put("unshown", now(), "in", true);
+    assert!(w.server.push(Ok(PushEvent::Changed)));
+    assert!(arrivals(&w.settle(Duration::from_millis(500))).is_empty(), "read elsewhere: no more");
 }
 
 /// Mail the owner already acted on here before it could be announced is
@@ -446,7 +517,7 @@ fn mail_acted_on_before_the_announcement_is_not_announced() {
     let w = World::new(Server::new(2));
     let mut syncer = Syncer::with_connector(&w.local, secrets(), SyncOptions::default(), FakeConnector(w.server.clone()));
     syncer.sync().unwrap();
-    assert!(syncer.take_arrivals().unwrap().is_empty(), "the first sync announces nothing");
+    assert!(syncer.deliverable_arrivals().unwrap().is_empty(), "the first sync found only old mail");
     let t = now();
     w.server.put("dismissed-here", t, "in", false);
     w.server.put("flagged-here", t, "in", false);
@@ -456,14 +527,18 @@ fn mail_acted_on_before_the_announcement_is_not_announced() {
         let row = w.local.list(MailList::Inbox, 50, None).unwrap().into_iter().find(|r| r.subject == subject).unwrap();
         w.local.apply(row.id, action).unwrap();
     }
-    let got: Vec<String> = syncer.take_arrivals().unwrap().into_iter().map(|a| a.summary.subject).collect();
+    let got: Vec<String> = syncer.deliverable_arrivals().unwrap().into_iter().map(|a| a.summary.subject).collect();
     assert_eq!(got, ["Subject kept"]);
-    // The banner's row, read again: gone from the inbox once handled.
+    // The banner's put-away acts once, on the row as it was.
     let kept = w.local.list(MailList::Inbox, 50, None).unwrap().into_iter().find(|r| r.subject == "Subject kept").unwrap();
-    w.local.apply(kept.id, UserAction::Dismiss).unwrap();
-    let (row, address) = w.local.row(kept.id).unwrap().unwrap();
-    assert_eq!((row.location, address.as_str()), (doormat_core::Location::Dismissed, ADDRESS));
+    let (before, address) = w.local.put_away_if_waiting(kept.id).unwrap().unwrap();
+    assert_eq!((before.location, before.code.as_deref(), address.as_str()), (doormat_core::Location::Inbox, Some("4821"), ADDRESS));
+    assert!(w.local.put_away_if_waiting(kept.id).unwrap().is_none(), "already put away");
+    let (row, _) = w.local.row(kept.id).unwrap().unwrap();
+    assert_eq!(row.location, doormat_core::Location::Dismissed);
     assert!(w.local.row(999_999).unwrap().is_none());
+    assert!(syncer.deliverable_arrivals().unwrap().is_empty(), "handled: no longer delivered");
+    assert_eq!(w.local.store_id().len(), 32);
 }
 
 /// While the stream is open the sync lock is free (another syncer runs a
@@ -591,4 +666,45 @@ fn a_failed_push_pass_is_retried_soon() {
     );
     assert_eq!(arrivals(&seen), [["Subject after-restart"]]);
     assert!(t.elapsed() >= Duration::from_secs(2) && t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+}
+
+/// A message the pass could not fetch is tried again within seconds, not
+/// at the next push event or the long timer, and announced once stored.
+#[test]
+fn unfetched_mail_is_retried_within_seconds() {
+    let _serial = serial();
+    let mut w = World::new(Server::new(3));
+    w.start(options());
+    w.connected();
+    w.server.put("broken", now(), "in", false);
+    *w.server.broken.lock().unwrap() = Some(("broken".into(), 2));
+    let t = Instant::now();
+    assert!(w.server.push(Ok(PushEvent::Changed)));
+    let seen = w.until(Duration::from_secs(20), |e| matches!(e, Event::Arrived(..)));
+    assert_eq!(arrivals(&seen), [["Subject broken"]]);
+    // Two failures: retried after about 5 s, then 10 s.
+    assert!(t.elapsed() >= Duration::from_secs(4) && t.elapsed() < Duration::from_secs(18), "{:?}", t.elapsed());
+}
+
+/// Launched offline with the backoff long, the network coming back (the
+/// system notification, here a private stand-in) syncs at once, before any
+/// account has a push stream.
+#[test]
+fn the_network_coming_back_syncs_at_once_after_an_offline_launch() {
+    let _serial = serial();
+    let key = format!("dev.doormat.test.offline.{}", std::process::id());
+    let server = Server::new(3);
+    server.offline.store(true, Ordering::SeqCst);
+    let mut w = World::new(server);
+    w.start(LoopOptions { network_key: Some(key.clone()), ..options() });
+    w.until(Duration::from_secs(5), |e| matches!(e, Event::State(s) if !s.busy && s.error.is_some()));
+    assert_eq!(w.server.streams_made.load(Ordering::SeqCst), 0, "no stream yet");
+    w.server.offline.store(false, Ordering::SeqCst);
+    let name = std::ffi::CString::new(key).unwrap();
+    let t = Instant::now();
+    // SAFETY: a valid NUL-terminated name.
+    assert_eq!(unsafe { notify_post(name.as_ptr()) }, 0);
+    w.until(Duration::from_secs(5), |e| matches!(e, Event::State(s) if !s.busy && s.error.is_none()));
+    assert!(t.elapsed() < Duration::from_secs(2), "synced {:?} after the network came back", t.elapsed());
+    assert_eq!(w.local.count(MailList::Inbox).unwrap(), 3);
 }

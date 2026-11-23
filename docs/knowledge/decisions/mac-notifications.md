@@ -1,11 +1,11 @@
 ---
 type: Decision
-title: New mail is announced with local UNUserNotificationCenter banners whose buttons run the list's own put-away in the background, one summary for more than three, withdrawn as soon as the mail stops waiting
-description: Doormat announces each message the core reports as arrived with one local notification (sender, subject, first line, a one-time code first in the body) carrying "Put away" and, for a code, "Copy <code> and put away" first, run in the background through the same put-away as ⌫; an arrivals call with more than three messages gets one summary that opens the list; every banner is withdrawn once its mail is put away, erased, junked, read or gone, here or elsewhere; a click opens the panel on that letter alone; the app opens at login through SMAppService.mainApp; all of it works for an ad-hoc-signed, non-notarized app, and test builds use a separate bundle identifier with an in-memory centre so no test ever prompts or posts.
+title: New mail is announced with local UNUserNotificationCenter banners whose one button runs the list's own put-away in the background, one summary for more than three, withdrawn as soon as the mail stops waiting
+description: Doormat announces each message the core reports as arrived with one local notification (sender, subject, first line, a one-time code first in the body) carrying exactly one button, "Copy <code> and put away" when there is a code and "Put away" otherwise (two or more would hide under Options), run in the background as one atomic put-away-if-still-in-the-inbox that enters the take-back history; an arrivals call with more than three messages gets one summary that opens the list; arrivals are acknowledged only after the system accepted them, so none is lost and none is shown twice; responses act once and only for this store; every banner is withdrawn once its mail is put away, erased, junked, read or gone, here or elsewhere; a click opens the panel on that letter alone; the app opens at login through SMAppService.mainApp; all of it works for an ad-hoc-signed, non-notarized app, and test builds use a separate bundle identifier with an in-memory centre so no test ever prompts or posts.
 tags: [mac, notifications, usernotifications, login-item, smappservice, ad-hoc-signing, decision]
 status: stable
 stale_after: "2027-11-23T00:00:00Z"
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T19:30:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-23T21:00:00+02:00" }
 sources:
   - id: brief
     resource: "Owner's brief for notifications, 2026-11-23: every email is handled at its notification at the computer; banners with Put away and Copy <code> and put away running in the background; a click opens the single letter; a summary for a batch; withdraw banners that no longer apply; start at login; ask permission at first launch; no prompt or banner on the owner's screen during testing"
@@ -23,7 +23,7 @@ sources:
     title: The notification code and its doc comments
   - id: tests
     resource: apps/mac/Tests/DoormatKitTests/NotificationTests.swift
-    title: 44 tests of banner content, the batch rule, buttons, clicks, withdrawal, the single letter, C and permission, against the in-memory centre
+    title: 56 tests of banner content, repeat deliveries, acknowledgement, permission denied then granted, double and foreign responses, the batch rule, buttons, clicks, withdrawal, the single letter, C and permission, against the in-memory centre
   - id: measured
     resource: "Measurements on 2026-11-23 on the owner's Apple M4, macOS 26.7.2, while the owner used the Mac: apps/mac/measure.sh --notify and test-flow.sh on the test build (bundle local.doormat.test, --fake-notifications), and a read-only probe bundle (local.doormat.probe) that read the notification settings and set and read back categories without asking permission or adding a request"
   - id: gomacos
@@ -67,18 +67,20 @@ sources:
     title: "An ad-hoc designated requirement is the build's cdhash (TN3127, quoted)"
 ---
 
-# New mail is announced with local banners whose buttons run the list's own put-away
+# New mail is announced with local banners whose one button runs the list's own put-away
 
 ## The decision
 
 | Part | Choice |
 |---|---|
-| Source of announcements | The core's `MailObserver.arrived(rows:)`: after a pass, inbox mail that is unseen, not acted on and at most 12 hours old, each message once ever, newest first, a whole batch in one call. The app re-checks place and seen before announcing[^code] |
+| Source of announcements | The core's `MailObserver.arrived(rows:)`: after a pass, inbox mail that is unseen, not acted on and at most 12 hours old, newest first, a whole pass in one call; an account's first sync reports its recent unread inbox mail as one batch (so it becomes a summary). The core delivers an arrival again after every pass until the app acknowledges it (`acknowledgeArrivals`). The app re-checks place and seen before announcing[^code] |
+| At least once, exactly once | Arrivals are acknowledged only once the system has accepted their banner, or the summary they went into. While notifications are off or not yet allowed nothing is posted or acknowledged, so the mail is announced when permission comes (a pass is asked for then), as long as it is still eligible; a banner the system refuses is not acknowledged either. So a crash, a quit or a refusal loses nothing. Mail already in a banner or summary in this run is never posted again and never counted toward the batch threshold[^code][^tests] |
 | One message | One banner: title the sender (the address when there is no name), subtitle the subject, body the first line of the preview. With a code the body starts `Code 482913 · `, so the code is readable without touching anything[^code][^proto] |
-| Buttons | "Put away"; with a code, "Copy 482913 and put away" first, then "Put away". No `.foreground` option. A button's title comes from its category, so each code has its own category (`mail.code:<code>`), registered (and read back, since registering is asynchronous) before the banner is added, and kept while a banner of it is on screen[^code][^setcat][^expo] |
-| What a button does | The list model's put-away (the ⌫ path), after reading the message's state from the core: it acts only if the message is still on the mat, so a button never acts on mail handled elsewhere. It is on the take-back stack (Z), shows the toast, withdraws the banner, and changes no window and no focus[^code][^brief] |
+| Buttons | Exactly one per banner, so the main action is always one press: "Copy 482913 and put away" for mail with a code, "Put away" for any other. Nothing else goes on the banner; every other key is in the letter a click opens. The reason is the system's layout: two or more actions collapse under "Options" (see below)[^hover][^alerter]. No `.foreground` option. A button's title comes from its category, so each code has its own category (`mail.code:<code>`), registered (and read back, since registering is asynchronous) before the banner is added, and kept while a banner of it is on screen[^code][^setcat][^expo] |
+| What a button does | One atomic call, `putAwayIfWaiting(id:)`: the core puts the message away only if it is in the inbox at that instant and returns the row as it was. Only then is the code copied (from that row), the row taken off the list, the take-back entry (Z) and toast made; nil means nothing was done, the clipboard is untouched and the banner just goes. Nothing comes forward and no focus changes[^code][^brief] |
+| Responses | Each acts once: a second delivery of the same response, a second press, or a response to a banner already withdrawn does nothing. Every notification carries the store's identity (`storeId()`) in its user info; a response from another store is ignored and its banner removed, and leftover banners of another store (or with none) are withdrawn at launch. Responses are listened for only after the banners from before a restart are taken over, so the click that launched the app finds its banner[^code][^tests] |
 | A batch | An arrivals call with more than `BannerRules.batchThreshold` (3) messages gets one summary, "7 new messages", from the first three senders "and N others". It has no buttons, because clearing several at once is rejected in the spec; a click opens the list[^spec][^code] |
-| While the panel is open | Announced anyway, as the prototype's `notify()` does; clicking the banner then selects and opens the row in the list instead of the single letter[^proto] |
+| While the panel is open | Announced anyway, as the prototype's `notify()` does; clicking the banner then selects and opens the row in the list instead of the single letter. A row the capped list does not hold (past its length, or not read in yet) is shown as the single letter instead, so the keys never stay on the previously selected row[^proto] |
 | Withdrawal | After every local action, every reload and every arrival, the model answers which of the messages behind banners still wait (inbox and unseen; listed rows at once, the rest read from the core on the worker queue). A letter's banner is removed when its message no longer waits (put away, erased, junked, read, gone, here or on another device); a summary when none of its messages wait. Banners left from before a restart are taken over from `deliveredNotifications`; a summary's id lists its messages for that reason[^code][^tests] |
 | A click | The panel opens on that one letter (the prototype's `fromNotif`): its text, links, files, a large code, the keys ⌫ ⇧⌫ C Z Esc; after an action or Esc the panel hides and the next show is the list. If the message has left the mat since, the list opens with a toast saying where it went[^window][^proto] |
 | C | Copies the selected or open row's code; a mat letter is put away with it ("Copied 482913 and put away."), junk only copied. The pasteboard entry is marked `org.nspasteboard.ConcealedType` and `TransientType`[^code] |
@@ -125,10 +127,9 @@ sources:
 Since macOS 11 a banner shows its actions only on hover, and two or more
 actions collapse under an "Options" button that must be clicked first.[^hover]
 An alert shows a single action as a button next to Close, and several as a
-dropdown.[^alerter] So one press reaches the main action only when there is
-one action: "Put away" on a mail without a code is one press (on hover for a
-banner, at once on an alert), while a code mail's two buttons need Options,
-then the button. Not checked on a real screen yet.
+dropdown.[^alerter] So one press reaches the main action only when it is the
+only action, which is why every banner carries exactly one: on hover for a
+banner, at once on an alert. Not checked on a real screen yet.
 
 ## Measurements
 
@@ -137,7 +138,7 @@ Release test build, Apple M4, macOS 26.7.2, the owner using the Mac.[^measured]
 | What | Result |
 |---|---|
 | Arrivals callback to the request handed to the centre (in-memory), one message | median 0.05-0.10 ms, p95 0.09-0.70 ms; the first after launch up to 57 ms |
-| The same through the real core and the local Stalwart | 0.06-0.14 ms; 21 ms for three left pending at launch, start included |
+| The same through the real core and the local Stalwart | 0.06-0.14 ms; 79 ms for a first sync's 14 recent unread mails as one summary, the announcer's start included |
 | A banner button, main-thread CPU to the row off the list | median 0.17-0.28 ms, p95 under 1.2 ms |
 | A banner button: app activated / frontmost / panel shown | 0 / 0 / 0 of 20 |
 | Banner click to the single letter on screen (not key) | median 8.6-12 ms, p95 20-45 ms; Esc left it open 0 of 10 times |
@@ -153,7 +154,8 @@ announce, so the flow imports its new mail into the Inbox over JMAP.
 
 ## What this gives up, and what is open
 
-- A code mail's main action is two clicks away on the system's UI.
+- Putting away a code mail without copying, or erasing from a banner, takes
+  a click into the letter first.
 - Each code costs a category; categories of banners still on screen are kept,
   the rest are dropped at the next registration.
 - Nothing here has been seen on a real screen: the prompt, the banners, the

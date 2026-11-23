@@ -96,6 +96,12 @@ impl<'a> SyncBatch<'a> {
     ///
     /// Actions still queued for this message are re-applied after the
     /// server's state is written (see the crate docs).
+    ///
+    /// A message stored for the first time is recorded as an arrival in
+    /// the same transaction (see
+    /// [`Store::deliverable_arrivals`](crate::Store::deliverable_arrivals)),
+    /// whichever kind of pass stores it, and only the first time its remote
+    /// id is ever stored.
     pub fn upsert(&mut self, message: &FetchedMessage, body: &Body<'_>) -> Result<Upserted> {
         upsert(&self.tx, self.account, message, body)
     }
@@ -160,39 +166,12 @@ impl<'a> SyncBatch<'a> {
         Ok(())
     }
 
-    /// Records a message this batch stores for the first time as new
-    /// mail to announce (see [`Store::take_arrivals`](crate::Store::take_arrivals)),
-    /// in the same transaction as the message itself. A message recorded
-    /// once, ever, is never recorded again, even if it was removed and
-    /// stored anew since.
-    pub fn note_arrival(&mut self, remote_id: &str, received_at: doormat_model::Timestamp) -> Result<()> {
-        self.tx
-            .prepare_cached(
-                "INSERT OR IGNORE INTO arrivals (account_id, remote_id, received_at) VALUES (?1, ?2, ?3)",
-            )?
-            .execute(params![self.account.0, remote_id, received_at])?;
-        Ok(())
-    }
-
-    /// Marks the account's change feed as followed to its end (see
-    /// [`Account::caught_up`](crate::Account)): from now on, messages it
-    /// stores for the first time are new mail. Commit it with the page
-    /// that reached the end.
-    pub fn set_caught_up(&mut self) -> Result<()> {
-        self.tx
-            .prepare_cached("UPDATE accounts SET caught_up = 1 WHERE id = ?1 AND caught_up = 0")?
-            .execute([self.account.0])?;
-        Ok(())
-    }
-
     /// Ends a relisting: clears [`Account::relisting`](crate::Account) and
-    /// its marks, and counts the account as caught up again. Commit it
-    /// together with the removal of what the listing no longer contained.
+    /// its marks. Commit it together with the removal of what the listing
+    /// no longer contained.
     pub fn finish_relist(&mut self) -> Result<()> {
-        self.tx.execute(
-            "UPDATE accounts SET relisting = 0, caught_up = 1 WHERE id = ?1",
-            [self.account.0],
-        )?;
+        self.tx
+            .execute("UPDATE accounts SET relisting = 0 WHERE id = ?1", [self.account.0])?;
         self.tx
             .execute("DELETE FROM relist_seen WHERE account_id = ?1", [self.account.0])?;
         Ok(())
@@ -432,6 +411,12 @@ fn upsert(tx: &Transaction<'_>, account: AccountId, m: &FetchedMessage, body: &B
         .execute(params![id, m.subject, index.sender, index.recipients, text, index.files])?;
     }
 
+    if existing.is_none() {
+        tx.prepare_cached(
+            "INSERT OR IGNORE INTO arrivals (account_id, remote_id, received_at, recorded_at) VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![account.0, m.remote_id, m.received_at, actions::now()])?;
+    }
     actions::reapply_pending(tx, account, &m.remote_id, MessageId(id))?;
     refresh_role(tx, MessageId(id))?;
     tx.prepare_cached("DELETE FROM unfetched WHERE account_id = ?1 AND remote_id = ?2")?
