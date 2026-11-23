@@ -167,6 +167,18 @@ fn parse_reply(input: &str) -> Option<Reply> {
     if let Some(e) = get("error") {
         return Some(Reply::Error(e));
     }
+    // Google's own error page (`accounts.google.com/signin/oauth/error`),
+    // pasted instead of a redirect: `authError` is base64 of a small record
+    // that starts with the error's name.
+    if let Some(blob) = get("authError") {
+        let bytes = crate::mime::decode_base64(&blob).unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        let name = ["client_user_mismatch", "org_internal", "admin_policy_enforced", "access_denied", "invalid_client", "disallowed_useragent"]
+            .into_iter()
+            .find(|n| text.contains(n))
+            .unwrap_or("unknown error");
+        return Some(Reply::Error(name.to_owned()));
+    }
     Some(Reply::Code {
         code: get("code").filter(|c| !c.is_empty())?,
         state: get("state"),
@@ -277,6 +289,9 @@ pub async fn sign_in(http: &reqwest::Client, client: &GoogleClient, options: Sig
         }
     };
     let code = match reply {
+        Reply::Error(e) if crate::auth::owner_only(&e) => {
+            return Err(BackendError::Auth(format!("{} ({e})", crate::auth::CLIENT_OWNER_ONLY)));
+        }
         Reply::Error(e) => return Err(BackendError::Auth(format!("Google did not grant access ({e})"))),
         Reply::Code { state: Some(s), .. } if s != req.state => {
             return Err(BackendError::Auth(
@@ -336,6 +351,7 @@ mod tests {
     fn the_request_asks_for_offline_access_with_pkce() {
         let client = GoogleClient {
             client_id: "id.apps.googleusercontent.com".into(),
+            project_id: None,
             client_secret: Some("s".into()),
             auth_uri: "https://accounts.google.com/o/oauth2/auth".into(),
             token_uri: "https://oauth2.googleapis.com/token".into(),
@@ -371,6 +387,12 @@ mod tests {
         assert_eq!(
             parse_reply("http://127.0.0.1:5000/?error=access_denied&state=st"),
             Some(Reply::Error("access_denied".into()))
+        );
+        // Google's error page for a Personal client used by another account.
+        let blob = base64::engine::general_purpose::URL_SAFE.encode(b"\n\x14client_user_mismatch\x12\x05other");
+        assert_eq!(
+            parse_reply(&format!("https://accounts.google.com/signin/oauth/error?authError={blob}&client_id=x")),
+            Some(Reply::Error("client_user_mismatch".into()))
         );
         assert_eq!(parse_reply(""), None);
         assert_eq!(parse_reply("/favicon.ico"), None);

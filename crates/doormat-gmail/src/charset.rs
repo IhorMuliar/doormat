@@ -1,9 +1,11 @@
 //! Turning bytes in the sender's charset into text.
 //!
-//! Gmail hands over body parts with their transfer encoding (base64,
-//! quoted-printable) removed but in their original charset, so the backend
-//! decodes them itself, by the WHATWG Encoding Standard's label table
-//! (`encoding_rs`), the same table browsers use for mail and web pages.
+//! Gmail hands over body parts with their transfer encoding removed and,
+//! as observed on a live mailbox, already converted to UTF-8, and header
+//! values with their encoded words decoded. This is the fallback for bytes
+//! that are not UTF-8 after all, and for encoded words Gmail left in place:
+//! the WHATWG Encoding Standard's label table (`encoding_rs`), the same
+//! table browsers use for mail and web pages.
 
 use encoding_rs::{Encoding, UTF_8};
 

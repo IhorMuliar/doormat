@@ -172,6 +172,9 @@ pub struct Account {
     pub cursor: Option<Cursor>,
     /// A full relisting is in progress (see [`Store::begin_relist`]).
     pub relisting: bool,
+    /// For a Google account, the name of the OAuth client it signs in
+    /// through; `None` means the only one stored.
+    pub oauth_client: Option<String>,
 }
 
 /// One message in full, as shown when it is opened.
@@ -332,6 +335,18 @@ impl Store {
         Ok(AccountId(self.conn.last_insert_rowid()))
     }
 
+    /// Records the OAuth client a Google account signs in through (`None`:
+    /// the only one stored).
+    pub fn set_oauth_client(&mut self, id: AccountId, client: Option<&str>) -> Result<()> {
+        let n = self
+            .conn
+            .execute("UPDATE accounts SET oauth_client = ?2 WHERE id = ?1", params![id.0, client])?;
+        if n == 0 {
+            return Err(StoreError::UnknownAccount(id));
+        }
+        Ok(())
+    }
+
     /// Removes an account with all its mailboxes, messages and queued actions.
     pub fn remove_account(&mut self, id: AccountId) -> Result<()> {
         let n = self
@@ -346,7 +361,7 @@ impl Store {
     /// Every account, in the order they were added.
     pub fn accounts(&self) -> Result<Vec<Account>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, kind, address, server_url, cursor, relisting FROM accounts ORDER BY id",
+            "SELECT id, kind, address, server_url, cursor, relisting, oauth_client FROM accounts ORDER BY id",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -356,11 +371,12 @@ impl Store {
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, Option<String>>(4)?,
                 r.get::<_, bool>(5)?,
+                r.get::<_, Option<String>>(6)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, kind, address, server_url, cursor, relisting) = row?;
+            let (id, kind, address, server_url, cursor, relisting, oauth_client) = row?;
             out.push(Account {
                 id: AccountId(id),
                 kind: AccountKind::parse(&kind)
@@ -369,6 +385,7 @@ impl Store {
                 server_url,
                 cursor: cursor.map(Cursor),
                 relisting,
+                oauth_client,
             });
         }
         Ok(out)

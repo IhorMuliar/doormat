@@ -636,6 +636,7 @@ mod tests {
     fn bad_api_addresses_are_configuration_errors() {
         let client = GoogleClient {
             client_id: "c".into(),
+            project_id: None,
             client_secret: None,
             auth_uri: crate::auth::AUTH_URI.into(),
             token_uri: crate::auth::TOKEN_URI.into(),

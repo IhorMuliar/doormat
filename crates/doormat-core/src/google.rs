@@ -1,15 +1,25 @@
-//! Google accounts: where the OAuth client and each account's refresh token
-//! are kept, and the sign-in, for the CLI now and the window later.
+//! Google accounts: the OAuth clients they sign in through, each account's
+//! refresh token, and the sign-in, for the CLI now and the window later.
 //!
-//! Both live in the [`SecretStore`] (the Keychain, service `doormat`):
+//! Everything lives in the [`SecretStore`] (the Keychain, service
+//! `doormat`):
 //!
-//! - The OAuth client of the owner's Cloud project, one item under the
-//!   account name [`GOOGLE_CLIENT_ITEM`], stored as Google's own client
-//!   JSON (`{"installed": {...}}`). Imported once from the file the Cloud
-//!   console downloads ([`import_client`]).
-//! - Each Gmail account's refresh token, under the account's address like a
-//!   password, but wrapped so it can never be mistaken for one:
-//!   `{"type":"google-oauth-refresh-token","refresh_token":"..."}`.
+//! - **Clients, by name.** Google's "Personal" user type lets a Cloud
+//!   project's client be authorised only by the one account that created
+//!   it, without the unverified-app screen or the 7-day token expiry, so
+//!   the owner has one client per Google account (and perhaps a shared
+//!   External one). Each is stored as Google's own client JSON under
+//!   `google-client:<name>`; the names are listed in the item
+//!   [`CLIENT_LIST_ITEM`]. The account records the name of its client
+//!   (`accounts.oauth_client`).
+//! - **One refresh token per account**, under the account's address like a
+//!   password, wrapped so it can never be mistaken for one and naming the
+//!   client that issued it:
+//!   `{"type":"google-oauth-refresh-token","client":"<name>","refresh_token":"..."}`.
+//!   A sign-in through another client replaces it whole.
+//! - The single client of earlier builds, item [`LEGACY_CLIENT_ITEM`], is
+//!   moved to the named scheme the first time clients are read: under its
+//!   project id (or `default`), and the old item removed.
 //!
 //! Access tokens are never stored: the backend keeps them in memory.
 
@@ -21,9 +31,15 @@ use doormat_gmail::{GoogleClient, Mode, SignIn};
 use crate::facade::{CoreError, CoreResult};
 use crate::secrets::{Secret, SecretStore};
 
-/// The Keychain account name of the Google OAuth client. Not an address, so
-/// it can never collide with an account's own item.
-pub const GOOGLE_CLIENT_ITEM: &str = "google-oauth-client";
+/// Where earlier builds kept their one Google client.
+pub const LEGACY_CLIENT_ITEM: &str = "google-oauth-client";
+
+/// The Keychain item listing the stored clients' names. Not an address,
+/// so it never collides with an account's own item.
+pub const CLIENT_LIST_ITEM: &str = "google-oauth-clients";
+
+/// The name a client gets when its file names no project.
+pub const DEFAULT_CLIENT_NAME: &str = "default";
 
 /// The `type` of a stored refresh token.
 const REFRESH_TYPE: &str = "google-oauth-refresh-token";
@@ -31,49 +47,175 @@ const REFRESH_TYPE: &str = "google-oauth-refresh-token";
 /// How long a sign-in waits for the owner to finish in the browser.
 pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// Reads the client file Google's Cloud console downloads and stores the
-/// client in `secrets`, replacing any earlier one. Returns the client id
-/// (not secret) to confirm what was stored; the secret is never shown.
-pub fn import_client(secrets: &dyn SecretStore, json: &str) -> CoreResult<String> {
-    let client = GoogleClient::from_google_json(json).map_err(CoreError::Invalid)?;
-    secrets.set(GOOGLE_CLIENT_ITEM, &Secret::new(client.to_json()))?;
-    Ok(client.client_id)
+/// A stored client and its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedClient {
+    pub name: String,
+    pub client: GoogleClient,
 }
 
-/// The stored Google OAuth client, or a settings error that says how to
-/// import one.
-pub fn client(secrets: &dyn SecretStore) -> CoreResult<GoogleClient> {
-    let item = secrets.get(GOOGLE_CLIENT_ITEM)?.ok_or_else(|| {
-        CoreError::Invalid(
+fn item(name: &str) -> String {
+    format!("google-client:{name}")
+}
+
+/// Names are short and plain, as they go into Keychain account names and
+/// command lines: letters, digits, `.`, `_`, `-`.
+fn check_name(name: &str) -> CoreResult<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 63
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(CoreError::Invalid(format!(
+            "{name:?} cannot name a Google client: use letters, digits, '.', '_' or '-'"
+        )))
+    }
+}
+
+fn names(secrets: &dyn SecretStore) -> CoreResult<Vec<String>> {
+    let Some(list) = secrets.get(CLIENT_LIST_ITEM)? else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str::<Vec<String>>(list.expose())
+        .map_err(|_| CoreError::Invalid(format!("the keychain item {CLIENT_LIST_ITEM} is not a list of names")))
+}
+
+fn set_names(secrets: &dyn SecretStore, names: &[String]) -> CoreResult<()> {
+    secrets.set(CLIENT_LIST_ITEM, &Secret::new(serde_json::json!(names).to_string()))?;
+    Ok(())
+}
+
+/// Moves the client of earlier builds to the named scheme, once.
+fn migrate_legacy(secrets: &dyn SecretStore) -> CoreResult<()> {
+    let Some(old) = secrets.get(LEGACY_CLIENT_ITEM)? else {
+        return Ok(());
+    };
+    let client = GoogleClient::from_google_json(old.expose())
+        .map_err(|e| CoreError::Invalid(format!("the stored Google client ({LEGACY_CLIENT_ITEM}): {e}")))?;
+    let mut list = names(secrets)?;
+    let base = client.project_id.clone().unwrap_or_else(|| DEFAULT_CLIENT_NAME.to_owned());
+    let mut name = base.clone();
+    let mut n = 2;
+    while list.contains(&name) {
+        // A name already taken by an imported client: keep both.
+        if client_named(secrets, &name)?.client == client {
+            break;
+        }
+        name = format!("{base}-{n}");
+        n += 1;
+    }
+    secrets.set(&item(&name), &Secret::new(client.to_json()))?;
+    if !list.contains(&name) {
+        list.push(name);
+        set_names(secrets, &list)?;
+    }
+    secrets.delete(LEGACY_CLIENT_ITEM)?;
+    Ok(())
+}
+
+fn client_named(secrets: &dyn SecretStore, name: &str) -> CoreResult<NamedClient> {
+    let stored = secrets
+        .get(&item(name))?
+        .ok_or_else(|| CoreError::Invalid(format!("no Google client called {name:?} is stored")))?;
+    let client = GoogleClient::from_google_json(stored.expose())
+        .map_err(|e| CoreError::Invalid(format!("the stored Google client {name:?}: {e}")))?;
+    Ok(NamedClient {
+        name: name.to_owned(),
+        client,
+    })
+}
+
+/// Every stored client, in the order they were imported (the client of an
+/// earlier build is moved to the named scheme first).
+pub fn clients(secrets: &dyn SecretStore) -> CoreResult<Vec<NamedClient>> {
+    migrate_legacy(secrets)?;
+    names(secrets)?.iter().map(|n| client_named(secrets, n)).collect()
+}
+
+/// Reads the client file Google's Cloud console downloads and stores the
+/// client under `name` (by default the file's `project_id`, or
+/// [`DEFAULT_CLIENT_NAME`]), replacing a client of that name. Returns what
+/// was stored, to confirm it; the secret is never shown.
+pub fn import_client(secrets: &dyn SecretStore, json: &str, name: Option<&str>) -> CoreResult<NamedClient> {
+    let client = GoogleClient::from_google_json(json).map_err(CoreError::Invalid)?;
+    migrate_legacy(secrets)?;
+    let name = name
+        .map(str::to_owned)
+        .or_else(|| client.project_id.clone())
+        .unwrap_or_else(|| DEFAULT_CLIENT_NAME.to_owned());
+    check_name(&name)?;
+    secrets.set(&item(&name), &Secret::new(client.to_json()))?;
+    let mut list = names(secrets)?;
+    if !list.contains(&name) {
+        list.push(name.clone());
+        set_names(secrets, &list)?;
+    }
+    Ok(NamedClient { name, client })
+}
+
+/// Removes a stored client. The caller makes sure no account uses it
+/// (`Syncer::remove_google_client` does).
+pub fn remove_client(secrets: &dyn SecretStore, name: &str) -> CoreResult<()> {
+    let mut list = names(secrets)?;
+    if !list.iter().any(|n| n == name) {
+        return Err(CoreError::Invalid(format!("no Google client called {name:?} is stored")));
+    }
+    secrets.delete(&item(name))?;
+    list.retain(|n| n != name);
+    set_names(secrets, &list)
+}
+
+/// The client called `name`, or, with no name, the only one stored. With
+/// several stored and no name, or none at all, a settings error that says
+/// what to do.
+pub fn choose_client(secrets: &dyn SecretStore, name: Option<&str>) -> CoreResult<NamedClient> {
+    let all = clients(secrets)?;
+    if let Some(name) = name {
+        return all.into_iter().find(|c| c.name == name).ok_or_else(|| {
+            CoreError::Invalid(format!(
+                "no Google client called {name:?} is stored (see `doormat google-client list`)"
+            ))
+        });
+    }
+    match all.len() {
+        0 => Err(CoreError::Invalid(
             "no Google OAuth client is set up: run `doormat google-client import <file>` with the client file \
              from the Google Cloud console"
                 .into(),
-        )
-    })?;
-    GoogleClient::from_google_json(item.expose()).map_err(|e| CoreError::Invalid(format!("the stored Google client: {e}")))
+        )),
+        1 => Ok(all.into_iter().next().expect("one")),
+        _ => Err(CoreError::Invalid(format!(
+            "several Google clients are stored ({}); choose one with --client",
+            all.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", ")
+        ))),
+    }
 }
 
-/// A refresh token as it is stored under the account's address.
-pub(crate) fn wrap_refresh_token(token: &str) -> Secret {
-    Secret::new(serde_json::json!({ "type": REFRESH_TYPE, "refresh_token": token }).to_string())
+/// A refresh token as it is stored under the account's address, naming the
+/// client that issued it.
+pub(crate) fn wrap_refresh_token(token: &str, client: &str) -> Secret {
+    Secret::new(serde_json::json!({ "type": REFRESH_TYPE, "client": client, "refresh_token": token }).to_string())
 }
 
-/// The refresh token in a stored item, or `None` when the item is not one
-/// (a password, say).
-pub(crate) fn unwrap_refresh_token(item: &Secret) -> Option<String> {
+/// The refresh token in a stored item and the client it names (`None` for
+/// an item an earlier build wrote), or `None` when the item is not a
+/// Google sign-in (a password, say).
+pub(crate) fn unwrap_refresh_token(item: &Secret) -> Option<(String, Option<String>)> {
     let v: serde_json::Value = serde_json::from_str(item.expose()).ok()?;
-    (v["type"] == REFRESH_TYPE)
-        .then(|| v["refresh_token"].as_str().map(str::to_owned))
-        .flatten()
-        .filter(|t| !t.is_empty())
+    if v["type"] != REFRESH_TYPE {
+        return None;
+    }
+    let token = v["refresh_token"].as_str().filter(|t| !t.is_empty())?.to_owned();
+    Some((token, v["client"].as_str().map(str::to_owned)))
 }
 
 /// A hook that stores a refresh token Google issued in place of the old
-/// one, under `address`. A failure to store is logged, not fatal: the old
-/// token keeps working until Google retires it.
-pub(crate) fn rotation_hook(secrets: Arc<dyn SecretStore>, address: String) -> doormat_gmail::RotationHook {
+/// one, under `address`, for `client`. A failure to store is logged, not
+/// fatal: the old token keeps working until Google retires it.
+pub(crate) fn rotation_hook(secrets: Arc<dyn SecretStore>, address: String, client: String) -> doormat_gmail::RotationHook {
     Arc::new(move |token: &str| {
-        if let Err(e) = secrets.set(&address, &wrap_refresh_token(token)) {
+        if let Err(e) = secrets.set(&address, &wrap_refresh_token(token, &client)) {
             eprintln!("doormat-sync: {address}: storing the renewed Google sign-in failed: {e}");
         }
     })
@@ -83,20 +225,33 @@ pub(crate) fn rotation_hook(secrets: Arc<dyn SecretStore>, address: String) -> d
 /// [`doormat_gmail::oauth`]).
 pub type SignInMode = Mode;
 
-/// Signs in to Google with the stored client and returns the refresh token,
-/// to pass to `add_account` or `sign_in_again` as
-/// `SecretSource::New`. Blocks the calling thread (it runs its own
-/// network runtime) until the owner is done, [`SIGN_IN_TIMEOUT`] at most.
-/// `show` receives what to tell the owner: the authorization address and
-/// what to do with it, never a code or token.
+/// A finished sign-in: the refresh token, and the name of the client it
+/// belongs to, to pass on to `add_account` (as `SecretSource::New` and
+/// `AccountSetup::google_client`) or `sign_in_again`.
+#[derive(Debug, Clone)]
+pub struct SignedIn {
+    pub refresh_token: Secret,
+    pub client: String,
+}
+
+/// Signs in to Google through the stored client `client` (or the only one)
+/// and returns the refresh token. Blocks the calling thread (it runs its
+/// own network runtime) until the owner is done, [`SIGN_IN_TIMEOUT`] at
+/// most. `show` receives what to tell the owner: the authorization address
+/// and what to do with it, never a code or token.
 pub fn sign_in(
     secrets: &dyn SecretStore,
+    client: Option<&str>,
     login_hint: Option<&str>,
     mode: SignInMode,
     show: Box<dyn FnMut(&str) + Send>,
-) -> CoreResult<Secret> {
-    let client = client(secrets)?;
-    sign_in_with(&client, login_hint, mode, show, SIGN_IN_TIMEOUT)
+) -> CoreResult<SignedIn> {
+    let chosen = choose_client(secrets, client)?;
+    let refresh_token = sign_in_with(&chosen.client, login_hint, mode, show, SIGN_IN_TIMEOUT)?;
+    Ok(SignedIn {
+        refresh_token,
+        client: chosen.name,
+    })
 }
 
 /// [`sign_in`] with a given client and timeout, for tests.
@@ -135,23 +290,61 @@ mod tests {
     use super::*;
     use crate::secrets::MemorySecrets;
 
-    #[test]
-    fn the_client_and_tokens_are_stored_recognisably() {
-        let secrets = MemorySecrets::new();
-        assert!(matches!(client(&secrets), Err(CoreError::Invalid(m)) if m.contains("google-client import")));
-        let id = import_client(
-            &secrets,
-            r#"{"installed":{"client_id":"1-x.apps.googleusercontent.com","client_secret":"GOCSPX-s",
-                "auth_uri":"https://accounts.google.com/o/oauth2/auth","token_uri":"https://oauth2.googleapis.com/token"}}"#,
-        )
-        .unwrap();
-        assert_eq!(id, "1-x.apps.googleusercontent.com");
-        assert_eq!(client(&secrets).unwrap().client_secret.as_deref(), Some("GOCSPX-s"));
-        assert!(matches!(import_client(&secrets, "{not json"), Err(CoreError::Invalid(m)) if !m.contains("not json")));
+    const FILE: &str = r#"{"installed":{"client_id":"1-x.apps.googleusercontent.com","project_id":"mail-me",
+        "client_secret":"GOCSPX-s","auth_uri":"https://accounts.google.com/o/oauth2/auth",
+        "token_uri":"https://oauth2.googleapis.com/token"}}"#;
 
-        let wrapped = wrap_refresh_token("1//tok");
+    #[test]
+    fn clients_are_stored_by_name_and_chosen() {
+        let secrets = MemorySecrets::new();
+        assert!(matches!(choose_client(&secrets, None), Err(CoreError::Invalid(m)) if m.contains("google-client import")));
+        let c = import_client(&secrets, FILE, None).unwrap();
+        assert_eq!((c.name.as_str(), c.client.client_id.as_str()), ("mail-me", "1-x.apps.googleusercontent.com"));
+        assert_eq!(choose_client(&secrets, None).unwrap().client.client_secret.as_deref(), Some("GOCSPX-s"));
+        let other = FILE.replace("1-x", "2-y").replace("mail-me", "work");
+        import_client(&secrets, &other, Some("work-personal")).unwrap();
+        assert!(matches!(choose_client(&secrets, None), Err(CoreError::Invalid(m)) if m.contains("--client")));
+        assert_eq!(choose_client(&secrets, Some("work-personal")).unwrap().client.client_id, "2-y.apps.googleusercontent.com");
+        assert!(choose_client(&secrets, Some("nope")).is_err());
+        // Importing under a taken name replaces that client.
+        import_client(&secrets, &FILE.replace("GOCSPX-s", "GOCSPX-new"), Some("mail-me")).unwrap();
+        let all = clients(&secrets).unwrap();
+        assert_eq!(all.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["mail-me", "work-personal"]);
+        assert_eq!(all[0].client.client_secret.as_deref(), Some("GOCSPX-new"));
+        remove_client(&secrets, "mail-me").unwrap();
+        assert_eq!(choose_client(&secrets, None).unwrap().name, "work-personal");
+        assert!(remove_client(&secrets, "mail-me").is_err());
+        assert!(import_client(&secrets, FILE, Some("bad name")).is_err());
+        assert!(matches!(import_client(&secrets, "{not json", None), Err(CoreError::Invalid(m)) if !m.contains("not json")));
+    }
+
+    #[test]
+    fn the_client_of_an_earlier_build_moves_to_the_named_scheme() {
+        let secrets = MemorySecrets::new();
+        // What earlier builds stored: no project id in it.
+        let legacy = GoogleClient::from_google_json(&FILE.replace(r#""project_id":"mail-me","#, "")).unwrap();
+        secrets.set(LEGACY_CLIENT_ITEM, &Secret::new(legacy.to_json())).unwrap();
+        let all = clients(&secrets).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!((all[0].name.as_str(), &all[0].client), (DEFAULT_CLIENT_NAME, &legacy));
+        assert_eq!(secrets.get(LEGACY_CLIENT_ITEM).unwrap(), None);
+        // Only once: reading again changes nothing.
+        assert_eq!(clients(&secrets).unwrap(), all);
+        // With a project id, it is named after its project.
+        let secrets = MemorySecrets::new();
+        let with_project = GoogleClient::from_google_json(FILE).unwrap();
+        secrets.set(LEGACY_CLIENT_ITEM, &Secret::new(with_project.to_json())).unwrap();
+        assert_eq!(choose_client(&secrets, None).unwrap().name, "mail-me");
+    }
+
+    #[test]
+    fn refresh_tokens_are_stored_recognisably_with_their_client() {
+        let wrapped = wrap_refresh_token("1//tok", "mail-me");
         assert!(wrapped.expose().contains(REFRESH_TYPE));
-        assert_eq!(unwrap_refresh_token(&wrapped).as_deref(), Some("1//tok"));
+        assert_eq!(unwrap_refresh_token(&wrapped), Some(("1//tok".into(), Some("mail-me".into()))));
+        // As an earlier build wrote it.
+        let old = Secret::new(r#"{"type":"google-oauth-refresh-token","refresh_token":"1//old"}"#);
+        assert_eq!(unwrap_refresh_token(&old), Some(("1//old".into(), None)));
         assert_eq!(unwrap_refresh_token(&Secret::new("a password")), None);
         assert_eq!(unwrap_refresh_token(&Secret::new(r#"{"type":"other","refresh_token":"x"}"#)), None);
     }

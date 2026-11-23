@@ -202,6 +202,23 @@ async fn refusals_mismatches_and_timeouts_are_auth_errors() {
         Err(BackendError::Auth(m)) => assert!(m.contains("permission"), "{m}"),
         other => panic!("{other:?}"),
     }
+    // A "Personal" client opened by another Google account: Google shows its
+    // error page, and that address is what gets pasted.
+    let (reader, mut writer) = std::io::pipe().unwrap();
+    let show = Box::new(move |text: &str| {
+        if auth_url_in(text).is_some() {
+            use base64::Engine as _;
+            let blob = base64::engine::general_purpose::URL_SAFE.encode(b"\n\x14client_user_mismatch\x12\x02xx");
+            writeln!(writer, "https://accounts.google.com/signin/oauth/error?authError={blob}&client_id=x").unwrap();
+        }
+    });
+    let mode = Mode::Paste(Box::new(std::io::BufReader::new(reader)));
+    match sign_in(&http, &client(&f), options(show), mode).await {
+        Err(BackendError::Auth(m)) => {
+            assert!(m.contains("only works for the account that created it") && m.contains("client_user_mismatch"), "{m}")
+        }
+        other => panic!("{other:?}"),
+    }
     // Nobody comes back.
     let opts = SignIn {
         login_hint: None,

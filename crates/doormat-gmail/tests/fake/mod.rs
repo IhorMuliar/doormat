@@ -76,6 +76,9 @@ pub struct State {
     /// Accept any bearer token: for a second mailbox whose tokens another
     /// fake's token endpoint issues.
     pub open: bool,
+    /// More OAuth clients besides `client_id`: id -> (secret, the refresh
+    /// tokens it issued). A refresh token works only with its own client.
+    pub other_clients: HashMap<String, (String, HashSet<String>)>,
     counter: u64,
 }
 
@@ -214,6 +217,7 @@ impl Fake {
             scripted: VecDeque::new(),
             granted_scope: "https://www.googleapis.com/auth/gmail.modify".into(),
             open: false,
+            other_clients: HashMap::new(),
             counter: 0,
         }));
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -239,6 +243,23 @@ impl Fake {
 
     pub fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Another client on this fake's token endpoint, with one valid
+    /// refresh token; returns its file as the console downloads it.
+    pub fn add_client(&self, id: &str, project: &str, refresh_token: &str) -> String {
+        let secret = format!("{id}-secret");
+        self.state()
+            .other_clients
+            .insert(id.to_owned(), (secret.clone(), [refresh_token.to_owned()].into_iter().collect()));
+        json!({"installed": {
+            "client_id": id, "project_id": project,
+            "auth_uri": format!("{}o/oauth2/auth", self.url),
+            "token_uri": format!("{}token", self.url),
+            "client_secret": secret,
+            "redirect_uris": ["http://localhost"],
+        }})
+        .to_string()
     }
 
     /// The client JSON as Google's console downloads it, pointing at this fake.
@@ -513,13 +534,24 @@ fn handle(
 fn token(s: &mut State, body: &[u8]) -> (u16, Vec<(String, String)>, Value) {
     let form: HashMap<String, String> = url::form_urlencoded::parse(body).into_owned().collect();
     let bad = |e: &str| (400, Vec::new(), json!({"error": e, "error_description": "fake"}));
-    if form.get("client_id") != Some(&s.client_id) || form.get("client_secret") != Some(&s.client_secret) {
+    let id = form.get("client_id").cloned().unwrap_or_default();
+    let primary = id == s.client_id && form.get("client_secret") == Some(&s.client_secret);
+    let other = s
+        .other_clients
+        .get(&id)
+        .is_some_and(|(secret, _)| form.get("client_secret") == Some(secret));
+    if !primary && !other {
         return (401, Vec::new(), json!({"error": "invalid_client", "error_description": "The OAuth client was not found."}));
     }
     match form.get("grant_type").map(String::as_str) {
         Some("refresh_token") => {
             let rt = form.get("refresh_token").cloned().unwrap_or_default();
-            if !s.refresh_tokens.contains(&rt) {
+            let valid = if primary {
+                s.refresh_tokens.contains(&rt)
+            } else {
+                s.other_clients.get(&id).is_some_and(|(_, tokens)| tokens.contains(&rt))
+            };
+            if !valid {
                 return bad("invalid_grant");
             }
             let at = s.issue_access();

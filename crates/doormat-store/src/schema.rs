@@ -35,7 +35,7 @@ pub(crate) const PREFIX: &str = "1 2 3";
 pub(crate) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// The migrations, in order. Never edit one that has shipped; append.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7];
 
 /// Version 1. (Its accounts and message details gained columns in version
 /// 2.)
@@ -333,6 +333,15 @@ UPDATE arrivals SET state = 2 WHERE state = 0;
 INSERT OR IGNORE INTO arrivals (account_id, remote_id, received_at, state, recorded_at)
     SELECT account_id, remote_id, received_at, 2, CAST(strftime('%s', 'now') AS INTEGER) FROM messages;
 ALTER TABLE accounts DROP COLUMN caught_up;
+"#;
+
+/// Version 7: `accounts.oauth_client`, the name of the OAuth client a
+/// Google account signs in through (one client per Google account, each in
+/// the Keychain under its name). `NULL` for JMAP accounts, and for Google
+/// accounts added before clients had names: they use the only client
+/// stored.
+const V7: &str = r#"
+ALTER TABLE accounts ADD COLUMN oauth_client TEXT;
 "#;
 
 /// Brings the schema up to [`VERSION`].

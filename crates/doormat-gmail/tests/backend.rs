@@ -420,6 +420,33 @@ async fn a_nested_mime_tree_decodes_into_body_files_and_headers() {
 }
 
 #[tokio::test]
+async fn parts_gmail_converted_to_utf8_are_read_as_utf8_whatever_they_declare() {
+    // As Gmail delivers them (seen live): the header still says
+    // windows-1251 or iso-8859-1, the bytes are UTF-8, and header values
+    // come decoded.
+    let f = Fake::start(ME);
+    let mut m = simple("conv", 1_800_000_000_000, &["INBOX"], "Привіт, café");
+    m.payload["headers"][4]["value"] = json!("text/plain; charset=windows-1251");
+    m.payload["body"]["data"] = json!(base64_url("Замовлення відправлено — дякуємо, café".as_bytes()));
+    f.state().add(m);
+    let mut h = simple("conv-html", 1_800_000_000_001, &["INBOX"], "x");
+    h.payload["mimeType"] = json!("text/html");
+    h.payload["headers"][4]["value"] = json!("text/html; charset=iso-8859-1");
+    h.payload["body"]["data"] = json!(base64_url("<p>Grüße – naïve</p>".as_bytes()));
+    f.state().add(h);
+    let b = backend(&f);
+    let got = b.fetch(&["conv".to_owned(), "conv-html".to_owned()]).await.unwrap();
+    assert_eq!(got[0].text_plain.as_deref(), Some("Замовлення відправлено — дякуємо, café"));
+    assert_eq!(got[0].subject, "Привіт, café");
+    assert_eq!(got[1].html.as_deref(), Some("<p>Grüße – naïve</p>"));
+}
+
+fn base64_url(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[tokio::test]
 async fn a_single_part_html_message_in_a_legacy_charset() {
     let f = Fake::start(ME);
     f.state().add(load(&f, include_str!("fixtures/message-baltic.json")));
@@ -468,11 +495,15 @@ async fn a_revoked_refresh_token_is_an_auth_error_that_asks_to_sign_in_again() {
         Err(BackendError::Auth(m)) => assert!(m.contains("invalid_grant") && m.contains("sign in again"), "{m}"),
         other => panic!("{other:?}"),
     }
-    // A wrong client is a configuration error, not a sign-in one.
+    // A client Google no longer accepts (deleted or reset in the Cloud
+    // console): also only a sign-in, with a working client, helps.
     let mut c = client(&f);
     c.client_secret = Some("wrong".into());
     let b = GmailBackend::builder(c, "rt-initial").api_base(&f.url).build().unwrap();
-    assert!(matches!(b.mailboxes().await, Err(BackendError::Config(_))));
+    match b.mailboxes().await {
+        Err(BackendError::Auth(m)) => assert!(m.contains("invalid_client") && m.contains("sign in again"), "{m}"),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -496,6 +527,24 @@ async fn rate_limits_are_waited_out_or_reported() {
         status: 403,
         retry_after: None,
         body: json!({"error": {"code": 403, "message": "User Rate Limit Exceeded", "errors": [{"reason": "userRateLimitExceeded"}]}}),
+    });
+    b.mailboxes().await.unwrap();
+    // The per-minute quota as Gmail reported it live: 403, status
+    // RESOURCE_EXHAUSTED, no Retry-After. Waited out like the others.
+    f.state().scripted.push_back(Scripted {
+        path: "/labels".into(),
+        status: 403,
+        retry_after: None,
+        body: json!({"error": {"code": 403, "status": "RESOURCE_EXHAUSTED",
+            "message": "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user' of service 'gmail.googleapis.com' for consumer 'project_number:1'.",
+            "errors": [{"reason": "rateLimitExceeded", "domain": "usageLimits"}]}}),
+    });
+    b.mailboxes().await.unwrap();
+    f.state().scripted.push_back(Scripted {
+        path: "/labels".into(),
+        status: 403,
+        retry_after: None,
+        body: json!({"error": {"code": 403, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded", "errors": [{"reason": "somethingNew"}]}}),
     });
     b.mailboxes().await.unwrap();
     // A long Retry-After ends the call, and later calls fail at once

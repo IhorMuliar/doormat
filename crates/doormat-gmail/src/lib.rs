@@ -36,6 +36,6 @@ pub mod oauth;
 pub mod quota;
 mod wire;
 
-pub use auth::{AUTH_URI, GoogleClient, RotationHook, TOKEN_URI};
+pub use auth::{AUTH_URI, CLIENT_OWNER_ONLY, GoogleClient, RotationHook, TOKEN_URI};
 pub use backend::{API_BASE, GmailBackend, GmailBuilder};
 pub use oauth::{Grant, Mode, SCOPE, SignIn, sign_in};

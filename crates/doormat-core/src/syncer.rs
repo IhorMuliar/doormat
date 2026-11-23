@@ -60,6 +60,9 @@ pub struct AccountTarget<'a> {
     /// Empty while a Google account is being added: the provider names it.
     pub address: &'a str,
     pub server_url: Option<&'a str>,
+    /// For a Google account, the name of the client it signs in through,
+    /// when it is recorded.
+    pub oauth_client: Option<&'a str>,
 }
 
 /// Makes the backend for an account. The sync side is generic over it so
@@ -106,6 +109,12 @@ pub trait Connector: Send + 'static {
     fn current_secret(&self, _backend: &Self::Backend) -> Option<Secret> {
         None
     }
+
+    /// The name of the OAuth client the backend signs in through, for
+    /// recording it on an account that records none yet.
+    fn oauth_client(&self, _backend: &Self::Backend) -> Option<String> {
+        None
+    }
 }
 
 /// JMAP servers (Stalwart, Fastmail) only.
@@ -127,45 +136,46 @@ impl Connector for JmapConnector {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MailConnector;
 
-/// A backend of any supported kind.
+/// A backend of any supported kind. A Gmail backend carries the name of
+/// the client it signs in through.
 pub enum AnyBackend {
     Jmap(JmapBackend),
-    Gmail(GmailBackend),
+    Gmail(GmailBackend, String),
 }
 
 impl Backend for AnyBackend {
     async fn mailboxes(&self) -> BackendResult<Vec<Mailbox>> {
         match self {
             AnyBackend::Jmap(b) => b.mailboxes().await,
-            AnyBackend::Gmail(b) => b.mailboxes().await,
+            AnyBackend::Gmail(b, _) => b.mailboxes().await,
         }
     }
 
     async fn changes(&self, since: Option<&Cursor>) -> BackendResult<Changes> {
         match self {
             AnyBackend::Jmap(b) => b.changes(since).await,
-            AnyBackend::Gmail(b) => b.changes(since).await,
+            AnyBackend::Gmail(b, _) => b.changes(since).await,
         }
     }
 
     async fn fetch(&self, ids: &[RemoteId]) -> BackendResult<Vec<FetchedMessage>> {
         match self {
             AnyBackend::Jmap(b) => b.fetch(ids).await,
-            AnyBackend::Gmail(b) => b.fetch(ids).await,
+            AnyBackend::Gmail(b, _) => b.fetch(ids).await,
         }
     }
 
     async fn apply(&self, id: &RemoteId, action: &Action) -> BackendResult<()> {
         match self {
             AnyBackend::Jmap(b) => b.apply(id, action).await,
-            AnyBackend::Gmail(b) => b.apply(id, action).await,
+            AnyBackend::Gmail(b, _) => b.apply(id, action).await,
         }
     }
 
     async fn account_address(&self) -> BackendResult<Option<String>> {
         match self {
             AnyBackend::Jmap(b) => b.account_address().await,
-            AnyBackend::Gmail(b) => b.account_address().await,
+            AnyBackend::Gmail(b, _) => b.account_address().await,
         }
     }
 
@@ -173,7 +183,7 @@ impl Backend for AnyBackend {
         match self {
             AnyBackend::Jmap(b) => b.push(),
             // Gmail's push needs Cloud Pub/Sub and a relay: polled for now.
-            AnyBackend::Gmail(b) => b.push(),
+            AnyBackend::Gmail(b, _) => b.push(),
         }
     }
 }
@@ -196,19 +206,28 @@ impl Connector for MailConnector {
                 .connect_account(target, secret, secrets)
                 .map(AnyBackend::Jmap),
             AccountKind::Gmail => {
-                let client = crate::google::client(secrets.as_ref())?;
-                let token = crate::google::unwrap_refresh_token(secret).ok_or_else(|| CoreError::SignIn {
-                    address: target.address.to_owned(),
-                    reason: "the saved item is not a Google sign-in".into(),
-                })?;
-                let mut builder = GmailBackend::builder(client, token)
+                let (token, issued_by) =
+                    crate::google::unwrap_refresh_token(secret).ok_or_else(|| CoreError::SignIn {
+                        address: target.address.to_owned(),
+                        reason: "the saved item is not a Google sign-in".into(),
+                    })?;
+                // The account's recorded client, else the one its token
+                // names, else the only one stored.
+                let name = target.oauth_client.map(str::to_owned).or(issued_by);
+                let chosen = crate::google::choose_client(secrets.as_ref(), name.as_deref())?;
+                let mut builder = GmailBackend::builder(chosen.client, token)
                     .api_base(target.server_url.unwrap_or(doormat_gmail::API_BASE).trim())
                     .page_size(GMAIL_PAGE);
                 if !target.address.is_empty() {
                     builder = builder
-                        .on_new_refresh_token(crate::google::rotation_hook(secrets.clone(), target.address.to_owned()));
+                        .on_new_refresh_token(crate::google::rotation_hook(
+                            secrets.clone(),
+                            target.address.to_owned(),
+                            chosen.name.clone(),
+                        ));
                 }
-                builder.build().map(AnyBackend::Gmail).map_err(|source| CoreError::Backend {
+                let name = chosen.name;
+                builder.build().map(|b| AnyBackend::Gmail(b, name)).map_err(|source| CoreError::Backend {
                     address: target.address.to_owned(),
                     source,
                 })
@@ -220,9 +239,16 @@ impl Connector for MailConnector {
         }
     }
 
+    fn oauth_client(&self, backend: &AnyBackend) -> Option<String> {
+        match backend {
+            AnyBackend::Gmail(_, client) => Some(client.clone()),
+            AnyBackend::Jmap(_) => None,
+        }
+    }
+
     fn current_secret(&self, backend: &AnyBackend) -> Option<Secret> {
         match backend {
-            AnyBackend::Gmail(b) => Some(crate::google::wrap_refresh_token(&b.refresh_token())),
+            AnyBackend::Gmail(b, client) => Some(crate::google::wrap_refresh_token(&b.refresh_token(), client)),
             AnyBackend::Jmap(_) => None,
         }
     }
@@ -325,6 +351,7 @@ impl Cancel {
 struct CachedBackend<B> {
     address: String,
     server_url: Option<String>,
+    oauth_client: Option<String>,
     backend: B,
 }
 
@@ -595,9 +622,14 @@ impl<C: Connector> Syncer<C> {
         if !oauth {
             taken(self.store()?, &address)?;
         }
-        let stored = match (&secret, oauth) {
-            (SecretSource::New(s), false) => s.clone(),
-            (SecretSource::New(token), true) => crate::google::wrap_refresh_token(token.expose()),
+        let client = if oauth {
+            Some(crate::google::choose_client(self.secrets.as_ref(), setup.google_client.as_deref())?.name)
+        } else {
+            None
+        };
+        let stored = match (&secret, &client) {
+            (SecretSource::New(s), None) => s.clone(),
+            (SecretSource::New(token), Some(client)) => crate::google::wrap_refresh_token(token.expose(), client),
             (SecretSource::Existing, _) if address.is_empty() => {
                 return Err(CoreError::Invalid("an existing sign-in needs the account's address".into()));
             }
@@ -610,6 +642,7 @@ impl<C: Connector> Syncer<C> {
             kind: setup.kind,
             address: &address,
             server_url: Some(&server_url),
+            oauth_client: client.as_deref(),
         };
         let backend = self.connector.connect_account(&target, &stored, &self.secrets)?;
         let kind = setup.kind;
@@ -637,12 +670,14 @@ impl<C: Connector> Syncer<C> {
         }
         let store = self.store()?;
         let id = store.add_account(setup.kind, &address, Some(&server_url))?;
+        store.set_oauth_client(id, client.as_deref())?;
         store.set_mailboxes(id, &mailboxes)?;
         self.backends.insert(
             id,
             CachedBackend {
                 address,
                 server_url: Some(server_url),
+                oauth_client: client,
                 backend,
             },
         );
@@ -654,9 +689,12 @@ impl<C: Connector> Syncer<C> {
 
     /// Replaces a Gmail account's sign-in with the refresh token of a new
     /// one (what "Sign in again" asks for), after checking with Google that
-    /// it signs in to this account's address and not another. Local mail
-    /// and queued actions are kept.
-    pub fn sign_in_again(&mut self, id: i64, refresh_token: Secret) -> CoreResult<AccountInfo> {
+    /// it signs in to this account's address and not another. `client` is
+    /// the stored client the new sign-in went through: another one than
+    /// before moves the account to it (its token replaces the old one, and
+    /// the account records the new client). `None` keeps the account's
+    /// client. Local mail and queued actions are kept.
+    pub fn sign_in_again(&mut self, id: i64, refresh_token: Secret, client: Option<&str>) -> CoreResult<AccountInfo> {
         let _held = self.lock()?;
         let account = self.store()?.account(AccountId(id))?.ok_or(CoreError::UnknownAccount(id))?;
         if account.kind != AccountKind::Gmail {
@@ -665,11 +703,14 @@ impl<C: Connector> Syncer<C> {
                 account.address
             )));
         }
-        let stored = crate::google::wrap_refresh_token(refresh_token.expose());
+        let wanted = client.map(str::to_owned).or_else(|| account.oauth_client.clone());
+        let client = crate::google::choose_client(self.secrets.as_ref(), wanted.as_deref())?.name;
+        let stored = crate::google::wrap_refresh_token(refresh_token.expose(), &client);
         let target = AccountTarget {
             kind: account.kind,
             address: &account.address,
             server_url: account.server_url.as_deref(),
+            oauth_client: Some(&client),
         };
         let backend = self.connector.connect_account(&target, &stored, &self.secrets)?;
         let named = self
@@ -685,11 +726,13 @@ impl<C: Connector> Syncer<C> {
         }
         let newest = self.connector.current_secret(&backend).unwrap_or(stored);
         self.secrets.set(&account.address, &newest)?;
+        self.store()?.set_oauth_client(account.id, Some(&client))?;
         self.backends.insert(
             account.id,
             CachedBackend {
                 address: account.address.clone(),
                 server_url: account.server_url.clone(),
+                oauth_client: Some(client),
                 backend,
             },
         );
@@ -697,6 +740,52 @@ impl<C: Connector> Syncer<C> {
             .into_iter()
             .find(|a| a.id == id)
             .ok_or(CoreError::UnknownAccount(id))
+    }
+
+    /// The stored Google clients, each with the addresses of the accounts
+    /// that sign in through it (an account that records no client uses the
+    /// one its token names, or the only one stored).
+    pub fn google_clients(&mut self) -> CoreResult<Vec<(crate::google::NamedClient, Vec<String>)>> {
+        let clients = crate::google::clients(self.secrets.as_ref())?;
+        let accounts = self.store()?.accounts()?;
+        let mut out: Vec<(crate::google::NamedClient, Vec<String>)> = clients.into_iter().map(|c| (c, Vec::new())).collect();
+        for a in accounts.iter().filter(|a| a.kind == AccountKind::Gmail) {
+            let issued_by = || {
+                self.secrets
+                    .get(&a.address)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| crate::google::unwrap_refresh_token(&s))
+                    .and_then(|(_, c)| c)
+            };
+            let name = a.oauth_client.clone().or_else(issued_by).or_else(|| {
+                (out.len() == 1).then(|| out[0].0.name.clone())
+            });
+            if let Some(entry) = out.iter_mut().find(|(c, _)| Some(&c.name) == name.as_ref()) {
+                entry.1.push(a.address.clone());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Removes a stored Google client, refused while an account signs in
+    /// through it.
+    pub fn remove_google_client(&mut self, name: &str) -> CoreResult<()> {
+        let users = self
+            .google_clients()?
+            .into_iter()
+            .find(|(c, _)| c.name == name)
+            .map(|(_, users)| users)
+            .ok_or_else(|| CoreError::Invalid(format!("no Google client called {name:?} is stored")))?;
+        if !users.is_empty() {
+            return Err(CoreError::Invalid(format!(
+                "{} still sign{} in through {name:?}; move {} first with `doormat account reauth <id> --client OTHER`",
+                users.join(", "),
+                if users.len() == 1 { "s" } else { "" },
+                if users.len() == 1 { "it" } else { "them" },
+            )));
+        }
+        crate::google::remove_client(self.secrets.as_ref(), name)
     }
 
     /// Removes an account and all its local mail and queued actions. The
@@ -912,18 +1001,34 @@ impl<C: Connector> Syncer<C> {
         };
         if backends
             .get(&id)
-            .is_some_and(|c| c.address != account.address || c.server_url != account.server_url)
+            .is_some_and(|c| {
+                c.address != account.address
+                    || c.server_url != account.server_url
+                    || c.oauth_client != account.oauth_client
+            })
         {
             backends.remove(&id);
         }
         let result = {
             let cached = match backends.entry(id) {
                 Entry::Occupied(e) => e.into_mut(),
-                Entry::Vacant(e) => e.insert(CachedBackend {
-                    address: account.address.clone(),
-                    server_url: account.server_url.clone(),
-                    backend: backend_for(connector, secrets, &account)?,
-                }),
+                Entry::Vacant(e) => {
+                    let backend = backend_for(connector, secrets, &account)?;
+                    // A Google account from before clients had names records
+                    // the one it resolved to, so a client imported later
+                    // never makes its choice ambiguous.
+                    let mut oauth_client = account.oauth_client.clone();
+                    if let Some(name) = connector.oauth_client(&backend).filter(|_| oauth_client.is_none()) {
+                        store.set_oauth_client(id, Some(&name))?;
+                        oauth_client = Some(name);
+                    }
+                    e.insert(CachedBackend {
+                        address: account.address.clone(),
+                        server_url: account.server_url.clone(),
+                        oauth_client,
+                        backend,
+                    })
+                }
             };
             let mut sync = AccountSync::new(store, id, &cached.backend, options);
             let fut = step(&mut sync);
@@ -954,6 +1059,7 @@ fn backend_for<C: Connector>(connector: &C, secrets: &Arc<dyn SecretStore>, acco
         kind: account.kind,
         address: &account.address,
         server_url: account.server_url.as_deref(),
+        oauth_client: account.oauth_client.as_deref(),
     };
     connector.connect_account(&target, &secret, secrets)
 }

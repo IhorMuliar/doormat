@@ -70,6 +70,15 @@ fn h_addresses(h: &[crate::wire::Header], name: &str) -> Vec<Address> {
 }
 
 /// The body pieces of one kind decoded and joined, or `None` without any.
+///
+/// Gmail's `full` format hands text parts over already converted to UTF-8,
+/// while their `Content-Type` still names the sender's charset (seen on a
+/// live mailbox: `windows-1251` and `iso-8859-1` parts arrived as valid
+/// UTF-8). Decoding those bytes by the label would garble every non-ASCII
+/// letter, so bytes that are valid UTF-8 are read as UTF-8, and the label
+/// is used only for bytes that are not, should Gmail ever pass a part
+/// through unconverted. Text in a legacy charset is almost never also
+/// valid UTF-8 once it has letters outside ASCII.
 fn body(parts: &[BodyPart], fetched: &HashMap<String, Vec<u8>>) -> Option<String> {
     let texts: Vec<String> = parts
         .iter()
@@ -79,7 +88,10 @@ fn body(parts: &[BodyPart], fetched: &HashMap<String, Vec<u8>>) -> Option<String
                 Content::Fetch(id) => fetched.get(id)?.clone(),
                 Content::Empty => Vec::new(),
             };
-            Some(charset::decode(&bytes, p.charset.as_deref()))
+            Some(match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(e) => charset::decode(e.as_bytes(), p.charset.as_deref()),
+            })
         })
         .collect();
     (!texts.is_empty()).then(|| texts.join("\n"))

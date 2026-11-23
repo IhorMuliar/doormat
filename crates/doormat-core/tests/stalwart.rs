@@ -66,6 +66,7 @@ impl World {
                 kind: AccountKind::Jmap,
                 address: account.address.clone(),
                 server_url: url(),
+                google_client: None,
             },
             SecretSource::New(Secret::new(account.password.clone())),
         )
@@ -189,6 +190,7 @@ fn a_wrong_password_is_refused_and_leaves_nothing_behind() {
                 kind: AccountKind::Jmap,
                 address: account.address.clone(),
                 server_url: url(),
+                google_client: None,
             },
             SecretSource::New(Secret::new("not-the-password")),
         )
@@ -205,6 +207,7 @@ fn a_wrong_password_is_refused_and_leaves_nothing_behind() {
                 kind: AccountKind::Jmap,
                 address: account.address.clone(),
                 server_url: url(),
+                google_client: None,
             },
             SecretSource::Existing,
         )
@@ -479,6 +482,7 @@ fn a_changed_server_or_a_re_added_account_never_reuses_the_cached_session() {
                 kind: AccountKind::Jmap,
                 address: w.account.address.clone(),
                 server_url: url(),
+                google_client: None,
             },
             SecretSource::Existing,
         )

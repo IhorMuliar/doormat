@@ -135,8 +135,20 @@ impl Doormat {
     }
 
     /// Replaces a Google account's sign-in (see [`Syncer::sign_in_again`]).
-    pub fn sign_in_again(&self, id: i64, refresh_token: Secret) -> CoreResult<AccountInfo> {
-        lock(&self.sync).sign_in_again(id, refresh_token)
+    pub fn sign_in_again(&self, id: i64, refresh_token: Secret, client: Option<&str>) -> CoreResult<AccountInfo> {
+        lock(&self.sync).sign_in_again(id, refresh_token, client)
+    }
+
+    /// The stored Google clients and the accounts using each (see
+    /// [`Syncer::google_clients`]).
+    pub fn google_clients(&self) -> CoreResult<Vec<(crate::google::NamedClient, Vec<String>)>> {
+        lock(&self.sync).google_clients()
+    }
+
+    /// Removes a stored Google client no account uses (see
+    /// [`Syncer::remove_google_client`]).
+    pub fn remove_google_client(&self, name: &str) -> CoreResult<()> {
+        lock(&self.sync).remove_google_client(name)
     }
 
     /// Removes an account and all its local mail and queued actions (see
@@ -313,6 +325,7 @@ mod tests {
             kind: AccountKind::Jmap,
             address: "other@doormat.test".into(),
             server_url: "http://127.0.0.1:1".into(),
+            google_client: None,
         };
         assert!(busy(b.add_account(setup, SecretSource::New(Secret::new("pw")))));
         // The holder's own other calls are excluded too (another thread of

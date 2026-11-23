@@ -12,7 +12,8 @@
 //!   its insides are not this message's body.
 //! - A body part's bytes come inline (`body.data`) or, for a large part,
 //!   as an attachment id that the backend fetches like a file: it is still
-//!   read as the body.
+//!   read as the body. Gmail has already converted them to UTF-8 whatever
+//!   charset the part declares (see `convert::body`).
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};

@@ -5,7 +5,7 @@
 //! | Answer | Becomes |
 //! |---|---|
 //! | 401 | the token is refreshed and the request sent once more; a second 401 is `Auth` |
-//! | 429, or 403 `rateLimitExceeded` / `userRateLimitExceeded` / `dailyLimitExceeded` / `quotaExceeded` | waited out and retried, up to [`RATE_RETRIES`] times while each wait (`Retry-After`, else 1, 2, 4 s) is at most [`MAX_INLINE_WAIT`]; then `RateLimited`, and later calls fail fast until `Retry-After` has passed |
+//! | 429, or 403 `rateLimitExceeded` / `userRateLimitExceeded` / `dailyLimitExceeded` / `quotaExceeded` or status `RESOURCE_EXHAUSTED` (Gmail's "Quota exceeded for quota metric 'Total Query Cost'", seen live without `Retry-After`) | waited out and retried, up to [`RATE_RETRIES`] times while each wait (`Retry-After`, else 1, 2, 4 s) is at most [`MAX_INLINE_WAIT`]; then `RateLimited`, and later calls fail fast until `Retry-After` has passed |
 //! | 403 `domainPolicy` | `Config`: the Workspace admin blocks the app |
 //! | other 403 | `Auth`: the grant lacks the scope |
 //! | 5xx, transport failures | retried twice (1 s, 2 s), then `Network` |
@@ -166,7 +166,10 @@ impl Api {
                 StatusCode::UNAUTHORIZED => {
                     return Err(BackendError::Auth(format!("Gmail refused the access token: {message}")).into());
                 }
-                s if s == StatusCode::TOO_MANY_REQUESTS || (s == StatusCode::FORBIDDEN && rate_reason(&reason)) => {
+                s if s == StatusCode::TOO_MANY_REQUESTS
+                    || (s == StatusCode::FORBIDDEN
+                        && (rate_reason(&reason) || detail.error.status.as_deref() == Some("RESOURCE_EXHAUSTED"))) =>
+                {
                     let wait = retry_after.unwrap_or(self.backoff * (1 << rate_tries.min(5)));
                     if rate_tries < RATE_RETRIES && wait <= MAX_INLINE_WAIT {
                         rate_tries += 1;

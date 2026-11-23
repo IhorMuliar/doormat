@@ -20,6 +20,8 @@ use serde::Deserialize;
 #[derive(Clone, PartialEq, Eq)]
 pub struct GoogleClient {
     pub client_id: String,
+    /// The Cloud project the client belongs to, as Google's file names it.
+    pub project_id: Option<String>,
     /// Google issues a secret to desktop clients too, though it cannot be
     /// kept secret in an installed app; PKCE is what protects the flow. Sent
     /// when present.
@@ -34,6 +36,7 @@ impl fmt::Debug for GoogleClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GoogleClient")
             .field("client_id", &self.client_id)
+            .field("project_id", &self.project_id)
             .field("client_secret", &self.client_secret.as_ref().map(|_| "<redacted>"))
             .field("auth_uri", &self.auth_uri)
             .field("token_uri", &self.token_uri)
@@ -54,6 +57,8 @@ struct ClientFile {
 #[derive(Deserialize)]
 struct ClientEntry {
     client_id: String,
+    #[serde(default)]
+    project_id: Option<String>,
     #[serde(default)]
     client_secret: Option<String>,
     #[serde(default)]
@@ -79,6 +84,7 @@ impl GoogleClient {
         }
         Ok(GoogleClient {
             client_id: entry.client_id.trim().to_owned(),
+            project_id: entry.project_id.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()),
             client_secret: entry.client_secret.filter(|s| !s.is_empty()),
             auth_uri: entry.auth_uri.unwrap_or_else(|| AUTH_URI.to_owned()),
             token_uri: entry.token_uri.unwrap_or_else(|| TOKEN_URI.to_owned()),
@@ -92,6 +98,7 @@ impl GoogleClient {
         serde_json::json!({
             "installed": {
                 "client_id": self.client_id,
+                "project_id": self.project_id,
                 "client_secret": self.client_secret,
                 "auth_uri": self.auth_uri,
                 "token_uri": self.token_uri,
@@ -177,13 +184,28 @@ pub(crate) async fn token_request(
         // Revoked, expired (an app in Testing loses it after 7 days), or the
         // account's password changed: only signing in again helps.
         (_, "invalid_grant") => BackendError::Auth(format!("Google refused the sign-in ({detail}); sign in again")),
+        // A client deleted or reset in the Cloud console, or a secret that
+        // no longer matches: a sign-in with a working client fixes it.
         (_, "invalid_client" | "unauthorized_client") => {
-            BackendError::Config(format!("Google refused the OAuth client ({detail})"))
+            BackendError::Auth(format!("Google refused the OAuth client ({detail}); sign in again"))
         }
+        (_, e) if owner_only(e) => BackendError::Auth(format!("{CLIENT_OWNER_ONLY} ({detail})")),
         (429, _) => BackendError::RateLimited,
         (s, _) if s >= 500 => BackendError::Network(format!("token endpoint: HTTP {s}")),
         (s, _) => BackendError::Protocol(format!("token endpoint: HTTP {s} {detail}")),
     })
+}
+
+/// What a refusal by a client of Google's "Personal" (or "Internal") user
+/// type means for the owner.
+pub const CLIENT_OWNER_ONLY: &str = "this Google client only works for the account that created it; \
+     sign in with that account, or import and choose that account's own client";
+
+/// Google's error names for a client that refuses this account: a
+/// Personal-type client used by another account, an Internal one by an
+/// account outside its organisation, a Workspace that blocks the app.
+pub(crate) fn owner_only(error: &str) -> bool {
+    matches!(error, "client_user_mismatch" | "org_internal" | "admin_policy_enforced")
 }
 
 /// Called with a new refresh token when Google issues one on a refresh, so
@@ -293,7 +315,9 @@ mod tests {
         let e = GoogleClient::from_google_json(r#"{"installed":{"client_secret":"GOCSPX-shh"}}"#).unwrap_err();
         assert!(!e.contains("GOCSPX"), "{e}");
         assert!(GoogleClient::from_google_json(r#"{"other":{}}"#).is_err());
+        assert_eq!(c.project_id.as_deref(), Some("p"));
         let minimal = GoogleClient::from_google_json(r#"{"installed":{"client_id":"x"}}"#).unwrap();
+        assert_eq!(minimal.project_id, None);
         assert_eq!((minimal.auth_uri.as_str(), minimal.token_uri.as_str()), (AUTH_URI, TOKEN_URI));
     }
 }

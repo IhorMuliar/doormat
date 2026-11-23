@@ -23,6 +23,9 @@ pub struct AccountInfo {
     pub failing_actions: u64,
     /// Messages listed by the server but not fetchable so far.
     pub unfetched: u64,
+    /// For a Google account, the name of the OAuth client it signs in
+    /// through (`None`: the only one stored).
+    pub oauth_client: Option<String>,
 }
 
 /// What to set up a new account with.
@@ -33,6 +36,9 @@ pub struct AccountSetup {
     /// The JMAP base URL, e.g. `https://mail.example.com`. For Gmail the
     /// API's address, or empty for Google's own.
     pub server_url: String,
+    /// For Gmail, the name of the stored OAuth client the sign-in used
+    /// (see [`crate::google`]); `None` when only one is stored.
+    pub google_client: Option<String>,
 }
 
 /// The lists the window shows, each across every account.

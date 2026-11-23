@@ -94,6 +94,7 @@ pub(crate) fn account_infos(store: &Store) -> CoreResult<Vec<AccountInfo>> {
                 server_url: a.server_url,
                 synced: a.cursor.is_some(),
                 relisting: a.relisting,
+                oauth_client: a.oauth_client,
             })
         })
         .collect()
