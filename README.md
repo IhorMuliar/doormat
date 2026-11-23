@@ -54,7 +54,7 @@ Keys: ↓/↑ or j/k move, Enter opens in place, ⌫ puts away, ⇧⌫ erases, `
 rescues a junk row, C copies a one-time code, Z takes back, Esc hides.
 
 New mail arrives over a push stream from the server and is announced with a
-banner: one button ("Put away", or "Copy <code> and put away"), and a click
+banner: one button ("Put away", or "Copy & put away" for a code), and a click
 opens just that letter. The app registers itself to open at login; the
 menu-bar menu has the toggle. `doormat watch` prints push events and what
 each pass would announce. Add the account first with

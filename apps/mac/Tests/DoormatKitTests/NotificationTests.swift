@@ -31,7 +31,7 @@ struct BannerRulesTests {
         #expect(banner.categoryID == "mail.code:905114")
         let actions = BannerRules.categories(for: [banner.categoryID]).first { $0.id == banner.categoryID }?.actions
         // One button only: two or more would hide under "Options".
-        #expect(actions?.map(\.title) == ["Copy 905114 and put away"])
+        #expect(actions?.map(\.title) == ["Copy & put away"])
         #expect(actions.map { $0.map { BannerRules.meaning(ofAction: $0.id)?.copying } } == ["905114"])
     }
 
@@ -148,7 +148,7 @@ struct NotificationTests {
         let ids = await arrive(2)   // DigitalOcean (code 905114), Instagram
         #expect(center.added.map(\.id) == ["mail-\(ids[0])", "mail-\(ids[1])"])
         #expect(center.added[0].body.hasPrefix("Code 905114"))
-        #expect(center.actions(of: "mail-\(ids[0])").map(\.title) == ["Copy 905114 and put away"])
+        #expect(center.actions(of: "mail-\(ids[0])").map(\.title) == ["Copy & put away"])
         #expect(center.actions(of: "mail-\(ids[1])").map(\.title) == ["Put away"])
         #expect(announcer.bannersTracked == 2)
         // The arrival also reads the list, so the rows are there.
@@ -643,7 +643,7 @@ struct NotificationTests {
         let id = core.deliver(Sample.incoming[0], receivedAt: now)
         a.arrived([try! core.row(id: id)!], heardAt: 0)
         await pump(a)
-        #expect(off.actions(of: "mail-\(id)").map(\.title) == ["Copy 905114 and put away"])
+        #expect(off.actions(of: "mail-\(id)").map(\.title) == ["Copy & put away"])
     }
 
     @Test func turnedOffBehindTheAppsBackTheRefusedBannerIsNotAcknowledged() async {

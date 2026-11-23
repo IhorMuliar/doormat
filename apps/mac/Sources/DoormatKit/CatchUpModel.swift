@@ -667,7 +667,7 @@ public final class CatchUpModel {
 
     // MARK: Banner actions
 
-    /// A banner's "Put away" or "Copy <code> and put away", run without the
+    /// A banner's "Put away" or "Copy & put away", run without the
     /// panel. The core puts the message away only if it is in the inbox at
     /// that instant (`putAwayIfWaiting`), so a button never acts on mail
     /// handled elsewhere since, even a moment before. When it did, the list

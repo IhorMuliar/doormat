@@ -156,7 +156,7 @@ it is "clean".
    reason, or real spam left to expire.
 4. **The notification view:** built, not yet judged by the owner on screen.
    A banner carries one button, because macOS folds two or more under an
-   "Options" menu: "Copy <code> and put away" when the mail has a one-time
+   "Options" menu: "Copy & put away" when the mail has a one-time
    code, "Put away" otherwise. A click opens just that letter, which closes
    after acting. More than three arrivals in one pass show one summary
    banner that opens the list. See

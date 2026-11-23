@@ -179,10 +179,12 @@ public enum BannerRules {
     /// The categories behind a set of banners: exactly one button each.
     /// macOS puts two or more actions under an "Options" button that must be
     /// clicked first, so the main action is one press only when it is the
-    /// only one: "Copy <code> and put away" for mail with a code, "Put away"
-    /// for any other; everything else is in the letter a click opens. A
-    /// code's button carries the code in its title, and the system takes
-    /// button titles from the category, so each code has its own category.
+    /// only one: "Copy & put away" for mail with a code, "Put away" for any
+    /// other; everything else is in the letter a click opens. The title is
+    /// kept this short because the banner cuts a button off at about twenty
+    /// characters ("Copy 482913 and put a…" on the owner's screen); the code
+    /// itself leads the banner's text. Each code still has its own category,
+    /// because the action's identifier carries the code to copy.
     public static func categories(for categoryIDs: some Sequence<String>) -> Set<BannerCategory> {
         var set: Set<BannerCategory> = [
             BannerCategory(id: letterCategory, actions: [BannerAction(id: putAwayAction, title: "Put away")]),
@@ -191,7 +193,7 @@ public enum BannerRules {
         for id in categoryIDs {
             guard let code = code(ofCategory: id) else { continue }
             set.insert(BannerCategory(id: id, actions: [
-                BannerAction(id: copyActionPrefix + code, title: "Copy \(code) and put away"),
+                BannerAction(id: copyActionPrefix + code, title: "Copy & put away"),
             ]))
         }
         return set

@@ -10,7 +10,7 @@ import Observation
 ///
 /// - **One banner per message**: the sender, the subject, the first line of
 ///   the preview; a one-time code leads the body (`BannerRules.letter`).
-///   One button: "Copy <code> and put away" for a code, else "Put away".
+///   One button: "Copy & put away" for a code, else "Put away".
 /// - **A batch**: one arrivals call with more than
 ///   `BannerRules.batchThreshold` messages not announced yet gets one
 ///   summary banner, which opens the list, instead of a banner each.
