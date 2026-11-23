@@ -1,0 +1,185 @@
+//! The schema and its migrations.
+//!
+//! The database's `PRAGMA user_version` is the number of migrations applied.
+//! Each migration runs in its own transaction together with the version bump,
+//! so a crash mid-upgrade leaves the file at the previous version.
+
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::{Result, StoreError};
+
+/// The tokenizer shared by both full-text tables, and so by every query.
+///
+/// - `unicode61` folds case for Latin and Cyrillic alike (Київ = КИЇВ = київ).
+/// - `remove_diacritics 2` folds Latin diacritics, so Lithuanian `ąžuolas`
+///   is found by `azuolas` and French `café` by `cafe`, in both composed and
+///   decomposed spelling. It leaves Cyrillic letters alone: Ukrainian `й`,
+///   `ї` and `ґ` are letters of their own, not `и`, `і` and `г` with a mark.
+/// - U+02BC (modifier letter apostrophe, the recommended Ukrainian
+///   apostrophe) is a letter to Unicode and would otherwise glue `пʼять`
+///   into one token while `п'ять` and `п’ять` split; making it a separator
+///   gives all three spellings the same tokens.
+pub(crate) const TOKENIZE: &str = "unicode61 remove_diacritics 2 separators 'ʼ'";
+
+/// Prefix lengths with their own index. The benchmark (`examples/bench`)
+/// measured, at 250,000 messages: without a prefix index a common 2-letter
+/// prefix takes 50 ms p50 and 1 letter 240 ms; with `'1 2 3'` every 1 to 3
+/// letter prefix takes about 12 ms p95, for 2.5 times the index size.
+/// `'2 3'` saves 12% of that but leaves the first keystroke at 190 ms p95.
+pub(crate) const PREFIX: &str = "1 2 3";
+
+/// The highest schema version this build knows.
+pub(crate) const VERSION: i64 = MIGRATIONS.len() as i64;
+
+/// The migrations, in order. Never edit one that has shipped; append.
+const MIGRATIONS: &[&str] = &[V1];
+
+/// Version 1.
+///
+/// Message ids are assigned in insertion order and never reused; order is by
+/// `received_at` (then id) through indexes, not by id. The benchmark
+/// compared this with ids built from `received_at`, which make newest-first
+/// plain rowid order: that took short-prefix search from about 11 ms to
+/// 0.05 ms at 250,000 messages but made the full-text index 47% larger, and
+/// left the slowest queries (common 4-letter prefixes, two common words)
+/// where they were.
+const V1: &str = r#"
+CREATE TABLE accounts (
+    id       INTEGER PRIMARY KEY,
+    kind     TEXT NOT NULL,
+    address  TEXT NOT NULL,
+    cursor   TEXT
+);
+
+CREATE TABLE mailboxes (
+    id          INTEGER PRIMARY KEY,
+    account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    remote_id   TEXT NOT NULL,
+    name        TEXT NOT NULL,
+    role        INTEGER NOT NULL,
+    UNIQUE (account_id, remote_id)
+);
+
+-- One row per message, holding only what a list row shows, so that list
+-- queries touch few pages. `role` is the most significant role among the
+-- message's mailboxes (see `RoleRank`), NULL when it is in none.
+CREATE TABLE messages (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id       INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    remote_id        TEXT NOT NULL,
+    received_at      INTEGER NOT NULL,
+    role             INTEGER,
+    seen             INTEGER NOT NULL,
+    flagged          INTEGER NOT NULL,
+    has_attachments  INTEGER NOT NULL,
+    sender_name      TEXT,
+    sender_email     TEXT,
+    subject          TEXT NOT NULL,
+    preview          TEXT NOT NULL,
+    fts_hash         INTEGER NOT NULL,
+    UNIQUE (account_id, remote_id)
+);
+CREATE INDEX messages_role ON messages(role, received_at);
+CREATE INDEX messages_flagged ON messages(received_at) WHERE flagged = 1;
+-- Narrow copy of (id, received_at) so that ordering thousands of search
+-- matches by date reads a small index instead of the wide rows.
+CREATE INDEX messages_time ON messages(id, received_at);
+
+-- Everything else about a message, read only when it is opened.
+CREATE TABLE message_details (
+    message_id              INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    thread_id               TEXT,
+    sent_at                 INTEGER,
+    size                    INTEGER NOT NULL,
+    message_id_header       TEXT,
+    in_reply_to             TEXT NOT NULL,
+    refs                    TEXT NOT NULL,
+    from_addrs              TEXT NOT NULL,
+    to_addrs                TEXT NOT NULL,
+    cc_addrs                TEXT NOT NULL,
+    reply_to_addrs          TEXT NOT NULL,
+    delivered_to            TEXT,
+    list_unsubscribe        TEXT,
+    list_unsubscribe_post   TEXT,
+    authentication_results  TEXT,
+    spam_report             TEXT,
+    body_text               TEXT NOT NULL,
+    html                    TEXT
+);
+
+CREATE TABLE message_mailboxes (
+    message_id  INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    mailbox_id  INTEGER NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    PRIMARY KEY (message_id, mailbox_id)
+) WITHOUT ROWID;
+CREATE INDEX message_mailboxes_mailbox ON message_mailboxes(mailbox_id);
+
+-- `received_at` is the message's, copied so the Files list is an index scan.
+CREATE TABLE attachments (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id   INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    received_at  INTEGER NOT NULL,
+    remote_ref   TEXT NOT NULL,
+    name         TEXT,
+    mime_type    TEXT NOT NULL,
+    size         INTEGER NOT NULL,
+    inline       INTEGER NOT NULL
+);
+CREATE INDEX attachments_message ON attachments(message_id);
+CREATE INDEX attachments_files ON attachments(received_at) WHERE inline = 0;
+
+CREATE VIRTUAL TABLE message_fts USING fts5(
+    subject, sender, recipients, body, attachments,
+    content = '', contentless_delete = 1,
+    tokenize = "{TOKENIZE}", prefix = '{PREFIX}'
+);
+
+-- Files mode: one row per attachment that is not an inline image.
+CREATE VIRTUAL TABLE attachment_fts USING fts5(
+    name, sender, subject,
+    content = '', contentless_delete = 1,
+    tokenize = "{TOKENIZE}", prefix = '{PREFIX}'
+);
+
+-- Foreign-key cascades fire these too, so removing an account cleans the
+-- index.
+CREATE TRIGGER messages_deleted AFTER DELETE ON messages BEGIN
+    DELETE FROM message_fts WHERE rowid = old.id;
+END;
+CREATE TRIGGER attachments_deleted AFTER DELETE ON attachments BEGIN
+    DELETE FROM attachment_fts WHERE rowid = old.id;
+END;
+
+-- Actions applied locally and not yet confirmed by the server.
+CREATE TABLE pending_ops (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    remote_id   TEXT NOT NULL,
+    action      TEXT NOT NULL,
+    class       INTEGER NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    not_before  INTEGER NOT NULL DEFAULT 0,
+    last_error  TEXT,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX pending_ops_message ON pending_ops(account_id, remote_id);
+"#;
+
+/// Brings the schema up to [`VERSION`].
+pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
+    let found: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if found > VERSION {
+        return Err(StoreError::TooNew {
+            found,
+            supported: VERSION,
+        });
+    }
+    for (index, sql) in MIGRATIONS.iter().enumerate().skip(found as usize) {
+        let sql = sql.replace("{TOKENIZE}", TOKENIZE).replace("{PREFIX}", PREFIX);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(&sql)?;
+        tx.pragma_update(None, "user_version", index as i64 + 1)?;
+        tx.commit()?;
+    }
+    Ok(())
+}

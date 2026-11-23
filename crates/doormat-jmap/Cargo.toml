@@ -1,0 +1,22 @@
+[package]
+name = "doormat-jmap"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+doormat-model.workspace = true
+# HTTP/1.1 + HTTP/2 over rustls with the platform verifier (macOS keychain
+# trust). No native-tls, no system proxy lookup, no charset sniffing: JMAP is
+# always UTF-8 JSON. The same client will serve the Gmail API and Graph.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "json"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# Only the async primitives and timers: the caller owns the runtime, which
+# must have its time driver enabled.
+tokio = { version = "1.54.1", default-features = false, features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }

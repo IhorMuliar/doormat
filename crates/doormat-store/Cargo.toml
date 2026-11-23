@@ -1,0 +1,18 @@
+[package]
+name = "doormat-store"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+doormat-model.workspace = true
+thiserror.workspace = true
+# `bundled` compiles SQLite into the binary with FTS5 enabled, so search never
+# depends on the system library's build options or version.
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

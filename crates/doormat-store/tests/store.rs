@@ -1,0 +1,451 @@
+use doormat_model::{Action, Address, AttachmentMeta, Cursor, FetchedMessage, Mailbox, Role};
+use doormat_store::{AccountId, AccountKind, ListKind, MessageId, Store, StoreError};
+
+fn mailboxes() -> Vec<Mailbox> {
+    [
+        ("in", Role::Inbox),
+        ("arch", Role::Archive),
+        ("junk", Role::Junk),
+        ("trash", Role::Trash),
+        ("label", Role::Other),
+    ]
+    .into_iter()
+    .map(|(id, role)| Mailbox { remote_id: id.into(), name: id.into(), role })
+    .collect()
+}
+
+fn setup() -> (Store, AccountId) {
+    let mut s = Store::open_in_memory().unwrap();
+    let a = s.add_account(AccountKind::Jmap, "me@example.com").unwrap();
+    s.set_mailboxes(a, &mailboxes()).unwrap();
+    (s, a)
+}
+
+fn msg(id: &str, at: i64, mailbox: &str, subject: &str) -> FetchedMessage {
+    FetchedMessage {
+        remote_id: id.into(),
+        mailbox_ids: vec![mailbox.into()],
+        received_at: at,
+        subject: subject.into(),
+        from: vec![Address { name: Some("Nova Poshta".into()), email: "info@novaposhta.ua".into() }],
+        to: vec![Address { name: None, email: "me@example.com".into() }],
+        ..Default::default()
+    }
+}
+
+fn subjects(rows: &[doormat_store::MessageRow]) -> Vec<&str> {
+    rows.iter().map(|r| r.subject.as_str()).collect()
+}
+
+#[test]
+fn upsert_is_idempotent_and_reindexes_changes() {
+    let (mut s, a) = setup();
+    let m = msg("r1", 1_700_000_000, "in", "Your order shipped");
+    let id1 = s.upsert_message(a, &m, "tracking link inside", None).unwrap();
+    let id2 = s.upsert_message(a, &m, "tracking link inside", None).unwrap();
+    assert_eq!(id1, id2);
+    assert_eq!(s.count(ListKind::Inbox).unwrap(), 1);
+    assert_eq!(s.search("track", 10, None).unwrap().len(), 1);
+
+    let mut changed = m.clone();
+    changed.subject = "Parcel delivered".into();
+    s.upsert_message(a, &changed, "signed by neighbour", None).unwrap();
+    assert!(s.search("track", 10, None).unwrap().is_empty());
+    assert!(s.search("shipped", 10, None).unwrap().is_empty());
+    assert_eq!(subjects(&s.search("neighb", 10, None).unwrap()), ["Parcel delivered"]);
+    let fts_rows: i64 = s
+        .connection()
+        .query_row("SELECT count(*) FROM message_fts_docsize", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(fts_rows, 1);
+}
+
+#[test]
+fn changed_received_at_reorders_and_keeps_the_id() {
+    let (mut s, a) = setup();
+    let id1 = s.upsert_message(a, &msg("r1", 1000, "in", "one"), "alpha", None).unwrap();
+    s.upsert_message(a, &msg("r2", 2000, "in", "two"), "alpha", None).unwrap();
+    assert_eq!(subjects(&s.search("alpha", 10, None).unwrap()), ["two", "one"]);
+    let id3 = s.upsert_message(a, &msg("r1", 3000, "in", "one"), "alpha", None).unwrap();
+    assert_eq!(id1, id3);
+    assert_eq!(subjects(&s.list(ListKind::Inbox, 10, None).unwrap()), ["one", "two"]);
+    assert_eq!(subjects(&s.search("alpha", 10, None).unwrap()), ["one", "two"]);
+}
+
+#[test]
+fn newest_first_with_out_of_order_inserts_and_paging() {
+    let (mut s, a) = setup();
+    // Inserted in scrambled order, with ties on the same second.
+    let times = [500, 100, 900, 300, 900, 700, 100, 50, 1000, 600];
+    for (i, t) in times.iter().enumerate() {
+        let m = msg(&format!("r{i}"), *t, "in", &format!("s{i}"));
+        s.upsert_message(a, &m, "common word", None).unwrap();
+    }
+    let all = s.list(ListKind::Inbox, 100, None).unwrap();
+    let got: Vec<i64> = all.iter().map(|r| r.received_at).collect();
+    let mut want = times.to_vec();
+    want.sort_unstable_by(|x, y| y.cmp(x));
+    assert_eq!(got, want);
+
+    let hits = s.search("comm", 100, None).unwrap();
+    assert_eq!(hits.iter().map(|r| r.received_at).collect::<Vec<_>>(), want);
+
+    let first = s.search("comm", 4, None).unwrap();
+    let second = s.search("comm", 4, Some(first.last().unwrap().position())).unwrap();
+    let third = s.search("comm", 4, Some(second.last().unwrap().position())).unwrap();
+    let paged: Vec<i64> = first.iter().chain(&second).chain(&third).map(|r| r.received_at).collect();
+    assert_eq!(paged, want);
+    let page = s.list(ListKind::Inbox, 3, Some(all[2].position())).unwrap();
+    assert_eq!(page, all[3..6].to_vec());
+}
+
+#[test]
+fn order_holds_across_accounts_and_extreme_times() {
+    let (mut s, a) = setup();
+    let b = s.add_account(AccountKind::Gmail, "me@gmail.com").unwrap();
+    s.set_mailboxes(b, &mailboxes()).unwrap();
+    s.upsert_message(a, &msg("x", -5, "in", "negative"), "w", None).unwrap();
+    s.upsert_message(b, &msg("x", 1 << 40, "in", "far future"), "w", None).unwrap();
+    s.upsert_message(b, &msg("y", 10, "in", "ten"), "w", None).unwrap();
+    s.upsert_message(a, &msg("y", 10, "in", "ten again"), "w", None).unwrap();
+    let rows = s.list(ListKind::Inbox, 10, None).unwrap();
+    assert_eq!(subjects(&rows), ["far future", "ten again", "ten", "negative"]);
+}
+
+#[test]
+fn prefix_search_folds_case_and_diacritics_in_latin_and_cyrillic() {
+    let (mut s, a) = setup();
+    let docs = [
+        ("u1", "Доставка до Києва", "Ваша посилка прибула у відділення"),
+        ("u2", "ҐАНОК і ЇЖАК", "пʼять товарів"),
+        ("l1", "Užsakymas išsiųstas", "Ąžuolų gatvė Šiauliai"),
+        ("e1", "Café receipt", "Thanks for visiting"),
+    ];
+    for (i, (id, subject, body)) in docs.iter().enumerate() {
+        s.upsert_message(a, &msg(id, 1000 + i as i64, "arch", subject), body, None).unwrap();
+    }
+    let one = |q: &str| subjects(&s.search(q, 10, None).unwrap()).into_iter().map(String::from).collect::<Vec<_>>();
+    assert_eq!(one("києв"), ["Доставка до Києва"]);
+    assert_eq!(one("КИЄВА"), ["Доставка до Києва"]);
+    assert_eq!(one("посил"), ["Доставка до Києва"]);
+    assert_eq!(one("ґанок"), ["ҐАНОК і ЇЖАК"]);
+    assert_eq!(one("їжа"), ["ҐАНОК і ЇЖАК"]);
+    // Ukrainian letters are not folded into others.
+    assert!(one("ганок").is_empty());
+    // Every apostrophe spelling finds the U+02BC one.
+    assert_eq!(one("п'ять"), ["ҐАНОК і ЇЖАК"]);
+    assert_eq!(one("п’ять"), ["ҐАНОК і ЇЖАК"]);
+    assert_eq!(one("issius"), ["Užsakymas išsiųstas"]);
+    assert_eq!(one("ąžuo"), ["Užsakymas išsiųstas"]);
+    assert_eq!(one("siaul"), ["Užsakymas išsiųstas"]);
+    assert_eq!(one("cafe"), ["Café receipt"]);
+    // Decomposed input matches composed text.
+    assert_eq!(one("cafe\u{301}"), ["Café receipt"]);
+    // Prefix of the start of words only.
+    assert!(one("afe").is_empty());
+    // Two terms must both match, in any columns.
+    assert_eq!(one("доставка прибула"), ["Доставка до Києва"]);
+    assert!(one("доставка thanks").is_empty());
+}
+
+#[test]
+fn search_covers_sender_recipients_and_file_names_and_labels_roles() {
+    let (mut s, a) = setup();
+    let mut m = msg("r1", 10, "trash", "Invoice");
+    m.delivered_to = Some("rozetka@owner.example".into());
+    m.cc = vec![Address { name: Some("Olena Kovalenko".into()), email: "olena@work.example".into() }];
+    m.attachments = vec![
+        AttachmentMeta { remote_ref: "b1".into(), name: Some("Рахунок_2024.pdf".into()), mime_type: "application/pdf".into(), size: 1234, inline: false },
+        AttachmentMeta { remote_ref: "b2".into(), name: Some("logo.png".into()), mime_type: "image/png".into(), size: 10, inline: true },
+    ];
+    s.upsert_message(a, &m, "body", None).unwrap();
+    s.upsert_message(a, &msg("r2", 20, "junk", "Cheap pills"), "buy now", None).unwrap();
+
+    for q in ["novap", "Nova", "novaposhta.ua", "info@novap", "rozetka", "kovalen", "olena@work", "рахун", "2024"] {
+        let hits = s.search(q, 10, None).unwrap();
+        assert!(hits.iter().any(|h| h.subject == "Invoice"), "query {q}");
+    }
+    assert!(s.search("logo", 10, None).unwrap().is_empty(), "inline images are not files");
+    let hit = &s.search("invoice", 10, None).unwrap()[0];
+    assert_eq!(hit.role, Some(Role::Trash));
+    assert!(hit.has_attachments);
+    assert_eq!(s.search("pills", 10, None).unwrap()[0].role, Some(Role::Junk));
+
+    let files = s.search_files("рахунок", 10, None).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].name.as_deref(), Some("Рахунок_2024.pdf"));
+    assert_eq!(files[0].message.subject, "Invoice");
+    let msg_id = files[0].message.id;
+    assert_eq!(s.message(msg_id).unwrap().unwrap().attachments[0].0, files[0].id);
+    assert_eq!(s.search_files("nova", 10, None).unwrap().len(), 1, "files by sender");
+    assert!(s.search_files("logo", 10, None).unwrap().is_empty());
+    assert_eq!(s.search_files("", 10, None).unwrap().len(), 1, "empty query lists every file");
+    assert!(s.search_files("...", 10, None).unwrap().is_empty());
+}
+
+#[test]
+fn hostile_queries_never_fail() {
+    let (mut s, a) = setup();
+    s.upsert_message(a, &msg("r1", 10, "in", "AND OR NOT NEAR"), "text \"quoted\" col:value", None).unwrap();
+    let nasty = [
+        "\"", "\"\"", "\"unterminated", "a\"b", "*", "**", "a*b", "^start", "NEAR(a b)", "a OR", "AND",
+        "NOT", "(", ")", "((a)", "col:value", "subject:x", "-x", "+", "{a b}", ":", "'", "''", "\\",
+        "%", "_", "a:b:c", "🙂", "\u{0}", "\u{301}", "ʼ", "😀 NEAR/3", "SELECT * FROM messages;", ";--",
+        "\u{200b}", "a\u{2028}b", &"x".repeat(10_000), &"a ".repeat(500),
+    ];
+    for q in nasty {
+        s.search(q, 10, None).unwrap_or_else(|e| panic!("search {q:?}: {e}"));
+        s.search_files(q, 10, None).unwrap_or_else(|e| panic!("files {q:?}: {e}"));
+    }
+    // Pseudo-random strings over ASCII punctuation, letters and a few
+    // multi-byte characters.
+    let alphabet: Vec<char> = "\"'*^():{}[]-+.,;!?/\\ aZ9йЇąé\u{301}ʼ’🙂\t".chars().collect();
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..3000 {
+        let mut q = String::new();
+        for _ in 0..(x % 12) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            q.push(alphabet[(x % alphabet.len() as u64) as usize]);
+        }
+        x = x.wrapping_add(1);
+        s.search(&q, 5, None).unwrap_or_else(|e| panic!("search {q:?}: {e}"));
+    }
+    // Operator words are searched as words.
+    assert_eq!(s.search("near", 10, None).unwrap().len(), 1);
+    assert_eq!(s.search("\"quoted", 10, None).unwrap().len(), 1);
+    assert_eq!(s.search("col:value", 10, None).unwrap().len(), 1);
+}
+
+#[test]
+fn action_changes_membership_and_queues_atomically() {
+    let (mut s, a) = setup();
+    let mut m = msg("r1", 10, "in", "hello");
+    m.mailbox_ids.push("label".into());
+    let id = s.upsert_message(a, &m, "x", None).unwrap();
+
+    s.apply_action(id, &Action::Dismiss).unwrap();
+    assert_eq!(s.count(ListKind::Inbox).unwrap(), 0);
+    let full = s.message(id).unwrap().unwrap();
+    assert_eq!(full.mailboxes, [("arch".to_string(), Role::Archive)]);
+    assert_eq!(full.role, Some(Role::Archive));
+    assert_eq!(s.pending_operation_count().unwrap(), 1);
+
+    s.apply_action(id, &Action::Trash).unwrap();
+    assert_eq!(s.message(id).unwrap().unwrap().mailboxes, [("trash".to_string(), Role::Trash)]);
+    s.apply_action(id, &Action::SetFlagged(true)).unwrap();
+    assert_eq!(s.count(ListKind::Flagged).unwrap(), 0, "flagged trash is not kept");
+    s.apply_action(id, &Action::Restore).unwrap();
+    assert_eq!(s.message(id).unwrap().unwrap().mailboxes, [("in".to_string(), Role::Inbox)]);
+    assert_eq!(s.count(ListKind::Flagged).unwrap(), 1);
+    s.apply_action(id, &Action::SetSeen(true)).unwrap();
+    assert!(s.list(ListKind::Inbox, 1, None).unwrap()[0].seen);
+
+    // Moves superseded each other; one move, one flag, one seen remain.
+    let mut queued = Vec::new();
+    while let Some(op) = s.next_operation(i64::MAX).unwrap() {
+        queued.push(op.action.clone());
+        s.complete_operation(op.id).unwrap();
+    }
+    assert_eq!(queued, [Action::SetFlagged(true), Action::Restore, Action::SetSeen(true)]);
+
+    // A failing action changes nothing and queues nothing.
+    let mut t = Store::open_in_memory().unwrap();
+    let b = t.add_account(AccountKind::Jmap, "x@y").unwrap();
+    let only_inbox = vec![Mailbox { remote_id: "in".into(), name: "Inbox".into(), role: Role::Inbox }];
+    t.set_mailboxes(b, &only_inbox).unwrap();
+    let id = t.upsert_message(b, &msg("r1", 10, "in", "hello"), "x", None).unwrap();
+    assert!(matches!(t.apply_action(id, &Action::Dismiss), Err(StoreError::MissingMailbox { role: Role::Archive, .. })));
+    assert_eq!(t.count(ListKind::Inbox).unwrap(), 1);
+    assert_eq!(t.pending_operation_count().unwrap(), 0);
+    assert!(matches!(t.apply_action(MessageId(42), &Action::Dismiss), Err(StoreError::UnknownMessage(_))));
+}
+
+#[test]
+fn pending_action_survives_a_sync_until_confirmed() {
+    let (mut s, a) = setup();
+    let m = msg("r1", 10, "in", "hello");
+    let id = s.upsert_message(a, &m, "x", None).unwrap();
+    s.apply_action(id, &Action::Dismiss).unwrap();
+    s.apply_action(id, &Action::SetSeen(true)).unwrap();
+
+    // The server has not seen the actions yet and reports the old state.
+    let mut batch = s.begin_sync(a).unwrap();
+    batch.upsert(&m, "x", None).unwrap();
+    batch.set_cursor(Some(&Cursor("c1".into()))).unwrap();
+    batch.commit().unwrap();
+    assert_eq!(s.count(ListKind::Inbox).unwrap(), 0);
+    let full = s.message(id).unwrap().unwrap();
+    assert_eq!(full.role, Some(Role::Archive));
+    assert!(full.seen);
+    assert_eq!(s.account(a).unwrap().unwrap().cursor, Some(Cursor("c1".into())));
+
+    // Confirmed; the server's state is the truth again.
+    while let Some(op) = s.next_operation(i64::MAX).unwrap() {
+        s.complete_operation(op.id).unwrap();
+    }
+    s.upsert_message(a, &m, "x", None).unwrap();
+    assert_eq!(s.count(ListKind::Inbox).unwrap(), 1);
+}
+
+#[test]
+fn queue_retries_and_gives_up() {
+    let (mut s, a) = setup();
+    let id = s.upsert_message(a, &msg("r1", 10, "in", "a"), "x", None).unwrap();
+    let id2 = s.upsert_message(a, &msg("r2", 11, "in", "b"), "x", None).unwrap();
+    let op1 = s.apply_action(id, &Action::Dismiss).unwrap();
+    let op2 = s.apply_action(id2, &Action::Trash).unwrap();
+
+    let next = s.next_operation(100).unwrap().unwrap();
+    assert_eq!((next.id, next.remote_id.as_str(), next.attempts), (op1, "r1", 0));
+    assert_eq!(s.fail_operation(op1, "network down", Some(200)).unwrap(), 1);
+    // Waiting for its retry, op1 does not block op2.
+    assert_eq!(s.next_operation(100).unwrap().unwrap().id, op2);
+    s.complete_operation(op2).unwrap();
+    assert!(s.next_operation(150).unwrap().is_none());
+    let again = s.next_operation(200).unwrap().unwrap();
+    assert_eq!((again.id, again.attempts, again.last_error.as_deref()), (op1, 1, Some("network down")));
+    assert_eq!(s.fail_operation(op1, "still down", Some(300)).unwrap(), 2);
+    assert_eq!(s.fail_operation(op1, "not found", None).unwrap(), 3);
+    assert_eq!(s.pending_operation_count().unwrap(), 0);
+    // Completing an operation that no longer exists is harmless.
+    s.complete_operation(op1).unwrap();
+}
+
+#[test]
+fn removal_and_account_deletion_clean_the_index() {
+    let (mut s, a) = setup();
+    let mut m = msg("r1", 10, "in", "unique subject");
+    m.attachments = vec![AttachmentMeta { remote_ref: "b".into(), name: Some("ticket.pdf".into()), mime_type: "application/pdf".into(), size: 1, inline: false }];
+    let id = s.upsert_message(a, &m, "x", None).unwrap();
+    s.apply_action(id, &Action::Dismiss).unwrap();
+    let mut batch = s.begin_sync(a).unwrap();
+    batch.remove(&["r1".to_string(), "unknown".to_string()]).unwrap();
+    batch.commit().unwrap();
+    assert!(s.search("unique", 10, None).unwrap().is_empty());
+    assert!(s.search_files("ticket", 10, None).unwrap().is_empty());
+    assert_eq!(s.pending_operation_count().unwrap(), 0);
+
+    let again = s.upsert_message(a, &m, "x", None).unwrap();
+    assert!(again > id, "ids are never reused");
+    s.remove_account(a).unwrap();
+    assert!(s.search("unique", 10, None).unwrap().is_empty());
+    assert!(s.search_files("", 10, None).unwrap().is_empty());
+    let leftovers: i64 = s
+        .connection()
+        .query_row(
+            "SELECT (SELECT count(*) FROM message_details) + (SELECT count(*) FROM attachments)
+             + (SELECT count(*) FROM message_fts_docsize) + (SELECT count(*) FROM attachment_fts_docsize)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(leftovers, 0);
+}
+
+#[test]
+fn mailbox_changes_move_messages_between_lists() {
+    let (mut s, a) = setup();
+    // A mailbox the store has not heard of yet gets a placeholder.
+    s.upsert_message(a, &msg("r1", 10, "new-inbox", "hi"), "x", None).unwrap();
+    assert_eq!(s.count(ListKind::Inbox).unwrap(), 0);
+    let mut boxes = mailboxes();
+    boxes[0].role = Role::Other;
+    boxes.push(Mailbox { remote_id: "new-inbox".into(), name: "Inbox".into(), role: Role::Inbox });
+    s.set_mailboxes(a, &boxes).unwrap();
+    assert_eq!(s.count(ListKind::Inbox).unwrap(), 1);
+    // Removing the mailbox removes the membership and the role with it.
+    boxes.pop();
+    s.set_mailboxes(a, &boxes).unwrap();
+    assert_eq!(s.count(ListKind::Inbox).unwrap(), 0);
+    assert_eq!(s.list(ListKind::Junk, 10, None).unwrap().len(), 0);
+}
+
+#[test]
+fn message_round_trips() {
+    let (mut s, a) = setup();
+    let mut m = msg("r1", 10, "in", "Тема");
+    m.thread_id = Some("t".into());
+    m.sent_at = Some(9);
+    m.size = 4321;
+    m.message_id = Some("abc@x".into());
+    m.in_reply_to = vec!["p@x".into()];
+    m.references = vec!["q@x".into(), "p@x".into()];
+    m.reply_to = vec![Address { name: Some("Ім'я \"з\" лапками".into()), email: "r@x".into() }];
+    m.delivered_to = Some("me+shop@example.com".into());
+    m.list_unsubscribe = Some("<mailto:u@x>".into());
+    m.list_unsubscribe_post = Some("List-Unsubscribe=One-Click".into());
+    m.authentication_results = Some("spf=pass".into());
+    m.spam_report = Some("score=1".into());
+    m.flagged = true;
+    m.attachments = vec![AttachmentMeta { remote_ref: "b".into(), name: None, mime_type: "text/calendar".into(), size: 5, inline: false }];
+    let id = s.upsert_message(a, &m, "Текст листа", Some("<p>Текст листа</p>")).unwrap();
+    let got = s.message(id).unwrap().unwrap();
+    assert_eq!(got.account, a);
+    assert_eq!((got.thread_id.as_deref(), got.sent_at, got.size), (Some("t"), Some(9), 4321));
+    assert_eq!(got.message_id.as_deref(), Some("abc@x"));
+    assert_eq!(got.references, m.references);
+    assert_eq!(got.in_reply_to, m.in_reply_to);
+    assert_eq!((got.from.clone(), got.to.clone(), got.reply_to.clone()), (m.from.clone(), m.to.clone(), m.reply_to.clone()));
+    assert!(got.cc.is_empty());
+    assert_eq!(got.delivered_to, m.delivered_to);
+    assert_eq!(got.text, "Текст листа");
+    assert_eq!(got.html.as_deref(), Some("<p>Текст листа</p>"));
+    assert_eq!(got.attachments.len(), 1);
+    assert_eq!(got.attachments[0].1, m.attachments[0]);
+    assert_eq!((got.list_unsubscribe, got.spam_report), (m.list_unsubscribe, m.spam_report));
+    assert!(got.flagged && !got.seen);
+    let row = &s.list(ListKind::Inbox, 1, None).unwrap()[0];
+    assert_eq!(row.preview, "Текст листа");
+    assert_eq!(row.sender_name.as_deref(), Some("Nova Poshta"));
+    assert!(row.has_attachments, "an unnamed attachment is still a file");
+}
+
+#[test]
+fn reopening_keeps_data_and_refuses_newer_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    {
+        let mut s = Store::open(&path).unwrap();
+        let a = s.add_account(AccountKind::Graph, "me@work.example").unwrap();
+        s.set_mailboxes(a, &mailboxes()).unwrap();
+        s.upsert_message(a, &msg("r1", 10, "in", "persisted"), "x", None).unwrap();
+    }
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.accounts().unwrap()[0].kind, AccountKind::Graph);
+    assert_eq!(s.search("persist", 10, None).unwrap().len(), 1);
+    s.connection().pragma_update(None, "user_version", 99).unwrap();
+    drop(s);
+    assert!(matches!(Store::open(&path), Err(StoreError::TooNew { found: 99, .. })));
+}
+
+#[test]
+fn one_batch_with_repeats_removals_and_rekeys_indexes_only_the_end_state() {
+    let (mut s, a) = setup();
+    let mut batch = s.begin_sync(a).unwrap();
+    batch.upsert(&msg("r1", 300, "in", "first"), "apple", None).unwrap();
+    batch.upsert(&msg("r1", 300, "in", "first"), "banana", None).unwrap();
+    batch.upsert(&msg("r2", 100, "in", "second"), "cherry", None).unwrap();
+    batch.upsert(&msg("r3", 200, "in", "third"), "damson", None).unwrap();
+    batch.remove(&["r3".to_string()]).unwrap();
+    // Moved in time inside the batch.
+    batch.upsert(&msg("r2", 400, "in", "second"), "cherry", None).unwrap();
+    batch.upsert(&msg("r4", 100, "in", "fourth"), "elder", None).unwrap();
+    batch.commit().unwrap();
+
+    assert!(s.search("apple", 10, None).unwrap().is_empty());
+    assert_eq!(subjects(&s.search("banana", 10, None).unwrap()), ["first"]);
+    assert_eq!(subjects(&s.search("cherry", 10, None).unwrap()), ["second"]);
+    assert!(s.search("damson", 10, None).unwrap().is_empty());
+    assert_eq!(subjects(&s.search("elder", 10, None).unwrap()), ["fourth"]);
+    assert_eq!(subjects(&s.list(ListKind::Inbox, 10, None).unwrap()), ["second", "first", "fourth"]);
+
+    // A batch dropped without commit leaves nothing behind.
+    {
+        let mut batch = s.begin_sync(a).unwrap();
+        batch.upsert(&msg("r9", 500, "in", "ghost"), "phantom", None).unwrap();
+    }
+    assert!(s.search("phantom", 10, None).unwrap().is_empty());
+    assert_eq!(s.count(ListKind::Inbox).unwrap(), 3);
+}

@@ -1,0 +1,37 @@
+View this email in your browser
+
+Rust Weekly #214
+
+Hello friends! Here is what happened in the Rust world this week.
+
+Releases
+
+• Rust 1.95 is out with faster incremental builds.
+• Cargo now caches build.rs outputs across workspaces.
+• Nested lists work:
+  1. first
+  2. second
+
+Speaker on stage at RustConf
+
+Talk: Zero-copy parsing in practice
+
+Talk: Async without the tears
+
+> Simplicity is prerequisite for reliability. — E. W. Dijkstra
+
+———
+
+Twitter   Mastodon   RSS
+
+You are receiving this because you subscribed at weekly.example. Unsubscribe · Preferences
+==== links ====
+[View this email in your browser] https://weekly.example/issues/214?utm_source=newsletter
+[Rust 1.95 is out] https://blog.example/2026/11/20/release-1.95.html
+[Twitter] https://twitter.example/rustweekly
+[Mastodon] https://mastodon.example/@rustweekly
+[RSS] https://weekly.example/rss
+[Unsubscribe] https://weekly.example/unsubscribe?u=4d2f9a&id=214
+[Preferences] https://weekly.example/prefs?u=4d2f9a
+==== preview ====
+This week: faster builds, a new release, and three talks worth your time

@@ -1,0 +1,221 @@
+//! Local actions and the queue that carries them to the servers.
+
+use doormat_model::{Action, RemoteId, Role, Timestamp};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use crate::{AccountId, MessageId, OperationId, Result, Store, StoreError, sync};
+
+/// A queued action waiting to be sent to the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOperation {
+    pub id: OperationId,
+    pub account: AccountId,
+    /// The message on the server. Remote, not local, so the operation
+    /// survives the message's local id changing.
+    pub remote_id: RemoteId,
+    pub action: Action,
+    /// Failed attempts so far.
+    pub attempts: u32,
+    pub last_error: Option<String>,
+}
+
+/// Actions in one class overwrite each other's effect, so a newer one
+/// replaces an older one still queued; actions in different classes commute.
+fn class(action: &Action) -> i64 {
+    match action {
+        Action::Dismiss | Action::Trash | Action::Restore => 0,
+        Action::SetSeen(_) => 1,
+        Action::SetFlagged(_) => 2,
+    }
+}
+
+fn encode(action: &Action) -> &'static str {
+    match action {
+        Action::Dismiss => "dismiss",
+        Action::Trash => "trash",
+        Action::Restore => "restore",
+        Action::SetSeen(true) => "seen:1",
+        Action::SetSeen(false) => "seen:0",
+        Action::SetFlagged(true) => "flagged:1",
+        Action::SetFlagged(false) => "flagged:0",
+    }
+}
+
+fn decode(s: &str) -> Result<Action> {
+    Ok(match s {
+        "dismiss" => Action::Dismiss,
+        "trash" => Action::Trash,
+        "restore" => Action::Restore,
+        "seen:1" => Action::SetSeen(true),
+        "seen:0" => Action::SetSeen(false),
+        "flagged:1" => Action::SetFlagged(true),
+        "flagged:0" => Action::SetFlagged(false),
+        other => return Err(StoreError::Corrupt(format!("action {other:?}"))),
+    })
+}
+
+/// Applies an action's effect to the local copy, without queueing it.
+/// Moves replace the whole membership, as the [`Action`] docs describe.
+fn apply_local(conn: &Connection, account: AccountId, id: MessageId, action: &Action) -> Result<()> {
+    let only = |role: Role| -> Result<()> {
+        let mailbox = sync::mailbox_with_role(conn, account, role)?;
+        conn.prepare_cached("DELETE FROM message_mailboxes WHERE message_id = ?1")?
+            .execute([id.0])?;
+        conn.prepare_cached("INSERT INTO message_mailboxes (message_id, mailbox_id) VALUES (?1, ?2)")?
+            .execute(params![id.0, mailbox])?;
+        Ok(())
+    };
+    match action {
+        Action::Dismiss => only(Role::Archive)?,
+        Action::Trash => only(Role::Trash)?,
+        Action::Restore => only(Role::Inbox)?,
+        Action::SetSeen(v) => {
+            conn.prepare_cached("UPDATE messages SET seen = ?2 WHERE id = ?1")?
+                .execute(params![id.0, v])?;
+        }
+        Action::SetFlagged(v) => {
+            conn.prepare_cached("UPDATE messages SET flagged = ?2 WHERE id = ?1")?
+                .execute(params![id.0, v])?;
+        }
+    }
+    Ok(())
+}
+
+/// Re-applies the actions still queued for a message over the server state
+/// a sync has just written. The caller refreshes the message's role.
+pub(crate) fn reapply_pending(
+    conn: &Connection,
+    account: AccountId,
+    remote_id: &str,
+    id: MessageId,
+) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT action FROM pending_ops WHERE account_id = ?1 AND remote_id = ?2 ORDER BY id",
+    )?;
+    let actions: Vec<String> = stmt
+        .query_map(params![account.0, remote_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for a in actions {
+        apply_local(conn, account, id, &decode(&a)?)?;
+    }
+    Ok(())
+}
+
+fn now() -> Timestamp {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as Timestamp)
+        .unwrap_or(0)
+}
+
+impl Store {
+    /// Applies `action` to the local copy and queues it for the server, in
+    /// one transaction: the screen and the queue never disagree.
+    ///
+    /// A queued action of the same kind for the same message (a move, the
+    /// seen marker, or the flag) that the server has not confirmed yet is
+    /// dropped, because the new one decides the end state. That also stops
+    /// an old action, retried late, from overtaking a newer one.
+    pub fn apply_action(&mut self, message: MessageId, action: &Action) -> Result<OperationId> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (account, remote_id): (i64, String) = tx
+            .prepare_cached("SELECT account_id, remote_id FROM messages WHERE id = ?1")?
+            .query_row([message.0], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .ok_or(StoreError::UnknownMessage(message))?;
+        let account = AccountId(account);
+        apply_local(&tx, account, message, action)?;
+        sync::refresh_role(&tx, message)?;
+        tx.prepare_cached("DELETE FROM pending_ops WHERE account_id = ?1 AND remote_id = ?2 AND class = ?3")?
+            .execute(params![account.0, remote_id, class(action)])?;
+        tx.prepare_cached(
+            "INSERT INTO pending_ops (account_id, remote_id, action, class, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?
+        .execute(params![account.0, remote_id, encode(action), class(action), now()])?;
+        let op = OperationId(tx.last_insert_rowid());
+        tx.commit()?;
+        Ok(op)
+    }
+
+    /// The oldest queued action that may be sent at `now` (one whose retry
+    /// time has come), or `None`. It stays queued until
+    /// [`complete_operation`](Store::complete_operation) or
+    /// [`fail_operation`](Store::fail_operation); if the process dies while
+    /// sending, it is sent again, which the backends' idempotent `apply`
+    /// makes safe.
+    pub fn next_operation(&self, now: Timestamp) -> Result<Option<PendingOperation>> {
+        let row: Option<(i64, i64, String, String, i64, Option<String>)> = self
+            .conn
+            .prepare_cached(
+                "SELECT id, account_id, remote_id, action, attempts, last_error FROM pending_ops
+                 WHERE not_before <= ?1 ORDER BY id LIMIT 1",
+            )?
+            .query_row([now], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .optional()?;
+        row.map(|(id, account, remote_id, action, attempts, last_error)| {
+            Ok(PendingOperation {
+                id: OperationId(id),
+                account: AccountId(account),
+                remote_id,
+                action: decode(&action)?,
+                attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+                last_error,
+            })
+        })
+        .transpose()
+    }
+
+    /// The server confirmed the operation: drop it from the queue. Unknown
+    /// ids (an operation superseded while it was being sent) are ignored.
+    pub fn complete_operation(&mut self, id: OperationId) -> Result<()> {
+        self.conn
+            .prepare_cached("DELETE FROM pending_ops WHERE id = ?1")?
+            .execute([id.0])?;
+        Ok(())
+    }
+
+    /// Sending the operation failed. With `retry_at`, it stays queued and is
+    /// offered again from that time, with its attempt count raised; the new
+    /// count is returned so the caller can apply its own limit. With `None`
+    /// it is given up and removed: the local copy keeps the action's effect
+    /// until the next sync of that message shows the server's state.
+    pub fn fail_operation(
+        &mut self,
+        id: OperationId,
+        error: &str,
+        retry_at: Option<Timestamp>,
+    ) -> Result<u32> {
+        match retry_at {
+            Some(at) => {
+                let attempts: Option<i64> = self
+                    .conn
+                    .prepare_cached(
+                        "UPDATE pending_ops SET attempts = attempts + 1, not_before = ?2, last_error = ?3
+                         WHERE id = ?1 RETURNING attempts",
+                    )?
+                    .query_row(params![id.0, at, error], |r| r.get(0))
+                    .optional()?;
+                Ok(attempts.map_or(0, |a| u32::try_from(a).unwrap_or(u32::MAX)))
+            }
+            None => {
+                let attempts: Option<i64> = self
+                    .conn
+                    .prepare_cached("DELETE FROM pending_ops WHERE id = ?1 RETURNING attempts + 1")?
+                    .query_row([id.0], |r| r.get(0))
+                    .optional()?;
+                Ok(attempts.map_or(0, |a| u32::try_from(a).unwrap_or(u32::MAX)))
+            }
+        }
+    }
+
+    /// How many actions are queued, ready or waiting for a retry.
+    pub fn pending_operation_count(&self) -> Result<u64> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT count(*) FROM pending_ops", [], |r| r.get(0))?;
+        Ok(n as u64)
+    }
+}

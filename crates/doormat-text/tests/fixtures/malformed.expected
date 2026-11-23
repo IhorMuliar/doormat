@@ -1,0 +1,26 @@
+Text before body closes the head.
+
+cell one   cell two
+
+row two
+
+Paragraph without end
+
+Second paragraph
+
+unclosed div bold both italic?
+
+• one
+• two
+• three
+
+stray cell outside a table
+
+breaks out of svg
+
+script link keeps label and anchor and protocol relative &amp; <not a tag> 😀 &unknown; ©
+after a br end tag
+==== links ====
+[protocol relative] https://cdn.example/x
+==== preview ====
+Text before body closes the head. cell one cell two row two Paragraph without end Second paragraph unclosed div bold both italic? • one • two • three stray cell outside a table breaks out of svg…

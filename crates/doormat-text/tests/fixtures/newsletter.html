@@ -1,0 +1,46 @@
+<!doctype html>
+<html><head><meta charset="utf-8">
+<style>
+.mobile-only { display: none; }
+@media (max-width: 480px) { .mobile-only { display: block !important; } .desktop-only { display: none !important; } }
+</style></head>
+<body style="background:#eee">
+<div style="display:none;max-height:0;overflow:hidden">This week: faster builds, a new release, and three talks worth your time</div>
+<div style="max-width:600px;margin:0 auto;background:#fff">
+  <table width="100%"><tr>
+    <td><a href="https://weekly.example/issues/214?utm_source=newsletter">View this email in your browser</a></td>
+  </tr></table>
+  <div class="mobile-only">Swipe for more stories</div>
+  <h1>Rust Weekly #214</h1>
+  <p>Hello friends! Here is what happened in the Rust world this week.</p>
+  <h2>Releases</h2>
+  <ul>
+    <li><a href="https://blog.example/2026/11/20/release-1.95.html">Rust 1.95 is out</a> with faster incremental builds.</li>
+    <li>Cargo now caches <code>build.rs</code> outputs across workspaces.</li>
+    <li>Nested lists work:
+      <ol><li>first</li><li>second</li></ol>
+    </li>
+  </ul>
+  <!-- two columns, inline-block, font-size:0 trick -->
+  <div style="font-size:0;text-align:center">
+    <div style="display:inline-block;width:280px;vertical-align:top;font-size:14px">
+      <img src="https://weekly.example/img/talk1.jpg" alt="Speaker on stage at RustConf" width="280">
+      <p><strong>Talk:</strong> Zero-copy parsing in practice</p>
+    </div>
+    <div style="display:inline-block;width:280px;vertical-align:top;font-size:14px">
+      <img src="https://weekly.example/img/talk2.jpg" alt="photo" width="280">
+      <p><strong>Talk:</strong> Async without the tears</p>
+    </div>
+  </div>
+  <blockquote style="border-left:3px solid #ccc;padding-left:8px">Simplicity is prerequisite for reliability. &mdash; E.&nbsp;W.&nbsp;Dijkstra</blockquote>
+  <hr>
+  <table width="100%"><tr>
+    <td><a href="https://twitter.example/rustweekly"><img src="tw.png" alt="Twitter" width="24"></a></td>
+    <td><a href="https://mastodon.example/@rustweekly"><img src="md.png" alt="Mastodon" width="24"></a></td>
+    <td><a href="https://weekly.example/rss"><img src="rss.png" alt="RSS" width="24"></a></td>
+  </tr></table>
+  <p style="font-size:11px;color:#999">You are receiving this because you subscribed at weekly.example.
+  <a href="https://weekly.example/unsubscribe?u=4d2f9a&amp;id=214">Unsubscribe</a> &middot; <a href="https://weekly.example/prefs?u=4d2f9a">Preferences</a></p>
+</div>
+<img src="https://weekly.example/o/4d2f9a.png" width="1" height="1" border="0" alt="">
+</body></html>

@@ -1,0 +1,15 @@
+<head><title>broken</title><meta charset=utf-8>
+Text before body closes the head.
+<table><tr><td>cell one<td>cell two<tr><td>row two
+<p>Paragraph without end<p>Second paragraph</b></i></span>
+<div>unclosed div <b>bold <i>both</b> italic?</i>
+<ul><li>one<li>two<li>three</ul>
+<td>stray cell outside a table
+</table></table></table>
+<svg width="10"><text>svg text is hidden</text><p>breaks out of svg</p>
+<select><option>hidden option</select>
+<a href="javascript:alert(1)">script link keeps label</a> and <a href="#top">anchor</a> and <a href="//cdn.example/x">protocol relative</a>
+&amp;amp; &lt;not a tag&gt; &#x1F600; &unknown; &copy
+<script>document.write("<p>never shown</p>")</script>
+<style>p{color:red}</style><!-- comment --><![CDATA[cdata]]>
+</br>after a br end tag

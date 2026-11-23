@@ -1,0 +1,387 @@
+//! Reading: the lists, one message, and search.
+
+use doormat_model::{AttachmentMeta, Role, Timestamp};
+use rusqlite::{OptionalExtension, Row, params};
+
+use crate::{
+    AccountId, AttachmentId, ListPosition, Message, MessageId, Result, RoleRank, Store, sync,
+};
+
+/// A list the window shows. Each spans every account, newest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ListKind {
+    /// Messages whose list role is Inbox.
+    Inbox,
+    /// Messages whose list role is Junk.
+    Junk,
+    /// Flagged (kept) messages, wherever they are, except in Trash or Junk:
+    /// mail thrown away or judged spam is not "kept".
+    Flagged,
+}
+
+/// One row of a list or of search results: just what the row shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageRow {
+    pub id: MessageId,
+    pub account: AccountId,
+    pub received_at: Timestamp,
+    /// The first `From` address.
+    pub sender_name: Option<String>,
+    pub sender_email: Option<String>,
+    pub subject: String,
+    /// The first 200 characters of the readable text, whitespace collapsed.
+    pub preview: String,
+    pub seen: bool,
+    pub flagged: bool,
+    /// Has at least one attachment that is not an inline image.
+    pub has_attachments: bool,
+    /// The message's list role, so search results can be labelled (Trash,
+    /// Junk, dismissed = Archive). `None` when it is in no mailbox.
+    pub role: Option<Role>,
+}
+
+impl MessageRow {
+    /// This row's place in its list, to continue a page after it.
+    pub fn position(&self) -> ListPosition {
+        ListPosition { received_at: self.received_at, id: self.id.0 }
+    }
+}
+
+/// One result of Files mode: an attachment with the message it came with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentRow {
+    pub id: AttachmentId,
+    pub message: MessageRow,
+    pub name: Option<String>,
+    pub mime_type: String,
+    pub size: u64,
+    /// What the backend needs to download it.
+    pub remote_ref: String,
+}
+
+impl AttachmentRow {
+    /// This row's place in the Files list, to continue a page after it.
+    pub fn position(&self) -> ListPosition {
+        ListPosition { received_at: self.message.received_at, id: self.id.0 }
+    }
+}
+
+/// Terms beyond this many are ignored; nobody types them, and a pasted
+/// paragraph should not turn into a hundred-way intersection.
+const MAX_TERMS: usize = 16;
+
+/// Turns what the owner typed into an FTS5 query, or `None` when nothing
+/// searchable is left.
+///
+/// Every whitespace-separated word becomes a quoted string with a prefix
+/// star, and all must match (in any column). Inside quotes FTS5 treats
+/// every character literally, so operators, brackets, colons and stray
+/// quotes (doubled) are just text, and no input can be a syntax error. A
+/// word with inner punctuation becomes a phrase whose last token is a
+/// prefix: `amazon.co` matches `amazon.com`, `п'ять` matches `пʼять`. Words
+/// with no letter or digit are dropped, because an empty phrase would match
+/// nothing and empty the whole result.
+pub fn fts_query(input: &str) -> Option<String> {
+    let terms: Vec<String> = input
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .take(MAX_TERMS)
+        .map(|w| format!("\"{}\"*", w.replace('"', "\"\"")))
+        .collect();
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" AND "))
+    }
+}
+
+const ROW_COLUMNS: &str = "m.id, m.account_id, m.received_at, m.sender_name, m.sender_email, \
+     m.subject, m.preview, m.seen, m.flagged, m.has_attachments, m.role";
+
+fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, Option<i64>)> {
+    Ok((
+        MessageRow {
+            id: MessageId(r.get(0)?),
+            account: AccountId(r.get(1)?),
+            received_at: r.get(2)?,
+            sender_name: r.get(3)?,
+            sender_email: r.get(4)?,
+            subject: r.get(5)?,
+            preview: r.get(6)?,
+            seen: r.get(7)?,
+            flagged: r.get(8)?,
+            has_attachments: r.get(9)?,
+            role: None,
+        },
+        r.get(10)?,
+    ))
+}
+
+fn finish(row: (MessageRow, Option<i64>)) -> Result<MessageRow> {
+    let (mut row, role) = row;
+    row.role = role.map(RoleRank::decode).transpose()?;
+    Ok(row)
+}
+
+/// The keyset bound for "rows after `before`" in newest-first order.
+fn bound(before: Option<ListPosition>) -> (i64, i64) {
+    before.map_or((i64::MAX, i64::MAX), |p| (p.received_at, p.id))
+}
+
+impl Store {
+    /// Up to `limit` rows of a list, newest first, starting after `before`
+    /// (the position of the previous page's last row) when given.
+    pub fn list(&self, kind: ListKind, limit: usize, before: Option<ListPosition>) -> Result<Vec<MessageRow>> {
+        let filter = match kind {
+            ListKind::Inbox => format!("m.role = {}", RoleRank::INBOX),
+            ListKind::Junk => format!("m.role = {}", RoleRank::JUNK),
+            // Trash and Junk rank below everything else.
+            ListKind::Flagged => format!("m.flagged = 1 AND (m.role IS NULL OR m.role > {})", RoleRank::JUNK),
+        };
+        let sql = format!(
+            "SELECT {ROW_COLUMNS} FROM messages m WHERE {filter} AND (m.received_at, m.id) < (?1, ?2)
+             ORDER BY m.received_at DESC, m.id DESC LIMIT ?3"
+        );
+        let (at, id) = bound(before);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![at, id, limit as i64], message_row)?;
+        rows.map(|r| finish(r?)).collect()
+    }
+
+    /// How many messages a list holds, e.g. for the junk count.
+    pub fn count(&self, kind: ListKind) -> Result<u64> {
+        let sql = match kind {
+            ListKind::Inbox => format!("SELECT count(*) FROM messages WHERE role = {}", RoleRank::INBOX),
+            ListKind::Junk => format!("SELECT count(*) FROM messages WHERE role = {}", RoleRank::JUNK),
+            ListKind::Flagged => format!(
+                "SELECT count(*) FROM messages WHERE flagged = 1 AND (role IS NULL OR role > {})",
+                RoleRank::JUNK
+            ),
+        };
+        let n: i64 = self.conn.prepare_cached(&sql)?.query_row([], |r| r.get(0))?;
+        Ok(n as u64)
+    }
+
+    /// One message in full, or `None` if there is no such id.
+    pub fn message(&self, id: MessageId) -> Result<Option<Message>> {
+        let row = self
+            .conn
+            .prepare_cached(
+                "SELECT m.account_id, m.remote_id, m.role, m.seen, m.flagged, m.received_at, m.subject,
+                 d.thread_id, d.sent_at, d.size, d.message_id_header, d.in_reply_to, d.refs,
+                 d.from_addrs, d.to_addrs, d.cc_addrs, d.reply_to_addrs, d.delivered_to,
+                 d.list_unsubscribe, d.list_unsubscribe_post, d.authentication_results,
+                 d.spam_report, d.body_text, d.html
+                 FROM messages m JOIN message_details d ON d.message_id = m.id WHERE m.id = ?1",
+            )?
+            .query_row([id.0], |r| {
+                Ok((
+                    (
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, bool>(3)?,
+                        r.get::<_, bool>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                    ),
+                    (
+                        r.get::<_, Option<String>>(7)?,
+                        r.get::<_, Option<i64>>(8)?,
+                        r.get::<_, i64>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, String>(11)?,
+                        r.get::<_, String>(12)?,
+                    ),
+                    (
+                        r.get::<_, String>(13)?,
+                        r.get::<_, String>(14)?,
+                        r.get::<_, String>(15)?,
+                        r.get::<_, String>(16)?,
+                        r.get::<_, Option<String>>(17)?,
+                    ),
+                    (
+                        r.get::<_, Option<String>>(18)?,
+                        r.get::<_, Option<String>>(19)?,
+                        r.get::<_, Option<String>>(20)?,
+                        r.get::<_, Option<String>>(21)?,
+                        r.get::<_, String>(22)?,
+                        r.get::<_, Option<String>>(23)?,
+                    ),
+                ))
+            })
+            .optional()?;
+        let Some((
+            (account, remote_id, role, seen, flagged, received_at, subject),
+            (thread_id, sent_at, size, message_id, in_reply_to, refs),
+            (from, to, cc, reply_to, delivered_to),
+            (list_unsubscribe, list_unsubscribe_post, authentication_results, spam_report, text, html),
+        )) = row
+        else {
+            return Ok(None);
+        };
+
+        let mut mailboxes = Vec::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT b.remote_id, b.role FROM message_mailboxes mm JOIN mailboxes b ON b.id = mm.mailbox_id
+                 WHERE mm.message_id = ?1 ORDER BY b.id",
+            )?;
+            let rows = stmt.query_map([id.0], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (remote, role) = row?;
+                mailboxes.push((remote, RoleRank::decode(role)?));
+            }
+        }
+
+        let mut attachments = Vec::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, remote_ref, name, mime_type, size, inline FROM attachments
+                 WHERE message_id = ?1 ORDER BY id",
+            )?;
+            let rows = stmt.query_map([id.0], |r| {
+                Ok((
+                    AttachmentId(r.get(0)?),
+                    AttachmentMeta {
+                        remote_ref: r.get(1)?,
+                        name: r.get(2)?,
+                        mime_type: r.get(3)?,
+                        size: r.get::<_, i64>(4)?.max(0) as u64,
+                        inline: r.get(5)?,
+                    },
+                ))
+            })?;
+            for row in rows {
+                attachments.push(row?);
+            }
+        }
+
+        Ok(Some(Message {
+            id,
+            account: AccountId(account),
+            remote_id,
+            thread_id,
+            mailboxes,
+            role: role.map(RoleRank::decode).transpose()?,
+            seen,
+            flagged,
+            received_at,
+            sent_at,
+            size: size.max(0) as u64,
+            message_id,
+            in_reply_to: sync::parse_strings(&in_reply_to)?,
+            references: sync::parse_strings(&refs)?,
+            from: sync::parse_addresses(&from)?,
+            to: sync::parse_addresses(&to)?,
+            cc: sync::parse_addresses(&cc)?,
+            reply_to: sync::parse_addresses(&reply_to)?,
+            delivered_to,
+            subject,
+            text,
+            html,
+            attachments,
+            list_unsubscribe,
+            list_unsubscribe_post,
+            authentication_results,
+            spam_report,
+        }))
+    }
+
+    /// Messages matching what the owner typed, across every account and
+    /// every mailbox (dismissed, Trash and Junk included, each labelled by
+    /// [`MessageRow::role`]), newest first.
+    ///
+    /// Every typed word must match the start of a word in the subject, the
+    /// sender's name or address, the recipients (including the address the
+    /// message was delivered to), the readable text or an attachment's file
+    /// name. Case and Latin diacritics are ignored. Any input is safe; input
+    /// with nothing searchable returns no rows. Pages continue with
+    /// `before` = the last row's id.
+    pub fn search(&self, query: &str, limit: usize, before: Option<ListPosition>) -> Result<Vec<MessageRow>> {
+        let Some(fts) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        // The inner query orders every match by date through the narrow
+        // `messages_time` index; only the page's rows are read in full.
+        let sql = format!(
+            "SELECT {ROW_COLUMNS} FROM messages m WHERE m.id IN (
+                 SELECT s.id FROM message_fts JOIN messages s INDEXED BY messages_time
+                     ON s.id = message_fts.rowid
+                 WHERE message_fts MATCH ?1 AND (s.received_at, s.id) < (?2, ?3)
+                 ORDER BY s.received_at DESC, s.id DESC LIMIT ?4)
+             ORDER BY m.received_at DESC, m.id DESC"
+        );
+        let (at, id) = bound(before);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![fts, at, id, limit as i64], message_row)?;
+        rows.map(|r| finish(r?)).collect()
+    }
+
+    /// Files mode: attachments (not inline images) whose file name, sender
+    /// or message subject match every typed word by prefix, newest first.
+    /// An empty query lists every file. Same rules as [`Store::search`].
+    pub fn search_files(
+        &self,
+        query: &str,
+        limit: usize,
+        before: Option<ListPosition>,
+    ) -> Result<Vec<AttachmentRow>> {
+        let fts = fts_query(query);
+        if fts.is_none() && !query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = if fts.is_some() {
+            "SELECT a.id FROM attachment_fts JOIN attachments a ON a.id = attachment_fts.rowid
+             WHERE attachment_fts MATCH ?4 AND (a.received_at, a.id) < (?1, ?2)
+             ORDER BY a.received_at DESC, a.id DESC LIMIT ?3"
+        } else {
+            "SELECT a.id FROM attachments a
+             WHERE a.inline = 0 AND (a.received_at, a.id) < (?1, ?2) AND ?4 IS NULL
+             ORDER BY a.received_at DESC, a.id DESC LIMIT ?3"
+        };
+        let sql = format!(
+            "SELECT {ROW_COLUMNS}, a.id, a.name, a.mime_type, a.size, a.remote_ref
+             FROM attachments a JOIN messages m ON m.id = a.message_id
+             WHERE a.id IN ({ids}) ORDER BY a.received_at DESC, a.id DESC"
+        );
+        let (at, id) = bound(before);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![at, id, limit as i64, fts], |r| {
+            Ok((
+                message_row(r)?,
+                AttachmentId(r.get(11)?),
+                r.get::<_, Option<String>>(12)?,
+                r.get::<_, String>(13)?,
+                r.get::<_, i64>(14)?,
+                r.get::<_, String>(15)?,
+            ))
+        })?;
+        rows.map(|r| {
+            let (row, id, name, mime_type, size, remote_ref) = r?;
+            Ok(AttachmentRow {
+                id,
+                message: finish(row)?,
+                name,
+                mime_type,
+                size: size.max(0) as u64,
+                remote_ref,
+            })
+        })
+        .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fts_query;
+
+    #[test]
+    fn query_quotes_every_word_as_a_prefix() {
+        assert_eq!(fts_query("amazon").as_deref(), Some("\"amazon\"*"));
+        assert_eq!(fts_query(" Нова  пошта ").as_deref(), Some("\"Нова\"* AND \"пошта\"*"));
+        assert_eq!(fts_query("say \"hi\"").as_deref(), Some("\"say\"* AND \"\"\"hi\"\"\"*"));
+        assert_eq!(fts_query("  ... -- ** "), None);
+        assert_eq!(fts_query(""), None);
+    }
+}

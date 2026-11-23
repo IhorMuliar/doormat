@@ -1,0 +1,213 @@
+{
+    "methodResponses": [
+        [
+            "Email/get",
+            {
+                "accountId": "b",
+                "state": "sau",
+                "list": [
+                    {
+                        "id": "qaaaaae",
+                        "threadId": "e",
+                        "mailboxIds": {
+                            "a": true
+                        },
+                        "keywords": {
+                            "$flagged": true
+                        },
+                        "receivedAt": "2026-11-23T09:49:01Z",
+                        "sentAt": "2026-11-22T18:30:00-05:00",
+                        "size": 1287,
+                        "messageId": [
+                            "order-42@shop.example"
+                        ],
+                        "inReplyTo": [
+                            "q-1@doormat.test"
+                        ],
+                        "references": [
+                            "q-0@doormat.test",
+                            "q-1@doormat.test"
+                        ],
+                        "from": [
+                            {
+                                "name": "Shop, Inc.",
+                                "email": "orders@shop.example"
+                            }
+                        ],
+                        "to": [
+                            {
+                                "name": null,
+                                "email": "alice@doormat.test"
+                            },
+                            {
+                                "name": "Bob",
+                                "email": "bob@doormat.test"
+                            }
+                        ],
+                        "cc": [
+                            {
+                                "name": null,
+                                "email": "carol@other.example"
+                            }
+                        ],
+                        "replyTo": [
+                            {
+                                "name": null,
+                                "email": "support@shop.example"
+                            }
+                        ],
+                        "subject": "Your order \u2713",
+                        "textBody": [
+                            {
+                                "partId": "3",
+                                "blobId": "cfkxoiip9rnsceubicb7jtu7nkw1e9yjsmyagrueuollzczfhfrrsaiaatiqkmi",
+                                "size": 49,
+                                "name": null,
+                                "type": "text/plain",
+                                "disposition": null,
+                                "cid": null
+                            }
+                        ],
+                        "htmlBody": [
+                            {
+                                "partId": "4",
+                                "blobId": "cfkxoiip9rnsceubicb7jtu7nkw1e9yjsmyagrueuollzczfhfrrsaiaas7qmxy",
+                                "size": 95,
+                                "name": null,
+                                "type": "text/html",
+                                "disposition": null,
+                                "cid": null
+                            }
+                        ],
+                        "attachments": [
+                            {
+                                "partId": "5",
+                                "blobId": "cnkxoiip9rnsceubicb7jtu7nkw1e9yjsmyagrueuollzczfhfrrsaiaasxqqda",
+                                "size": 8,
+                                "name": "logo.png",
+                                "type": "image/png",
+                                "disposition": "inline",
+                                "cid": "logo@shop"
+                            },
+                            {
+                                "partId": "6",
+                                "blobId": "cnkxoiip9rnsceubicb7jtu7nkw1e9yjsmyagrueuollzczfhfrrsaiaattasfa",
+                                "size": 15,
+                                "name": "invoice-42.pdf",
+                                "type": "application/pdf",
+                                "disposition": "attachment",
+                                "cid": null
+                            }
+                        ],
+                        "bodyValues": {
+                            "3": {
+                                "isEncodingProblem": false,
+                                "isTruncated": false,
+                                "value": "Order 42 shipped. Track: https://track.example/42"
+                            },
+                            "4": {
+                                "isEncodingProblem": false,
+                                "isTruncated": false,
+                                "value": "<p>Order 42 shipped. <img src=\"cid:logo@shop\"> <a href=\"https://track.example/42\">Track</a></p>"
+                            }
+                        },
+                        "header:List-Unsubscribe:asText:all": [],
+                        "header:Authentication-Results:asText:all": [
+                            "mail.doormat.test; dkim=pass header.d=shop.example",
+                            "forged.example; dkim=pass"
+                        ],
+                        "header:X-Spam-Result:asText:all": [],
+                        "header:Delivered-To:asAddresses:all": [],
+                        "header:Delivered-To:asText:all": []
+                    },
+                    {
+                        "id": "eaaaaab",
+                        "threadId": "b",
+                        "mailboxIds": {
+                            "c": true
+                        },
+                        "keywords": {
+                            "$junk": true
+                        },
+                        "receivedAt": "2026-11-23T09:47:06Z",
+                        "sentAt": "2026-11-23T10:00:00+01:00",
+                        "size": 1745,
+                        "messageId": [
+                            "alias-1@example.com"
+                        ],
+                        "inReplyTo": null,
+                        "references": null,
+                        "from": [
+                            {
+                                "name": "Shop",
+                                "email": "orders@example.com"
+                            }
+                        ],
+                        "to": [
+                            {
+                                "name": null,
+                                "email": "shop@doormat.test"
+                            }
+                        ],
+                        "cc": null,
+                        "replyTo": null,
+                        "subject": "alias test",
+                        "textBody": [
+                            {
+                                "partId": "0",
+                                "blobId": "cek2kmuzrwtqungqufpmjtqefgw7bbtqtpckt70pxq3l3bmctmbeiaiaagha7dq",
+                                "size": 14,
+                                "name": null,
+                                "type": "text/plain",
+                                "disposition": null,
+                                "cid": null
+                            }
+                        ],
+                        "htmlBody": [
+                            {
+                                "partId": "0",
+                                "blobId": "cek2kmuzrwtqungqufpmjtqefgw7bbtqtpckt70pxq3l3bmctmbeiaiaagha7dq",
+                                "size": 14,
+                                "name": null,
+                                "type": "text/plain",
+                                "disposition": null,
+                                "cid": null
+                            }
+                        ],
+                        "attachments": [],
+                        "bodyValues": {
+                            "0": {
+                                "isEncodingProblem": false,
+                                "isTruncated": false,
+                                "value": "Hello alias.\n"
+                            }
+                        },
+                        "header:List-Unsubscribe:asText:all": [
+                            "<https://example.com/u/1>, <mailto:u@example.com>"
+                        ],
+                        "header:Authentication-Results:asText:all": [
+                            "mail.doormat.test; spf=none (mail.doormat.test: no SPF records found for postmaster@m1.eml) smtp.helo=m1.eml; spf=fail (mail.doormat.test: domain of orders@example.com does not designate 192.168.107.1 as permitted sender) smtp.mailfrom=orders@example.com; iprev=permerror (dns record not found) policy.iprev=192.168.107.1; dmarc=fail (policy not aligned) header.from=example.com policy.dmarc=reject"
+                        ],
+                        "header:X-Spam-Result:asText:all": [
+                            "HAS_LIST_UNSUB (-0.01), ARC_NA (0.00), DKIM2_NA (0.00), DKIM_NA (0.00), FROM_EQ_ENV_FROM (0.00), FROM_HAS_DN (0.00), MID_RHS_MATCH_ENV_FROM (0.00), RBL_SENDERSCORE_REPUT_BLOCKED (0.00), RCPT_COUNT_ONE (0.00), SINGLE_SHORT_PART (0.00), TO_DN_NONE (0.00), TO_MATCH_ENVRCPT_ALL (0.00), RCVD_COUNT_ZERO (0.10), RCVD_NO_TLS_LAST (0.10), MID_RHS_MATCH_FROM (1.00), SPF_FAIL (1.00), HELO_NOT_FQDN (2.00), RDNS_NONE (2.00), VIOLATED_DIRECT_SPF (3.50), DMARC_POLICY_REJECT (4.00)"
+                        ],
+                        "header:Delivered-To:asAddresses:all": [
+                            [
+                                {
+                                    "name": null,
+                                    "email": "shop@doormat.test"
+                                }
+                            ]
+                        ],
+                        "header:Delivered-To:asText:all": [
+                            "shop@doormat.test"
+                        ]
+                    }
+                ],
+                "notFound": []
+            },
+            "2"
+        ]
+    ],
+    "sessionState": "8570b93f"
+}

@@ -1,0 +1,28 @@
+# Local Stalwart for Doormat development and integration tests.
+# Same image tag as the owner's server. Ports are bound to localhost only and
+# moved off the defaults. Start it with ./up.sh, not directly.
+name: doormat-stalwart
+
+services:
+  stalwart:
+    image: stalwartlabs/stalwart:v0.16
+    container_name: doormat-stalwart
+    init: true
+    restart: unless-stopped
+    environment:
+      # up.sh sets this to 1 for the provisioning pass: management API only,
+      # no mail services (Stalwart 0.16 "Declarative deployments").
+      STALWART_RECOVERY_MODE: ${DOORMAT_STALWART_RECOVERY:-0}
+      # Throwaway full-access admin for this dev server only. Stalwart accepts
+      # it in every mode while it is set; never do this on a real server.
+      STALWART_RECOVERY_ADMIN: admin:doormat-dev-admin
+    ports:
+      - "127.0.0.1:18080:8080" # HTTP: JMAP, management API, WebUI
+      - "127.0.0.1:10025:25" # SMTP: inbound delivery for fixtures and tests
+    volumes:
+      # Only the data store location; everything else lives in the store.
+      - ./config.json:/etc/stalwart/config.json:ro
+      - stalwart-data:/var/lib/stalwart
+
+volumes:
+  stalwart-data:

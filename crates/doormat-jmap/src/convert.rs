@@ -1,0 +1,414 @@
+//! Turning JMAP objects into the model's plain values.
+
+use std::collections::HashMap;
+
+use doormat_model::{
+    Address, AttachmentMeta, BackendError, BackendResult, FetchedMessage, Mailbox, Role,
+};
+
+use crate::protocol::{AddressWire, BodyPartWire, EmailWire, MailboxWire};
+use crate::time::parse_rfc3339;
+
+/// Maps an RFC 8621 role (the IANA "IMAP Mailbox Name Attributes" registry,
+/// lowercased) onto a model role. Roles Doormat has no use for, such as
+/// `important` or `all`, are plain folders to it.
+pub(crate) fn role(wire: Option<&str>) -> Role {
+    match wire.map(str::to_ascii_lowercase).as_deref() {
+        Some("inbox") => Role::Inbox,
+        Some("archive") => Role::Archive,
+        Some("junk") => Role::Junk,
+        Some("trash") => Role::Trash,
+        Some("sent") => Role::Sent,
+        Some("drafts") => Role::Drafts,
+        _ => Role::Other,
+    }
+}
+
+/// Mailboxes with their full path (`Parent/Child`) as the name, so two
+/// folders called `2025` under different parents stay distinguishable in a
+/// filter list.
+pub(crate) fn mailboxes(wire: &[MailboxWire]) -> Vec<Mailbox> {
+    let by_id: HashMap<&str, &MailboxWire> = wire.iter().map(|m| (m.id.as_str(), m)).collect();
+    wire.iter()
+        .map(|m| {
+            let mut path = vec![m.name.as_str()];
+            let mut parent = m.parent_id.as_deref();
+            // Bounded by the mailbox count, so a parent cycle cannot hang.
+            while let Some(p) = parent.and_then(|id| by_id.get(id)) {
+                if path.len() > wire.len() {
+                    break;
+                }
+                path.push(p.name.as_str());
+                parent = p.parent_id.as_deref();
+            }
+            path.reverse();
+            Mailbox {
+                remote_id: m.id.clone(),
+                name: path.join("/"),
+                role: role(m.role.as_deref()),
+            }
+        })
+        .collect()
+}
+
+/// A fetched message. `account_address` is the session's username, used to
+/// resolve [`delivered_to`]. A truncated body value is an error: the bodies
+/// were asked for whole, and storing a cut-off one would hide the rest of
+/// the message for good.
+pub(crate) fn message(wire: EmailWire, account_address: &str) -> BackendResult<FetchedMessage> {
+    if wire.body_values.values().any(|v| v.is_truncated) {
+        return Err(BackendError::Protocol(format!(
+            "message {} came back with a truncated body",
+            wire.id
+        )));
+    }
+    let to = addresses(wire.to.as_deref());
+    let cc = addresses(wire.cc.as_deref());
+    let delivered_header = wire
+        .delivered_to
+        .iter()
+        .flatten()
+        .flatten()
+        .find_map(|a| a.email.clone());
+    let delivered = delivered_to(delivered_header.as_deref(), &to, &cc, account_address);
+
+    let text_plain = body_text(&wire.text_body, &wire, "text/plain");
+    let html = body_text(&wire.html_body, &wire, "text/html");
+    let attachments = wire
+        .attachments
+        .iter()
+        .filter_map(|p| attachment(p, html.as_deref()))
+        .collect();
+
+    let mut mailbox_ids: Vec<String> = wire
+        .mailbox_ids
+        .iter()
+        .filter(|(_, on)| **on)
+        .map(|(id, _)| id.clone())
+        .collect();
+    mailbox_ids.sort();
+
+    Ok(FetchedMessage {
+        thread_id: wire.thread_id.clone(),
+        mailbox_ids,
+        seen: keyword(&wire.keywords, "$seen"),
+        flagged: keyword(&wire.keywords, "$flagged"),
+        received_at: parse_rfc3339(&wire.received_at).unwrap_or_default(),
+        sent_at: wire.sent_at.as_deref().and_then(parse_rfc3339),
+        size: wire.size,
+        message_id: wire.message_id.as_ref().and_then(|v| v.first().cloned()),
+        in_reply_to: wire.in_reply_to.clone().unwrap_or_default(),
+        references: wire.references.clone().unwrap_or_default(),
+        from: addresses(wire.from.as_deref()),
+        to,
+        cc,
+        reply_to: addresses(wire.reply_to.as_deref()),
+        delivered_to: delivered,
+        subject: wire.subject.clone().unwrap_or_default(),
+        text_plain,
+        html,
+        attachments,
+        list_unsubscribe: wire.list_unsubscribe.first().cloned(),
+        list_unsubscribe_post: wire.list_unsubscribe_post.first().cloned(),
+        authentication_results: wire.authentication_results.first().cloned(),
+        spam_report: wire.spam_result.first().cloned(),
+        remote_id: wire.id,
+    })
+}
+
+fn keyword(keywords: &HashMap<String, bool>, name: &str) -> bool {
+    keywords
+        .iter()
+        .any(|(k, on)| *on && k.eq_ignore_ascii_case(name))
+}
+
+fn addresses(wire: Option<&[AddressWire]>) -> Vec<Address> {
+    wire.unwrap_or_default()
+        .iter()
+        .filter_map(|a| {
+            let email = a.email.clone().filter(|e| !e.is_empty())?;
+            Some(Address {
+                name: a.name.clone().filter(|n| !n.is_empty()),
+                email,
+            })
+        })
+        .collect()
+}
+
+/// Joins the body values of the parts of one MIME type. RFC 8621 fills
+/// `textBody` with HTML parts when a message has no plain alternative, and
+/// `htmlBody` with plain parts when it has no HTML; filtering by type keeps
+/// each field to what its name says.
+fn body_text(parts: &[BodyPartWire], wire: &EmailWire, mime: &str) -> Option<String> {
+    let texts: Vec<&str> = parts
+        .iter()
+        .filter(|p| p.mime_type.eq_ignore_ascii_case(mime))
+        .filter_map(|p| p.part_id.as_deref())
+        .filter_map(|id| wire.body_values.get(id))
+        .map(|v| v.value.as_str())
+        .collect();
+    (!texts.is_empty()).then(|| texts.join("\n"))
+}
+
+fn attachment(part: &BodyPartWire, html: Option<&str>) -> Option<AttachmentMeta> {
+    let blob = part.blob_id.clone()?;
+    // Inline means the HTML body actually shows it: a part with a Content-ID
+    // that the markup references as `cid:`. A Content-ID nobody references
+    // is an attachment like any other.
+    let inline = match (&part.cid, html) {
+        (Some(cid), Some(html)) => html
+            .to_ascii_lowercase()
+            .contains(&format!("cid:{}", cid.to_ascii_lowercase())),
+        _ => false,
+    };
+    Some(AttachmentMeta {
+        remote_ref: blob,
+        name: part.name.clone(),
+        mime_type: part.mime_type.clone(),
+        size: part.size,
+        inline,
+    })
+}
+
+/// The address this copy was delivered to.
+///
+/// Stalwart 0.16 prepends `Delivered-To:` with the envelope recipient on
+/// every local delivery, after alias resolution but before catch-all
+/// resolution: mail to an alias carries the alias, while mail to an unknown
+/// address caught by the domain's catch-all carries the catch-all target
+/// (the account's own address) and the original recipient is lost. Stalwart
+/// writes no `for` clause in `Received:` either. So:
+///
+/// 1. `Delivered-To` naming anything but the account's own address is exact
+///    (an alias or a sub-address) and wins.
+/// 2. `Delivered-To` naming the account's own address is either direct mail
+///    or a catch-all hit. If the account's address is among To/Cc it was
+///    direct; otherwise the first To/Cc recipient in the same domain is the
+///    address the sender used, which is what a reply must come from.
+/// 3. Without `Delivered-To` (mail imported or moved in over JMAP or IMAP,
+///    not delivered over SMTP) the first To/Cc recipient in the account's
+///    domain is the best guess.
+///
+/// Mail that reached a catch-all address only through Bcc keeps the
+/// account's own address: nothing in the message records the original.
+pub(crate) fn delivered_to(
+    header: Option<&str>,
+    to: &[Address],
+    cc: &[Address],
+    account_address: &str,
+) -> Option<String> {
+    let recipients = || to.iter().chain(cc).map(|a| a.email.as_str());
+    let same_domain = |domain: &str| {
+        recipients().find(|r| domain_of(r).is_some_and(|d| d.eq_ignore_ascii_case(domain)))
+    };
+    match header {
+        Some(dt) if !dt.eq_ignore_ascii_case(account_address) => Some(dt.to_owned()),
+        Some(dt) => {
+            if recipients().any(|r| r.eq_ignore_ascii_case(dt)) {
+                return Some(dt.to_owned());
+            }
+            Some(domain_of(dt).and_then(same_domain).unwrap_or(dt).to_owned())
+        }
+        None => domain_of(account_address)
+            .and_then(same_domain)
+            .map(str::to_owned),
+    }
+}
+
+fn domain_of(address: &str) -> Option<&str> {
+    address
+        .rsplit_once('@')
+        .map(|(_, d)| d)
+        .filter(|d| !d.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::GetResponse;
+
+    const RECORDED: &str = include_str!("../tests/fixtures/email-get-stalwart.json");
+
+    fn recorded() -> Vec<EmailWire> {
+        let v: serde_json::Value = serde_json::from_str(RECORDED).unwrap();
+        let get: GetResponse<EmailWire> =
+            serde_json::from_value(v["methodResponses"][0][1].clone()).unwrap();
+        get.list
+    }
+
+    fn addr(email: &str) -> Address {
+        Address {
+            name: None,
+            email: email.into(),
+        }
+    }
+
+    #[test]
+    fn multipart_message_is_complete() {
+        let m = message(recorded().remove(0), "alice@doormat.test").unwrap();
+        assert_eq!(m.remote_id, "qaaaaae");
+        assert_eq!(m.thread_id.as_deref(), Some("e"));
+        assert_eq!(m.mailbox_ids, vec!["a".to_string()]);
+        assert!(!m.seen && m.flagged);
+        assert_eq!(
+            m.received_at,
+            parse_rfc3339("2026-11-23T09:49:01Z").unwrap()
+        );
+        assert_eq!(m.sent_at, parse_rfc3339("2026-11-22T23:30:00Z"));
+        assert_eq!(m.size, 1287);
+        assert_eq!(m.message_id.as_deref(), Some("order-42@shop.example"));
+        assert_eq!(m.in_reply_to, vec!["q-1@doormat.test"]);
+        assert_eq!(m.references, vec!["q-0@doormat.test", "q-1@doormat.test"]);
+        assert_eq!(
+            m.from,
+            vec![Address {
+                name: Some("Shop, Inc.".into()),
+                email: "orders@shop.example".into()
+            }]
+        );
+        assert_eq!(m.to.len(), 2);
+        assert_eq!(m.cc, vec![addr("carol@other.example")]);
+        assert_eq!(m.reply_to, vec![addr("support@shop.example")]);
+        assert_eq!(m.subject, "Your order \u{2713}");
+        assert_eq!(
+            m.text_plain.as_deref(),
+            Some("Order 42 shipped. Track: https://track.example/42")
+        );
+        assert!(
+            m.html
+                .as_deref()
+                .unwrap()
+                .starts_with("<p>Order 42 shipped.")
+        );
+        // Imported, so no Delivered-To: the To recipient in the account's domain.
+        assert_eq!(m.delivered_to.as_deref(), Some("alice@doormat.test"));
+        assert_eq!(m.attachments.len(), 2);
+        let logo = &m.attachments[0];
+        assert_eq!(
+            (logo.name.as_deref(), logo.mime_type.as_str(), logo.inline),
+            (Some("logo.png"), "image/png", true)
+        );
+        let pdf = &m.attachments[1];
+        assert_eq!(
+            (
+                pdf.name.as_deref(),
+                pdf.mime_type.as_str(),
+                pdf.size,
+                pdf.inline
+            ),
+            (Some("invoice-42.pdf"), "application/pdf", 15, false)
+        );
+        assert!(pdf.remote_ref.starts_with('c'));
+        // The topmost Authentication-Results is the receiving server's own.
+        assert_eq!(
+            m.authentication_results.as_deref(),
+            Some("mail.doormat.test; dkim=pass header.d=shop.example")
+        );
+        assert_eq!(m.spam_report, None);
+        assert_eq!(m.list_unsubscribe, None);
+    }
+
+    #[test]
+    fn smtp_delivered_junk_keeps_its_headers() {
+        let m = message(recorded().remove(1), "alice@doormat.test").unwrap();
+        assert_eq!(m.text_plain.as_deref(), Some("Hello alias.\n"));
+        // Plain-only: htmlBody repeats the text/plain part, which is not HTML.
+        assert_eq!(m.html, None);
+        assert_eq!(m.delivered_to.as_deref(), Some("shop@doormat.test"));
+        assert_eq!(
+            m.list_unsubscribe.as_deref(),
+            Some("<https://example.com/u/1>, <mailto:u@example.com>")
+        );
+        assert!(
+            m.spam_report
+                .as_deref()
+                .unwrap()
+                .contains("DMARC_POLICY_REJECT (4.00)")
+        );
+        assert!(
+            m.authentication_results
+                .as_deref()
+                .unwrap()
+                .contains("dmarc=fail")
+        );
+        assert_eq!(m.in_reply_to, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_truncated_body_is_an_error() {
+        let mut v: serde_json::Value = serde_json::from_str(RECORDED).unwrap();
+        v["methodResponses"][0][1]["list"][0]["bodyValues"]["3"]["isTruncated"] = true.into();
+        let get: GetResponse<EmailWire> =
+            serde_json::from_value(v["methodResponses"][0][1].clone()).unwrap();
+        let mut list = get.list;
+        assert!(matches!(
+            message(list.remove(0), "alice@doormat.test"),
+            Err(BackendError::Protocol(_))
+        ));
+        assert!(message(list.remove(0), "alice@doormat.test").is_ok());
+    }
+
+    #[test]
+    fn delivered_to_rules() {
+        let me = "alice@doormat.test";
+        // An alias is exact.
+        assert_eq!(
+            delivered_to(Some("shop@doormat.test"), &[], &[], me).as_deref(),
+            Some("shop@doormat.test")
+        );
+        // Catch-all: the header names the account, To names the site address.
+        assert_eq!(
+            delivered_to(Some(me), &[addr("site-x@doormat.test")], &[], me).as_deref(),
+            Some("site-x@doormat.test")
+        );
+        // Direct mail that also copies another address in the domain.
+        assert_eq!(
+            delivered_to(Some(me), &[addr("bob@doormat.test")], &[addr(me)], me).as_deref(),
+            Some(me)
+        );
+        // Catch-all reached only through Bcc: nothing better than the header.
+        assert_eq!(
+            delivered_to(Some(me), &[addr("x@other.example")], &[], me).as_deref(),
+            Some(me)
+        );
+        // No header: guess from To/Cc in the account's domain, or give up.
+        assert_eq!(
+            delivered_to(
+                None,
+                &[addr("x@other.example")],
+                &[addr("Shop@Doormat.Test")],
+                me
+            )
+            .as_deref(),
+            Some("Shop@Doormat.Test")
+        );
+        assert_eq!(
+            delivered_to(None, &[addr("x@other.example")], &[], me),
+            None
+        );
+    }
+
+    #[test]
+    fn mailbox_paths_and_roles() {
+        let wire: Vec<MailboxWire> = serde_json::from_str(
+            r#"[{"id":"a","name":"Inbox","role":"inbox"},
+                {"id":"h","name":"Archive","role":"archive"},
+                {"id":"c","name":"Junk Mail","role":"junk"},
+                {"id":"p","name":"Projects","parentId":null,"role":null},
+                {"id":"q","name":"2025","parentId":"p","role":null},
+                {"id":"x","name":"Loop","parentId":"y"},{"id":"y","name":"Back","parentId":"x"}]"#,
+        )
+        .unwrap();
+        let m = mailboxes(&wire);
+        assert_eq!((m[0].name.as_str(), m[0].role), ("Inbox", Role::Inbox));
+        assert_eq!(m[1].role, Role::Archive);
+        assert_eq!(m[2].role, Role::Junk);
+        assert_eq!(
+            (m[4].name.as_str(), m[4].role),
+            ("Projects/2025", Role::Other)
+        );
+        assert!(m[5].name.ends_with("Loop"));
+        assert_eq!(role(Some("Important")), Role::Other);
+        assert_eq!(role(Some("TRASH")), Role::Trash);
+    }
+}

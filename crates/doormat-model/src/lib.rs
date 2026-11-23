@@ -1,0 +1,199 @@
+//! The contract between Doormat's parts.
+//!
+//! A backend (JMAP, later the Gmail API and Microsoft Graph) turns a provider
+//! into the plain values below; the store persists them; the core's sync
+//! engine moves them between the two. Nothing here does I/O.
+//!
+//! Provider concepts are reduced to what every backend has:
+//! - a message sits in one or more mailboxes (JMAP mailboxes, Gmail labels,
+//!   Graph folders), and a mailbox may carry a [`Role`];
+//! - "seen" and "flagged" are the only portable markers;
+//! - changes are pulled with an opaque [`Cursor`].
+
+use std::future::Future;
+
+/// The provider's id for a message or mailbox. Opaque, unique per account.
+pub type RemoteId = String;
+
+/// Seconds since the Unix epoch, UTC.
+pub type Timestamp = i64;
+
+/// What a mailbox is for. Doormat's lists are defined by role, never by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Role {
+    Inbox,
+    /// Where dismissed mail goes. It is never purged by the provider.
+    Archive,
+    Junk,
+    /// Purged by the provider after about 30 days.
+    Trash,
+    Sent,
+    Drafts,
+    /// A user folder or label with no special meaning to Doormat.
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mailbox {
+    pub remote_id: RemoteId,
+    pub name: String,
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Address {
+    /// Display name, if the header had one.
+    pub name: Option<String>,
+    /// `local@domain`, as written by the sender.
+    pub email: String,
+}
+
+/// An attachment's description. The bytes are fetched on demand, never at sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentMeta {
+    /// What the backend needs to download it later (JMAP blob id, Gmail
+    /// attachment id, Graph attachment id).
+    pub remote_ref: String,
+    pub name: Option<String>,
+    pub mime_type: String,
+    pub size: u64,
+    /// True for images referenced from the HTML body rather than attached.
+    pub inline: bool,
+}
+
+/// One message as a backend delivers it: metadata, the body text and the
+/// attachment list. Bodies arrive undecoded for display: `html` is the
+/// sender's markup, and turning it into readable text is `doormat-text`'s job.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FetchedMessage {
+    pub remote_id: RemoteId,
+    pub thread_id: Option<RemoteId>,
+    pub mailbox_ids: Vec<RemoteId>,
+    pub seen: bool,
+    pub flagged: bool,
+
+    /// When the provider received it. Lists and search sort on this.
+    pub received_at: Timestamp,
+    /// The `Date` header, which the sender controls.
+    pub sent_at: Option<Timestamp>,
+    /// Size of the whole message on the server, attachments included.
+    pub size: u64,
+
+    /// `Message-ID` without angle brackets.
+    pub message_id: Option<String>,
+    pub in_reply_to: Vec<String>,
+    pub references: Vec<String>,
+
+    pub from: Vec<Address>,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub reply_to: Vec<Address>,
+    /// The envelope recipient: the address this copy was delivered to. A reply
+    /// goes out from it. `None` when the provider does not record it.
+    pub delivered_to: Option<String>,
+    pub subject: String,
+
+    /// The `text/plain` body, if the message has one.
+    pub text_plain: Option<String>,
+    /// The `text/html` body, if the message has one.
+    pub html: Option<String>,
+    pub attachments: Vec<AttachmentMeta>,
+
+    /// Raw header values, kept for the junk list (unsubscribe, and why a
+    /// message was judged spam).
+    pub list_unsubscribe: Option<String>,
+    pub list_unsubscribe_post: Option<String>,
+    pub authentication_results: Option<String>,
+    /// The provider's own spam verdict header, e.g. Stalwart's
+    /// `X-Spam-Result` or Microsoft's `X-Forefront-Antispam-Report`.
+    pub spam_report: Option<String>,
+}
+
+/// Where a backend's change feed stands. Opaque to everything but the backend
+/// that produced it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cursor(pub String);
+
+/// What changed on the server since a cursor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Changes {
+    /// New messages, and messages whose mailboxes or markers changed. The
+    /// caller fetches them again.
+    pub upserted: Vec<RemoteId>,
+    /// Messages that no longer exist on the server.
+    pub removed: Vec<RemoteId>,
+    /// Store this once the changes above are applied.
+    pub cursor: Cursor,
+    /// True when the server has more changes after `cursor`; call again.
+    pub has_more: bool,
+}
+
+/// A change Doormat makes to a message. Each is applied to the local store
+/// first and sent to the provider afterwards, so it must be safe to send twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Out of the inbox, kept forever: move to the archive mailbox.
+    Dismiss,
+    /// Never wanted again: move to Trash, where the provider purges it.
+    Trash,
+    /// Back to the inbox, from the archive, Trash or Junk.
+    Restore,
+    SetSeen(bool),
+    SetFlagged(bool),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BackendError {
+    /// The credentials were refused. Retrying will not help.
+    #[error("authentication failed: {0}")]
+    Auth(String),
+    /// The server could not be reached, or the connection broke. Retry later.
+    #[error("network: {0}")]
+    Network(String),
+    /// The cursor is too old for the server to replay; list everything again.
+    #[error("the change cursor has expired")]
+    CursorExpired,
+    #[error("not found: {0}")]
+    NotFound(RemoteId),
+    /// The server asked us to slow down.
+    #[error("rate limited")]
+    RateLimited,
+    /// The server answered with something this backend does not understand.
+    #[error("protocol: {0}")]
+    Protocol(String),
+    /// The account is set up wrongly on our side, e.g. a server address that
+    /// is not a URL. Retrying will not help.
+    #[error("configuration: {0}")]
+    Config(String),
+}
+
+pub type BackendResult<T> = Result<T, BackendError>;
+
+/// One account on one mail provider.
+pub trait Backend: Send + Sync {
+    /// Every mailbox, with roles resolved. Guarantees an [`Role::Archive`]
+    /// mailbox exists, creating it on the server if it has to.
+    fn mailboxes(&self) -> impl Future<Output = BackendResult<Vec<Mailbox>>> + Send;
+
+    /// Changes since `since`. With `None`, lists every message in the account
+    /// as `upserted`, in pages, newest first.
+    fn changes(
+        &self,
+        since: Option<&Cursor>,
+    ) -> impl Future<Output = BackendResult<Changes>> + Send;
+
+    /// Full messages for the given ids. Ids that no longer exist are left out
+    /// of the result rather than failing the call. Bodies come back whole, so
+    /// the caller bounds memory by how many ids it passes at once.
+    fn fetch(
+        &self,
+        ids: &[RemoteId],
+    ) -> impl Future<Output = BackendResult<Vec<FetchedMessage>>> + Send;
+
+    /// Applies one action to one message. Idempotent.
+    fn apply(
+        &self,
+        id: &RemoteId,
+        action: &Action,
+    ) -> impl Future<Output = BackendResult<()>> + Send;
+}
