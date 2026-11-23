@@ -59,6 +59,13 @@ than any feature.
 - Build effort is not a constraint. Nothing is ruled out for being hard or
   for not existing yet, including writing a rendering engine.
 - Desktop comes first; the iPhone version comes later.
+- No paid Apple developer account, and none will be bought. Consequences:
+  the Mac app is built and run locally without notarization and gets new
+  mail over its own connection; Apple push is unavailable, so real-time
+  notifications on the iPhone need another route, to be researched when the
+  iPhone version starts; a free account's iPhone builds expire after 7 days.
+- Whether the Mac window is drawn by the system or by a GPU renderer of our
+  own is undecided and is to be settled by building both and measuring.
 
 ## Constraints found in research
 
