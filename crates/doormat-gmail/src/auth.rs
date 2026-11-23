@@ -88,8 +88,8 @@ impl GoogleClient {
         }
         let auth_uri = entry.auth_uri.unwrap_or_else(|| AUTH_URI.to_owned());
         let token_uri = entry.token_uri.unwrap_or_else(|| TOKEN_URI.to_owned());
-        crate::endpoints::check(&auth_uri, "the client file's authorization endpoint")?;
-        crate::endpoints::check(&token_uri, "the client file's token endpoint")?;
+        crate::endpoints::check(&auth_uri, crate::endpoints::Endpoint::Authorization, "the client file's authorization endpoint")?;
+        crate::endpoints::check(&token_uri, crate::endpoints::Endpoint::Token, "the client file's token endpoint")?;
         Ok(GoogleClient {
             client_id: entry.client_id.trim().to_owned(),
             project_id: entry.project_id.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty()),

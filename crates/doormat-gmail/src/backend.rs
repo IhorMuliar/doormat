@@ -120,8 +120,8 @@ impl GmailBuilder {
     /// An API address that is not Google's, or a client whose token
     /// endpoint is not, is a [`BackendError::Config`].
     pub fn build(self) -> BackendResult<GmailBackend> {
-        let mut base = crate::endpoints::check(&self.base, "the Gmail API address").map_err(BackendError::Config)?;
-        crate::endpoints::check(&self.client.token_uri, "the Google client's token endpoint")
+        let mut base = crate::endpoints::check(&self.base, crate::endpoints::Endpoint::Api, "the Gmail API address").map_err(BackendError::Config)?;
+        crate::endpoints::check(&self.client.token_uri, crate::endpoints::Endpoint::Token, "the Google client's token endpoint")
             .map_err(BackendError::Config)?;
         if !base.path().ends_with('/') {
             base.set_path(&format!("{}/", base.path()));

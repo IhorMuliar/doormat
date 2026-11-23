@@ -2,11 +2,12 @@
 //! refresh token: Google, over HTTPS, and nowhere else.
 //!
 //! The Gmail API address, and a client file's authorization and token
-//! endpoints, must be `https` URLs on one of the four hosts Google serves
-//! sign-in and Gmail from ([`GOOGLE_HOSTS`]), with no user name or password
-//! in them. The list is exact rather than "any `googleapis.com` subdomain",
-//! because that domain also serves content its customers control (storage
-//! buckets, for one), which must never receive a refresh token. A client
+//! endpoints, must each be the exact `https` address Google serves for that
+//! purpose ([`Endpoint`]): host and path, default port, no query, no user
+//! name or password. A host list alone is not enough: `googleapis.com`
+//! subdomains serve content their customers control (storage buckets), and
+//! `www.googleapis.com` serves other APIs that store what is posted to
+//! them, none of which may ever receive a refresh token. A client
 //! file that names anything else is refused when it is read, and a backend
 //! for another API address is refused when it is built, so a tampered
 //! client file or account row cannot send the owner's tokens elsewhere.
@@ -38,13 +39,54 @@ pub fn loopback_allowed() -> bool {
     cfg!(debug_assertions) && LOOPBACK.load(Ordering::SeqCst)
 }
 
-/// The hosts a Gmail account talks to: the consent page, the two token
-/// endpoints Google has issued in client files, and the Gmail API.
-const GOOGLE_HOSTS: [&str; 4] =
-    ["accounts.google.com", "oauth2.googleapis.com", "www.googleapis.com", "gmail.googleapis.com"];
+/// Which of a Gmail account's three addresses a URL is meant to be. Each is
+/// pinned to its own host AND path: a host alone is not enough, because
+/// `www.googleapis.com` also serves other Google APIs, some of which store
+/// whatever is posted to them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Endpoint {
+    /// The Gmail API's base address.
+    Api,
+    /// The consent page the browser is sent to.
+    Authorization,
+    /// Where the code, the refresh token and the client secret are posted.
+    Token,
+}
 
-fn google_host(host: &str) -> bool {
-    GOOGLE_HOSTS.iter().any(|h| host.eq_ignore_ascii_case(h))
+impl Endpoint {
+    /// The exact (host, path) pairs Google uses, as written in the client
+    /// files it has issued over the years.
+    fn allowed(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Endpoint::Api => &[("gmail.googleapis.com", "/")],
+            Endpoint::Authorization => {
+                &[("accounts.google.com", "/o/oauth2/auth"), ("accounts.google.com", "/o/oauth2/v2/auth")]
+            }
+            Endpoint::Token => &[
+                ("oauth2.googleapis.com", "/token"),
+                ("www.googleapis.com", "/oauth2/v4/token"),
+                ("www.googleapis.com", "/oauth2/v3/token"),
+                ("accounts.google.com", "/o/oauth2/token"),
+            ],
+        }
+    }
+
+    fn describe(self) -> &'static str {
+        match self {
+            Endpoint::Api => "https://gmail.googleapis.com/",
+            Endpoint::Authorization => "https://accounts.google.com/o/oauth2/auth",
+            Endpoint::Token => "https://oauth2.googleapis.com/token",
+        }
+    }
+}
+
+fn google_endpoint(url: &Url, kind: Endpoint) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && kind.allowed().iter().any(|(h, p)| host.eq_ignore_ascii_case(h) && url.path() == *p)
 }
 
 fn loopback_host(url: &Url) -> bool {
@@ -56,24 +98,21 @@ fn loopback_host(url: &Url) -> bool {
     }
 }
 
-/// `url` parsed, if it is somewhere a Gmail account may talk to; else why
-/// not, naming it as `what` ("the Gmail API address", "the token endpoint").
-pub(crate) fn check(url: &str, what: &str) -> Result<Url, String> {
+/// `url` parsed, if it is the address of that kind that Google serves;
+/// else why not, naming it as `what` ("the Gmail API address", "the token
+/// endpoint").
+pub(crate) fn check(url: &str, kind: Endpoint, what: &str) -> Result<Url, String> {
     let parsed = Url::parse(url.trim()).map_err(|e| format!("{what} {url:?} is not a URL: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(format!("{what} {url:?} must not carry a user name or password"));
     }
-    let host = parsed.host_str().unwrap_or_default();
-    if parsed.scheme() == "https" && google_host(host) {
+    if google_endpoint(&parsed, kind) {
         return Ok(parsed);
     }
     if loopback_allowed() && matches!(parsed.scheme(), "http" | "https") && loopback_host(&parsed) {
         return Ok(parsed);
     }
-    Err(format!(
-        "{what} {url:?} is not Google's: a Google account only talks to https://accounts.google.com, \
-         oauth2.googleapis.com, www.googleapis.com and gmail.googleapis.com"
-    ))
+    Err(format!("{what} {url:?} is not Google's: it must be {} (or another address Google itself issues for it)", kind.describe()))
 }
 
 #[cfg(test)]
@@ -81,32 +120,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_googles_https_hosts_pass() {
-        for ok in [
-            "https://gmail.googleapis.com/",
-            "https://oauth2.googleapis.com/token",
-            "https://accounts.google.com/o/oauth2/auth",
-            "https://www.googleapis.com/oauth2/v4/token",
-            "HTTPS://Accounts.Google.COM/o/oauth2/v2/auth",
+    fn each_kind_passes_only_its_own_google_addresses() {
+        use Endpoint::*;
+        for (kind, ok) in [
+            (Api, "https://gmail.googleapis.com/"),
+            (Api, "https://gmail.googleapis.com"),
+            (Token, "https://oauth2.googleapis.com/token"),
+            (Token, "https://www.googleapis.com/oauth2/v4/token"),
+            (Authorization, "https://accounts.google.com/o/oauth2/auth"),
+            (Authorization, "HTTPS://Accounts.Google.COM/o/oauth2/v2/auth"),
         ] {
-            assert!(check(ok, "x").is_ok(), "{ok}");
+            assert!(check(ok, kind, "x").is_ok(), "{kind:?} {ok}");
         }
-        for bad in [
-            "http://gmail.googleapis.com/",
-            "http://accounts.google.com/o/oauth2/auth",
-            "https://googleapis.com/",
-            "https://storage.googleapis.com/bucket/token",
-            "https://bucket.storage.googleapis.com/token",
-            "https://anything.googleapis.com/",
-            "https://evil.example/token",
-            "https://oauth2.googleapis.com.evil.example/token",
-            "https://accounts.google.com.evil.example/",
-            "https://user:pw@oauth2.googleapis.com/token",
-            "ftp://gmail.googleapis.com/",
-            "gmail.googleapis.com",
-            "",
+        for (kind, bad) in [
+            (Api, "http://gmail.googleapis.com/"),
+            (Api, "https://gmail.googleapis.com/gmail/v1/"),
+            (Api, "https://www.googleapis.com/"),
+            (Api, "https://gmail.googleapis.com:8443/"),
+            (Authorization, "http://accounts.google.com/o/oauth2/auth"),
+            (Authorization, "https://accounts.google.com/o/oauth2/auth?redirect=https://evil.example"),
+            (Authorization, "https://oauth2.googleapis.com/token"),
+            (Token, "https://googleapis.com/token"),
+            // Other Google APIs on an allowed host, which would store the posted token.
+            (Token, "https://www.googleapis.com/upload/storage/v1/b/bucket/o"),
+            (Token, "https://www.googleapis.com/oauth2/v4/token?uploadType=media"),
+            (Token, "https://www.googleapis.com/oauth2/v4/token/../../storage/v1/b/bucket/o"),
+            (Token, "https://oauth2.googleapis.com/token#x"),
+            (Token, "https://oauth2.googleapis.com:444/token"),
+            (Token, "https://storage.googleapis.com/bucket/token"),
+            (Token, "https://bucket.storage.googleapis.com/token"),
+            (Token, "https://gmail.googleapis.com/token"),
+            (Token, "https://evil.example/token"),
+            (Token, "https://oauth2.googleapis.com.evil.example/token"),
+            (Token, "https://accounts.google.com.evil.example/o/oauth2/token"),
+            (Token, "https://user:pw@oauth2.googleapis.com/token"),
+            (Token, "ftp://oauth2.googleapis.com/token"),
+            (Token, "oauth2.googleapis.com/token"),
+            (Token, ""),
         ] {
-            assert!(check(bad, "x").is_err(), "{bad}");
+            assert!(check(bad, kind, "x").is_err(), "{kind:?} {bad}");
         }
     }
 }

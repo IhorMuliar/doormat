@@ -286,8 +286,12 @@ pub async fn sign_in(http: &reqwest::Client, client: &GoogleClient, options: Sig
         timeout,
         mut show,
     } = options;
-    for (url, what) in [(&client.auth_uri, "authorization endpoint"), (&client.token_uri, "token endpoint")] {
-        crate::endpoints::check(url, &format!("the Google client's {what}")).map_err(BackendError::Config)?;
+    use crate::endpoints::Endpoint;
+    for (url, kind, what) in [
+        (&client.auth_uri, Endpoint::Authorization, "authorization endpoint"),
+        (&client.token_uri, Endpoint::Token, "token endpoint"),
+    ] {
+        crate::endpoints::check(url, kind, &format!("the Google client's {what}")).map_err(BackendError::Config)?;
     }
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await

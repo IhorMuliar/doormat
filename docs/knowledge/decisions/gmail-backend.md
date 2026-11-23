@@ -267,13 +267,17 @@ Query Cost'" with no `Retry-After`.[^live]
   exchanged at the client's `token_uri`. A sign-in without the Gmail scope
   granted, or without a refresh token, fails.[^native][^access]
 - **Google only.** The API address, and a client file's `auth_uri` and
-  `token_uri`, must be `https` on exactly `accounts.google.com`,
-  `oauth2.googleapis.com`, `www.googleapis.com` or `gmail.googleapis.com`
-  (not any `googleapis.com` subdomain: that domain also serves content its
-  customers control, such as storage buckets, which must never receive a
-  refresh token); a client file naming anything else is refused
-  at import and when read, and a backend for another API address is not
-  built, so tokens never go elsewhere. The CLI has no `--url` for Gmail.
+  `token_uri`, must each be the exact `https` address Google serves for
+  that purpose, host and path (`gmail.googleapis.com/`;
+  `accounts.google.com/o/oauth2/auth` or `/v2/auth`;
+  `oauth2.googleapis.com/token`, `www.googleapis.com/oauth2/v4/token` or
+  `/v3/token`, `accounts.google.com/o/oauth2/token`), with the default
+  port and no query. A host list is not enough: `googleapis.com`
+  subdomains serve customer content such as storage buckets, and
+  `www.googleapis.com` serves other APIs that store what is posted to
+  them. A client file naming anything else is refused at import and when
+  read, and a backend for another API address is not built, so tokens
+  never go elsewhere. The CLI has no `--url` for Gmail.
   Tests point at the in-process fake after
   `endpoints::allow_loopback_for_tests`, which takes effect in debug builds
   only and lets loopback addresses alone through; a debug CLI does the same
