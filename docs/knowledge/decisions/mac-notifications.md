@@ -192,3 +192,13 @@ server without bringing the app forward. The banner cuts a button title off
 at about twenty characters ("Copy 482913 and put a…"), so the title is
 "Copy & put away" and the code is read from the banner's text. The app has
 no icon yet, so the banner shows the system's placeholder.
+
+Also confirmed by the owner on the same day, with three test messages: a
+message without a code shows the single button "Put away"; a click on the
+banner's body opens the panel on just that letter and it hides again after
+acting; Z in the panel brings back a message a banner button put away; and
+the notification permission survived a reinstall of a rebuilt, ad-hoc
+signed bundle. Mail reached the store within one to three seconds of the
+server receiving it, through the Caddy-fronted server. Not yet observed: a
+banner withdrawn because the mail was handled on another device, and the
+summary banner after sleep.
