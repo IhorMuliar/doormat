@@ -182,6 +182,23 @@ synthetic corpus for scale. Details and method:
    Measured values are the 99th percentile; for search, of the slowest
    kind of query.
 
+3. **Speed budgets for the Mac window** (measured 2026-11-23 on a copy of
+   the owner's store; details in `docs/knowledge/decisions/mac-window.md`).
+   Key work is the app's own CPU time per key press; the display adds up
+   to one frame.
+
+   | What | Budget | Measured |
+   |---|---|---|
+   | Hotkey to panel on screen | 50 ms | 21 ms |
+   | Move the selection, put away | 4 ms | 1 ms, 2 ms |
+   | Open a letter | 10 ms | 7 to 9 ms |
+   | Launch to ready | 150 ms | 119 ms |
+   | Memory, idle / with a letter open | 25 MB / 30 MB | 19 MB / 20 MB |
+   | CPU while hidden | 0% | 0% |
+   | App bundle, core included | 10 MB | 7.6 MB |
+
+   Measured values are medians.
+
 ## Open technical question
 
 - **Original HTML on disk.** It is kept for now, so stored text can be
