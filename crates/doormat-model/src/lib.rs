@@ -18,6 +18,46 @@ pub type RemoteId = String;
 /// Seconds since the Unix epoch, UTC.
 pub type Timestamp = i64;
 
+/// Which kind of backend serves an account. The store records it; the core
+/// picks the [`Backend`] implementation by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccountKind {
+    Jmap,
+    Gmail,
+    Graph,
+}
+
+impl AccountKind {
+    /// The stable lowercase name, as stored and as typed on a command line.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AccountKind::Jmap => "jmap",
+            AccountKind::Gmail => "gmail",
+            AccountKind::Graph => "graph",
+        }
+    }
+
+    /// The kind named by [`as_str`](AccountKind::as_str), or `None`.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "jmap" => Some(AccountKind::Jmap),
+            "gmail" => Some(AccountKind::Gmail),
+            "graph" => Some(AccountKind::Graph),
+            _ => None,
+        }
+    }
+}
+
+/// A link in a message's readable text: the UTF-8 bytes `start..end` of the
+/// text are its label, `url` its full target. Produced by `doormat-text`,
+/// persisted by the store, shown by the window, so it lives in the contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub start: u32,
+    pub end: u32,
+    pub url: String,
+}
+
 /// What a mailbox is for. Doormat's lists are defined by role, never by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {

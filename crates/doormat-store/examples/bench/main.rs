@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 
 use corpus::{ACCOUNTS, Corpus};
 use doormat_model::Action;
-use doormat_store::{AccountKind, ListKind, MessageId, Store};
+use doormat_model::AccountKind;
+use doormat_store::{Body, ListKind, MessageId, Store};
 
 pub const SEED: u64 = 0x00d0_0a11;
 const BATCH: usize = 1000;
@@ -212,7 +213,7 @@ fn bench_store(corpus: &Corpus, sets: &[QuerySet], dir: &Path, n: usize, html: b
     let mut accounts = Vec::new();
     for a in 0..ACCOUNTS {
         let kind = [AccountKind::Jmap, AccountKind::Gmail, AccountKind::Gmail, AccountKind::Graph][a];
-        let id = store.add_account(kind, &format!("owner{a}@example.com")).expect("account");
+        let id = store.add_account(kind, &format!("owner{a}@example.com"), None).expect("account");
         store.set_mailboxes(id, &corpus::mailboxes()).expect("mailboxes");
         accounts.push(id);
     }
@@ -238,7 +239,7 @@ fn bench_store(corpus: &Corpus, sets: &[QuerySet], dir: &Path, n: usize, html: b
             let t = Instant::now();
             let mut batch = store.begin_sync(accounts[account]).expect("batch");
             for (m, text, h) in &messages {
-                batch.upsert(m, text, h.as_deref()).expect("upsert");
+                batch.upsert(m, &Body { html: h.as_deref(), ..Body::text(text) }).expect("upsert");
             }
             batch.commit().expect("commit");
             spent += t.elapsed();

@@ -1,0 +1,27 @@
+[package]
+name = "doormat-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+doormat-model.workspace = true
+doormat-store.workspace = true
+doormat-text.workspace = true
+doormat-jmap.workspace = true
+thiserror.workspace = true
+rusqlite.workspace = true
+# One current-thread runtime, created on the first network call, so opening
+# the store and reading a list never start it. `net` and `time` are the
+# drivers reqwest and the JMAP backend need.
+tokio = { workspace = true, features = ["rt", "net", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true
+# The local Stalwart harness of doormat-jmap's tests is shared by path; these
+# are its dependencies.
+reqwest.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "net", "io-util", "time"] }

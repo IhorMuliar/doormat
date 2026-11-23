@@ -66,6 +66,17 @@ impl AttachmentRow {
     }
 }
 
+/// How many of an account's messages have one list role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleCount {
+    pub account: AccountId,
+    /// `None` for messages in no mailbox.
+    pub role: Option<Role>,
+    pub messages: u64,
+    /// Flagged messages among them.
+    pub flagged: u64,
+}
+
 /// Terms beyond this many are ignored; nobody types them, and a pasted
 /// paragraph should not turn into a hundred-way intersection.
 const MAX_TERMS: usize = 16;
@@ -162,6 +173,28 @@ impl Store {
         Ok(n as u64)
     }
 
+    /// Message counts by account and list role, for statistics.
+    pub fn role_counts(&self) -> Result<Vec<RoleCount>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT account_id, role, count(*), sum(flagged) FROM messages
+             GROUP BY account_id, role ORDER BY account_id, role",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (account, role, n, flagged) = row?;
+            out.push(RoleCount {
+                account: AccountId(account),
+                role: role.map(RoleRank::decode).transpose()?,
+                messages: n.max(0) as u64,
+                flagged: flagged.max(0) as u64,
+            });
+        }
+        Ok(out)
+    }
+
     /// One message in full, or `None` if there is no such id.
     pub fn message(&self, id: MessageId) -> Result<Option<Message>> {
         let row = self
@@ -171,7 +204,7 @@ impl Store {
                  d.thread_id, d.sent_at, d.size, d.message_id_header, d.in_reply_to, d.refs,
                  d.from_addrs, d.to_addrs, d.cc_addrs, d.reply_to_addrs, d.delivered_to,
                  d.list_unsubscribe, d.list_unsubscribe_post, d.authentication_results,
-                 d.spam_report, d.body_text, d.html
+                 d.spam_report, d.body_text, d.html, d.links, d.text_plain
                  FROM messages m JOIN message_details d ON d.message_id = m.id WHERE m.id = ?1",
             )?
             .query_row([id.0], |r| {
@@ -207,6 +240,8 @@ impl Store {
                         r.get::<_, Option<String>>(21)?,
                         r.get::<_, String>(22)?,
                         r.get::<_, Option<String>>(23)?,
+                        r.get::<_, String>(24)?,
+                        r.get::<_, Option<String>>(25)?,
                     ),
                 ))
             })
@@ -215,7 +250,7 @@ impl Store {
             (account, remote_id, role, seen, flagged, received_at, subject),
             (thread_id, sent_at, size, message_id, in_reply_to, refs),
             (from, to, cc, reply_to, delivered_to),
-            (list_unsubscribe, list_unsubscribe_post, authentication_results, spam_report, text, html),
+            (list_unsubscribe, list_unsubscribe_post, authentication_results, spam_report, text, html, links, text_plain),
         )) = row
         else {
             return Ok(None);
@@ -279,7 +314,9 @@ impl Store {
             delivered_to,
             subject,
             text,
+            links: sync::parse_links(&links)?,
             html,
+            text_plain,
             attachments,
             list_unsubscribe,
             list_unsubscribe_post,

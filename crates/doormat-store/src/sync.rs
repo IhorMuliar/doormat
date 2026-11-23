@@ -1,12 +1,47 @@
 //! Writing what a sync brings: mailboxes, message upserts and removals.
 
-use doormat_model::{Address, Cursor, FetchedMessage, Mailbox, Role};
+use doormat_model::{Address, Cursor, FetchedMessage, Link, Mailbox, Role};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{AccountId, MessageId, Result, RoleRank, StoreError, actions};
 
 /// Characters of body text kept as the list row's preview.
 const PREVIEW_CHARS: usize = 200;
+
+/// A message body as the store keeps it: the readable text with its links
+/// and preview, and optionally the originals it was made from.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Body<'a> {
+    /// The readable text; it feeds search and, without `preview`, the
+    /// list row's preview.
+    pub text: &'a str,
+    /// The list row's preview line. `None` takes the start of `text`.
+    pub preview: Option<&'a str>,
+    /// Clickable ranges of `text`.
+    pub links: &'a [Link],
+    /// The original HTML, stored only when given.
+    pub html: Option<&'a str>,
+    /// The original `text/plain` part, stored only when given.
+    pub text_plain: Option<&'a str>,
+}
+
+impl<'a> Body<'a> {
+    /// Readable text alone: no links, no stored originals.
+    pub fn text(text: &'a str) -> Self {
+        Body {
+            text,
+            ..Body::default()
+        }
+    }
+}
+
+/// What [`SyncBatch::upsert`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Upserted {
+    pub id: MessageId,
+    /// True when the message was not stored before.
+    pub created: bool,
+}
 
 /// One sync's worth of writes for one account, in one transaction.
 ///
@@ -32,8 +67,8 @@ impl<'a> SyncBatch<'a> {
     /// remote id; upserting the same message twice leaves the store as one
     /// upsert does. The message keeps its [`MessageId`] across updates.
     ///
-    /// `text` is the readable body (the caller converts HTML); it feeds
-    /// search and the preview. `html` is stored only when given.
+    /// The body's text is the readable text (the caller converts HTML);
+    /// see [`Body`] for the rest.
     ///
     /// Mailbox remote ids the store does not know yet get a placeholder
     /// mailbox with [`Role::Other`], filled in by the next
@@ -42,24 +77,78 @@ impl<'a> SyncBatch<'a> {
     ///
     /// Actions still queued for this message are re-applied after the
     /// server's state is written (see the crate docs).
-    pub fn upsert(&mut self, message: &FetchedMessage, text: &str, html: Option<&str>) -> Result<MessageId> {
-        upsert(&self.tx, self.account, message, text, html)
+    pub fn upsert(&mut self, message: &FetchedMessage, body: &Body<'_>) -> Result<Upserted> {
+        upsert(&self.tx, self.account, message, body)
     }
 
     /// Removes messages that no longer exist on the server, with their
     /// queued actions (there is nothing left to apply them to). Unknown ids
-    /// are ignored.
-    pub fn remove(&mut self, remote_ids: &[doormat_model::RemoteId]) -> Result<()> {
+    /// are ignored. Returns how many messages were removed.
+    pub fn remove(&mut self, remote_ids: &[doormat_model::RemoteId]) -> Result<usize> {
         let mut del = self
             .tx
             .prepare_cached("DELETE FROM messages WHERE account_id = ?1 AND remote_id = ?2")?;
         let mut ops = self
             .tx
             .prepare_cached("DELETE FROM pending_ops WHERE account_id = ?1 AND remote_id = ?2")?;
+        let mut unfetched = self
+            .tx
+            .prepare_cached("DELETE FROM unfetched WHERE account_id = ?1 AND remote_id = ?2")?;
+        let mut removed = 0;
         for id in remote_ids {
-            del.execute(params![self.account.0, id])?;
+            removed += del.execute(params![self.account.0, id])?;
             ops.execute(params![self.account.0, id])?;
+            unfetched.execute(params![self.account.0, id])?;
         }
+        Ok(removed)
+    }
+
+    /// Records that a listed message could not be fetched in a usable form,
+    /// so it is retried later (see [`Store::unfetched`]). Recording it
+    /// again raises its attempt count.
+    pub fn note_unfetched(&mut self, remote_id: &str, error: &str) -> Result<()> {
+        self.tx
+            .prepare_cached(
+                "INSERT INTO unfetched (account_id, remote_id, error, attempts) VALUES (?1, ?2, ?3, 1)
+                 ON CONFLICT (account_id, remote_id)
+                 DO UPDATE SET error = excluded.error, attempts = attempts + 1",
+            )?
+            .execute(params![self.account.0, remote_id, error])?;
+        Ok(())
+    }
+
+    /// Forgets unfetched messages the server no longer has. (A successful
+    /// [`upsert`](SyncBatch::upsert) forgets its message by itself.)
+    pub fn forget_unfetched(&mut self, remote_ids: &[doormat_model::RemoteId]) -> Result<()> {
+        let mut stmt = self
+            .tx
+            .prepare_cached("DELETE FROM unfetched WHERE account_id = ?1 AND remote_id = ?2")?;
+        for id in remote_ids {
+            stmt.execute(params![self.account.0, id])?;
+        }
+        Ok(())
+    }
+
+    /// During a relisting ([`Store::begin_relist`]): records that the
+    /// listing named these ids, in the same transaction as their page.
+    pub fn mark_listed(&mut self, remote_ids: &[doormat_model::RemoteId]) -> Result<()> {
+        let mut stmt = self
+            .tx
+            .prepare_cached("INSERT OR IGNORE INTO relist_seen (account_id, remote_id) VALUES (?1, ?2)")?;
+        for id in remote_ids {
+            stmt.execute(params![self.account.0, id])?;
+        }
+        Ok(())
+    }
+
+    /// Ends a relisting: clears [`Account::relisting`](crate::Account) and
+    /// its marks. Commit it together with the removal of what the listing
+    /// no longer contained.
+    pub fn finish_relist(&mut self) -> Result<()> {
+        self.tx
+            .execute("UPDATE accounts SET relisting = 0 WHERE id = ?1", [self.account.0])?;
+        self.tx
+            .execute("DELETE FROM relist_seen WHERE account_id = ?1", [self.account.0])?;
         Ok(())
     }
 
@@ -143,13 +232,8 @@ pub(crate) fn set_mailboxes(conn: &Connection, account: AccountId, mailboxes: &[
 pub(crate) const ROLE_OF: &str = "SELECT min(b.role) FROM message_mailboxes mm \
      JOIN mailboxes b ON b.id = mm.mailbox_id WHERE mm.message_id = messages.id";
 
-fn upsert(
-    tx: &Transaction<'_>,
-    account: AccountId,
-    m: &FetchedMessage,
-    text: &str,
-    html: Option<&str>,
-) -> Result<MessageId> {
+fn upsert(tx: &Transaction<'_>, account: AccountId, m: &FetchedMessage, body: &Body<'_>) -> Result<Upserted> {
+    let text = body.text;
     let existing: Option<(i64, i64)> = tx
         .prepare_cached("SELECT id, fts_hash FROM messages WHERE account_id = ?1 AND remote_id = ?2")?
         .query_row(params![account.0, m.remote_id], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -165,7 +249,7 @@ fn upsert(
     let hash = index.hash();
 
     let sender = m.from.first();
-    let preview = preview(text);
+    let preview = body.preview.map_or_else(|| preview(text), str::to_owned);
     let has_files = m.attachments.iter().any(|a| !a.inline);
     let (id, reindex) = match existing {
         Some((id, old_hash)) => {
@@ -215,8 +299,8 @@ fn upsert(
         "INSERT OR REPLACE INTO message_details (message_id, thread_id, sent_at, size,
          message_id_header, in_reply_to, refs, from_addrs, to_addrs, cc_addrs, reply_to_addrs,
          delivered_to, list_unsubscribe, list_unsubscribe_post, authentication_results,
-         spam_report, body_text, html)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+         spam_report, body_text, html, links, text_plain)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
     )?
     .execute(params![
         id,
@@ -236,7 +320,9 @@ fn upsert(
         m.authentication_results,
         m.spam_report,
         text,
-        html,
+        body.html,
+        json_links(body.links),
+        body.text_plain,
     ])?;
 
     // Membership: exactly the server's list, then queued actions on top.
@@ -287,7 +373,12 @@ fn upsert(
 
     actions::reapply_pending(tx, account, &m.remote_id, MessageId(id))?;
     refresh_role(tx, MessageId(id))?;
-    Ok(MessageId(id))
+    tx.prepare_cached("DELETE FROM unfetched WHERE account_id = ?1 AND remote_id = ?2")?
+        .execute(params![account.0, m.remote_id])?;
+    Ok(Upserted {
+        id: MessageId(id),
+        created: existing.is_none(),
+    })
 }
 
 pub(crate) fn refresh_role(conn: &Connection, id: MessageId) -> Result<()> {
@@ -404,6 +495,17 @@ fn json_strings(v: &[String]) -> String {
 fn json_addresses(v: &[Address]) -> String {
     let pairs: Vec<(Option<&str>, &str)> = v.iter().map(|a| (a.name.as_deref(), a.email.as_str())).collect();
     serde_json::to_string(&pairs).expect("addresses serialize")
+}
+
+fn json_links(v: &[Link]) -> String {
+    let triples: Vec<(u32, u32, &str)> = v.iter().map(|l| (l.start, l.end, l.url.as_str())).collect();
+    serde_json::to_string(&triples).expect("links serialize")
+}
+
+pub(crate) fn parse_links(s: &str) -> Result<Vec<Link>> {
+    let triples: Vec<(u32, u32, String)> =
+        serde_json::from_str(s).map_err(|e| StoreError::Corrupt(format!("links: {e}")))?;
+    Ok(triples.into_iter().map(|(start, end, url)| Link { start, end, url }).collect())
 }
 
 pub(crate) fn parse_strings(s: &str) -> Result<Vec<String>> {

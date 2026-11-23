@@ -1,0 +1,621 @@
+//! `doormat`: Doormat's core driven from the terminal, usable day to day
+//! until the window exists, plus the measurement commands that answer the
+//! spec's technical questions on real mail.
+
+mod bench;
+mod out;
+
+use std::io::{BufWriter, IsTerminal, Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use doormat_core::{
+    AccountKind, AccountSetup, Doormat, KeychainSecrets, MailList, PassReport, Secret,
+    SecretSource, SyncOutcome, UserAction,
+};
+
+const USAGE: &str = "\
+doormat - a fast personal mail client (terminal edition)
+
+Usage: doormat [--db PATH] <command> [args]
+
+Accounts
+  account add --address A --url U [--keychain-existing]
+                        add a JMAP account; the password is read from stdin
+                        (or asked for without echo) and saved in the Keychain,
+                        or taken from the Keychain item that already exists
+  account list          accounts, sync state and queued actions
+  account remove <id> [--forget-password]
+
+Mail
+  sync [--verify]       send queued actions, then fetch what changed; with
+                        --verify also compare everything with the server
+  flush                 send queued actions only
+  list [inbox|junk|kept] [-n N]
+  show <id>             headers, readable text, numbered links
+  dismiss <id>...       out of the inbox, kept forever (archive)
+  trash <id>...         to Trash (the provider purges it)
+  restore <id>...       back to the inbox
+  keep <id>... / unkeep <id>...    flag / unflag (the Kept list)
+  read <id>... / unread <id>...
+  search <words...> [--files] [-n N]
+
+Measurement
+  stats                 counts and store size, with and without originals
+  bench [--runs N]      search, list, dismiss and cold-start latency
+  export-eval <file>    every message's originals as JSON Lines for
+                        doormat-text's eval harness
+
+Actions apply at once locally and reach the server at the next sync or
+flush. The database is ~/Library/Application Support/Doormat/doormat.db
+unless --db or DOORMAT_DB says otherwise. Passwords live in the default
+keychain (service \"doormat\", account = the address); DOORMAT_KEYCHAIN
+names another keychain file.";
+
+/// A command-line error: the message, and whether to show the usage.
+struct Fail {
+    message: String,
+    usage: bool,
+}
+
+impl<E: std::fmt::Display> From<E> for Fail {
+    fn from(e: E) -> Self {
+        Fail {
+            message: e.to_string(),
+            usage: false,
+        }
+    }
+}
+
+fn usage(message: impl Into<String>) -> Fail {
+    Fail {
+        message: message.into(),
+        usage: true,
+    }
+}
+
+type Res<T = ()> = Result<T, Fail>;
+
+/// The arguments after the global options, consumed front to back.
+struct Args {
+    rest: Vec<String>,
+}
+
+impl Args {
+    fn next(&mut self) -> Option<String> {
+        (!self.rest.is_empty()).then(|| self.rest.remove(0))
+    }
+
+    /// Removes `--name` and reports whether it was there.
+    fn flag(&mut self, name: &str) -> bool {
+        let before = self.rest.len();
+        self.rest.retain(|a| a != name);
+        self.rest.len() != before
+    }
+
+    /// Removes `--name VALUE` (or `--name=VALUE`) and returns the value.
+    fn value(&mut self, name: &str) -> Res<Option<String>> {
+        let prefix = format!("{name}=");
+        if let Some(i) = self.rest.iter().position(|a| a.starts_with(&prefix)) {
+            return Ok(Some(self.rest.remove(i)[prefix.len()..].to_owned()));
+        }
+        let Some(i) = self.rest.iter().position(|a| a == name) else {
+            return Ok(None);
+        };
+        if i + 1 >= self.rest.len() {
+            return Err(usage(format!("{name} needs a value")));
+        }
+        self.rest.remove(i);
+        Ok(Some(self.rest.remove(i)))
+    }
+
+    fn number(&mut self, name: &str, default: u32) -> Res<u32> {
+        match self.value(name)? {
+            None => Ok(default),
+            Some(v) => v.parse().map_err(|_| usage(format!("{name} needs a number"))),
+        }
+    }
+
+    fn done(&self) -> Res {
+        match self.rest.first() {
+            None => Ok(()),
+            Some(a) => Err(usage(format!("unexpected argument {a:?}"))),
+        }
+    }
+
+    fn ids(&mut self) -> Res<Vec<i64>> {
+        let ids: Vec<i64> = self
+            .rest
+            .drain(..)
+            .map(|a| a.parse().map_err(|_| usage(format!("{a:?} is not a message id"))))
+            .collect::<Res<_>>()?;
+        if ids.is_empty() {
+            return Err(usage("which message? give its id"));
+        }
+        Ok(ids)
+    }
+}
+
+fn default_db() -> PathBuf {
+    if let Some(p) = std::env::var_os("DOORMAT_DB").filter(|p| !p.is_empty()) {
+        return PathBuf::from(p);
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    home.join("Library/Application Support/Doormat/doormat.db")
+}
+
+fn main() -> ExitCode {
+    let started = Instant::now();
+    let mut args = Args {
+        rest: std::env::args().skip(1).collect(),
+    };
+    let result = (|| -> Res {
+        let db = match args.value("--db")? {
+            Some(p) => PathBuf::from(p),
+            None => default_db(),
+        };
+        if args.flag("--help") || args.flag("-h") {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        let Some(command) = args.next() else {
+            println!("{USAGE}");
+            return Ok(());
+        };
+        run(&command, &mut args, &db, started)
+    })();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(f) => {
+            eprintln!("doormat: {}", f.message);
+            if f.usage {
+                eprintln!("Run `doormat --help` for usage.");
+                ExitCode::from(2)
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
+    let open = || {
+        // DOORMAT_KEYCHAIN names a keychain file to use instead of the
+        // default one, so development runs never touch the login keychain.
+        let secrets = match std::env::var_os("DOORMAT_KEYCHAIN").filter(|p| !p.is_empty()) {
+            Some(file) => KeychainSecrets::with("doormat", Some(PathBuf::from(file))),
+            None => KeychainSecrets::new(),
+        };
+        Doormat::open_with_secrets(db, Box::new(secrets)).map_err(Fail::from)
+    };
+    match command {
+        "help" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        "account" => account(args, &open()?),
+        "sync" => {
+            let verify = args.flag("--verify");
+            args.done()?;
+            sync(&open()?, verify)
+        }
+        "flush" => {
+            args.done()?;
+            report_outcomes(&open()?.flush()?, "flush")
+        }
+        "list" => {
+            let n = args.number("-n", 50)?;
+            let list = match args.next().as_deref() {
+                None | Some("inbox") => MailList::Inbox,
+                Some("junk") => MailList::Junk,
+                Some("kept") => MailList::Kept,
+                Some(other) => return Err(usage(format!("no list called {other:?} (inbox, junk, kept)"))),
+            };
+            args.done()?;
+            list_cmd(&open()?, list, n)
+        }
+        "show" => {
+            let ids = args.ids()?;
+            show(&open()?, &ids)
+        }
+        "dismiss" | "trash" | "restore" | "keep" | "unkeep" | "read" | "unread" => {
+            let action = match command {
+                "dismiss" => UserAction::Dismiss,
+                "trash" => UserAction::Trash,
+                "restore" => UserAction::Restore,
+                "keep" => UserAction::Keep,
+                "unkeep" => UserAction::Unkeep,
+                "read" => UserAction::MarkSeen,
+                _ => UserAction::MarkUnseen,
+            };
+            let ids = args.ids()?;
+            let core = open()?;
+            for id in &ids {
+                core.apply(*id, action)?;
+            }
+            let what = match action {
+                UserAction::Dismiss => "dismissed",
+                UserAction::Trash => "moved to Trash",
+                UserAction::Restore => "restored to the inbox",
+                UserAction::Keep => "kept",
+                UserAction::Unkeep => "no longer kept",
+                UserAction::MarkSeen => "marked read",
+                UserAction::MarkUnseen => "marked unread",
+            };
+            let list: Vec<String> = ids.iter().map(i64::to_string).collect();
+            println!("{} {what}; the server hears of it at the next sync", list.join(", "));
+            Ok(())
+        }
+        "search" => {
+            let files = args.flag("--files");
+            let n = args.number("-n", 50)?;
+            let words: Vec<String> = args.rest.drain(..).collect();
+            if words.is_empty() && !files {
+                return Err(usage("search for what?"));
+            }
+            search(&open()?, &words.join(" "), files, n)
+        }
+        "stats" => {
+            args.done()?;
+            bench::stats(&open()?)
+        }
+        "bench" => {
+            let runs = args.number("--runs", 20)?.max(1);
+            args.done()?;
+            bench::bench(&open()?, db, runs as usize)
+        }
+        "bench-cold" => {
+            // Internal, spawned by `bench`: open and list once, then report
+            // the time since this process's main started.
+            let core = open()?;
+            core.list(MailList::Inbox, 50, None)?;
+            println!("{}", started.elapsed().as_micros());
+            Ok(())
+        }
+        "export-eval" => {
+            let path = args.next().ok_or_else(|| usage("export-eval needs an output file"))?;
+            args.done()?;
+            bench::export_eval(&open()?, &PathBuf::from(path))
+        }
+        other => Err(usage(format!("unknown command {other:?}"))),
+    }
+}
+
+fn read_password(address: &str) -> Res<Secret> {
+    let mut password = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(format!("Password for {address}: "))?
+    } else {
+        let mut s = String::new();
+        std::io::stdin().read_to_string(&mut s)?;
+        s
+    };
+    // Only the line end the terminal or `echo` added; a password may well
+    // begin or end with a space.
+    if password.ends_with('\n') {
+        password.pop();
+        if password.ends_with('\r') {
+            password.pop();
+        }
+    }
+    if password.is_empty() {
+        return Err(usage("no password given"));
+    }
+    Ok(Secret::new(password))
+}
+
+fn account(args: &mut Args, core: &Doormat) -> Res {
+    match args.next().as_deref() {
+        Some("add") => {
+            let address = args.value("--address")?.ok_or_else(|| usage("account add needs --address"))?;
+            let url = args.value("--url")?.ok_or_else(|| usage("account add needs --url"))?;
+            let existing = args.flag("--keychain-existing");
+            args.done()?;
+            let secret = if existing {
+                SecretSource::Existing
+            } else {
+                SecretSource::New(read_password(&address)?)
+            };
+            let info = core.add_account(
+                AccountSetup {
+                    kind: AccountKind::Jmap,
+                    address,
+                    server_url: url,
+                },
+                secret,
+            )?;
+            println!(
+                "added account {} ({}); run `doormat sync` to fetch its mail",
+                info.id, info.address
+            );
+            Ok(())
+        }
+        Some("list") | None => {
+            args.done()?;
+            let accounts = core.accounts()?;
+            if accounts.is_empty() {
+                println!("no accounts; add one with `doormat account add --address A --url U`");
+            }
+            for a in accounts {
+                let mut notes = Vec::new();
+                notes.push(if a.synced { "synced".to_owned() } else { "never synced".to_owned() });
+                if a.relisting {
+                    notes.push("full relisting under way".into());
+                }
+                if a.pending_actions > 0 {
+                    notes.push(format!("{} action(s) queued", a.pending_actions));
+                }
+                if a.failing_actions > 0 {
+                    notes.push(format!("{} refused so far", a.failing_actions));
+                }
+                if a.unfetched > 0 {
+                    notes.push(format!("{} message(s) not fetchable yet", a.unfetched));
+                }
+                println!(
+                    "{:>3}  {:<5} {}  {}  ({})",
+                    a.id,
+                    a.kind.as_str(),
+                    a.address,
+                    a.server_url.as_deref().unwrap_or("-"),
+                    notes.join(", ")
+                );
+            }
+            Ok(())
+        }
+        Some("remove") => {
+            let forget = args.flag("--forget-password");
+            let id: i64 = args
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| usage("account remove needs an account id"))?;
+            args.done()?;
+            core.remove_account(id, forget)?;
+            println!("removed account {id} and its local mail{}", if forget { " and password" } else { "" });
+            Ok(())
+        }
+        Some(other) => Err(usage(format!("unknown account command {other:?}"))),
+    }
+}
+
+fn pass_line(r: &PassReport) -> String {
+    let secs = r.duration.as_secs_f64();
+    let rate = if secs > 0.0 { (r.added + r.updated) as f64 / secs } else { 0.0 };
+    let mut line = format!(
+        "{} added, {} updated, {} removed, {} action(s) sent in {secs:.2} s ({rate:.0} messages/s)",
+        r.added, r.updated, r.removed, r.actions_sent
+    );
+    if r.actions_gone > 0 {
+        line.push_str(&format!("; {} action(s) for mail already gone", r.actions_gone));
+    }
+    if r.actions_deferred > 0 {
+        line.push_str(&format!("; {} action(s) refused, retried later", r.actions_deferred));
+    }
+    if r.relisted {
+        line.push_str("; cursor expired, account relisted");
+    }
+    if r.unfetched > 0 {
+        line.push_str(&format!("; {} message(s) not fetchable, retried next sync", r.unfetched));
+    }
+    line
+}
+
+fn report_outcomes(outcomes: &[SyncOutcome], what: &str) -> Res {
+    if outcomes.is_empty() {
+        println!("nothing to {what}");
+    }
+    let mut failed = false;
+    for o in outcomes {
+        match &o.result {
+            Ok(r) => println!("{}: {}", o.address, pass_line(r)),
+            Err(e) => {
+                failed = true;
+                let hint = if e.needs_attention { " (needs your attention: check the password or the URL)" } else { "" };
+                eprintln!("{}: {what} failed: {}{hint}", o.address, e.message);
+            }
+        }
+    }
+    if failed {
+        Err(Fail {
+            message: format!("{what} did not complete for every account"),
+            usage: false,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn sync(core: &Doormat, verify: bool) -> Res {
+    if core.accounts()?.is_empty() {
+        return Err(usage("no accounts yet; add one with `doormat account add`"));
+    }
+    let outcome = report_outcomes(&core.sync()?, "sync");
+    if verify {
+        for v in core.verify()? {
+            match v.result {
+                Ok(r) => println!(
+                    "{}: verify: server {}, local {}; fetched {} missing, removed {} extra, {} confirmed by id, {} kept for a queued action{} in {:.2} s",
+                    v.address,
+                    r.server,
+                    r.local,
+                    r.fetched,
+                    r.removed,
+                    r.confirmed,
+                    r.kept_pending,
+                    if r.unfetched > 0 { format!(", {} not fetchable", r.unfetched) } else { String::new() },
+                    r.duration.as_secs_f64()
+                ),
+                Err(e) => eprintln!("{}: verify failed: {}", v.address, e.message),
+            }
+        }
+    }
+    outcome
+}
+
+fn now() -> i64 {
+    doormat_core::engine::system_now()
+}
+
+fn list_cmd(core: &Doormat, list: MailList, n: u32) -> Res {
+    let rows = core.list(list, n, None)?;
+    let total = core.count(list)?;
+    let stdout = std::io::stdout();
+    let mut w = BufWriter::new(stdout.lock());
+    let width = out::width();
+    let idw = out::id_width(rows.iter().map(|r| r.id));
+    let now = now();
+    for r in &rows {
+        writeln!(w, "{}", out::row(r, idw, now, width, false))?;
+    }
+    let name = match list {
+        MailList::Inbox => "inbox",
+        MailList::Junk => "junk",
+        MailList::Kept => "kept",
+    };
+    if rows.is_empty() {
+        writeln!(w, "{name} is empty")?;
+    } else if total > rows.len() as u64 {
+        writeln!(w, "({} of {total} in {name}; -n for more)", rows.len())?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+fn search(core: &Doormat, query: &str, files: bool, n: u32) -> Res {
+    let stdout = std::io::stdout();
+    let mut w = BufWriter::new(stdout.lock());
+    let width = out::width();
+    let now = now();
+    if files {
+        let hits = core.search_files(query, n, None)?;
+        let idw = out::id_width(hits.iter().map(|h| h.message.id));
+        for h in &hits {
+            writeln!(w, "{}", out::file_row(h, idw, now, width))?;
+        }
+        if hits.is_empty() {
+            writeln!(w, "no files match")?;
+        }
+    } else {
+        let rows = core.search(query, n, None)?;
+        let idw = out::id_width(rows.iter().map(|r| r.id));
+        for r in &rows {
+            writeln!(w, "{}", out::row(r, idw, now, width, true))?;
+        }
+        if rows.is_empty() {
+            writeln!(w, "nothing matches")?;
+        }
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// The text with ` [n]` after each link label, and the numbered URLs.
+fn numbered_links(text: &str, links: &[doormat_core::LinkView]) -> (String, Vec<String>) {
+    let mut out = String::with_capacity(text.len() + links.len() * 5);
+    let mut urls = Vec::new();
+    let mut at = 0;
+    for l in links {
+        let end = (l.end as usize).min(text.len());
+        if end < at || !text.is_char_boundary(end) {
+            continue;
+        }
+        out.push_str(&text[at..end]);
+        urls.push(l.url.clone());
+        out.push_str(&format!(" [{}]", urls.len()));
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    (out, urls)
+}
+
+fn show(core: &Doormat, ids: &[i64]) -> Res {
+    let stdout = std::io::stdout();
+    let mut w = BufWriter::new(stdout.lock());
+    for (i, id) in ids.iter().enumerate() {
+        let m = core
+            .message(*id)?
+            .ok_or_else(|| Fail::from(format!("no message with id {id}")))?;
+        if i > 0 {
+            writeln!(w, "\n{}\n", "─".repeat(60))?;
+        }
+        let names = |p: &[doormat_core::Person]| p.iter().map(out::person).collect::<Vec<_>>().join(", ");
+        writeln!(w, "From:     {}", names(&m.from))?;
+        if !m.to.is_empty() {
+            writeln!(w, "To:       {}", names(&m.to))?;
+        }
+        if !m.cc.is_empty() {
+            writeln!(w, "Cc:       {}", names(&m.cc))?;
+        }
+        if !m.reply_to.is_empty() {
+            writeln!(w, "Reply-To: {}", names(&m.reply_to))?;
+        }
+        writeln!(w, "Date:     {}", out::long_date(m.sent_at.unwrap_or(m.summary.received_at)))?;
+        writeln!(w, "Subject:  {}", m.summary.subject)?;
+        let mut state = vec![out::location(m.summary.location).to_owned()];
+        if m.summary.kept {
+            state.push("kept".into());
+        }
+        if !m.summary.seen {
+            state.push("unread".into());
+        }
+        let delivered = m
+            .delivered_to
+            .as_deref()
+            .filter(|d| *d != m.account_address)
+            .map(|d| format!(", to {d}"))
+            .unwrap_or_default();
+        writeln!(w, "Account:  {}{delivered} · {}", m.account_address, state.join(" · "))?;
+        let files: Vec<String> = m
+            .files
+            .iter()
+            .filter(|f| !f.inline)
+            .map(|f| format!("{} ({})", f.name.as_deref().unwrap_or("(unnamed)"), out::size(f.size)))
+            .collect();
+        if !files.is_empty() {
+            writeln!(w, "Files:    {}", files.join(", "))?;
+        }
+        if m.list_unsubscribe.is_some() {
+            writeln!(w, "Unsubscribe: offered by the sender")?;
+        }
+        if let (doormat_core::Location::Junk, Some(r)) = (m.summary.location, &m.spam_report) {
+            writeln!(w, "Spam report: {}", out::cut(r.trim(), 300))?;
+        }
+        let (text, urls) = numbered_links(&m.text, &m.links);
+        writeln!(w)?;
+        writeln!(w, "{}", text.trim_end())?;
+        if !urls.is_empty() {
+            writeln!(w, "\nLinks:")?;
+            let nw = urls.len().to_string().len();
+            for (n, u) in urls.iter().enumerate() {
+                writeln!(w, "  [{:>nw$}] {u}", n + 1)?;
+            }
+        }
+    }
+    w.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn links_are_numbered_after_their_labels() {
+        let text = "Track your parcel here or call us.";
+        let links = vec![
+            doormat_core::LinkView { start: 18, end: 22, url: "https://t.example/1".into() },
+            doormat_core::LinkView { start: 26, end: 33, url: "tel:+380".into() },
+        ];
+        let (t, urls) = numbered_links(text, &links);
+        assert_eq!(t, "Track your parcel here [1] or call us [2].");
+        assert_eq!(urls, ["https://t.example/1", "tel:+380"]);
+    }
+
+    #[test]
+    fn options_parse_in_any_position() {
+        let mut a = Args { rest: vec!["x".into(), "--db=/tmp/a".into(), "-n".into(), "5".into()] };
+        assert_eq!(a.value("--db").ok().flatten().as_deref(), Some("/tmp/a"));
+        assert_eq!(a.number("-n", 50).ok(), Some(5));
+        assert_eq!(a.next().as_deref(), Some("x"));
+        assert!(a.done().is_ok());
+    }
+}

@@ -1,5 +1,5 @@
-use doormat_model::{Action, Address, AttachmentMeta, Cursor, FetchedMessage, Mailbox, Role};
-use doormat_store::{AccountId, AccountKind, ListKind, MessageId, Store, StoreError};
+use doormat_model::{AccountKind, Action, Address, AttachmentMeta, Cursor, FetchedMessage, Mailbox, Role};
+use doormat_store::{AccountId, Body, ListKind, MessageId, Store, StoreError};
 
 fn mailboxes() -> Vec<Mailbox> {
     [
@@ -16,7 +16,7 @@ fn mailboxes() -> Vec<Mailbox> {
 
 fn setup() -> (Store, AccountId) {
     let mut s = Store::open_in_memory().unwrap();
-    let a = s.add_account(AccountKind::Jmap, "me@example.com").unwrap();
+    let a = s.add_account(AccountKind::Jmap, "me@example.com", None).unwrap();
     s.set_mailboxes(a, &mailboxes()).unwrap();
     (s, a)
 }
@@ -102,7 +102,7 @@ fn newest_first_with_out_of_order_inserts_and_paging() {
 #[test]
 fn order_holds_across_accounts_and_extreme_times() {
     let (mut s, a) = setup();
-    let b = s.add_account(AccountKind::Gmail, "me@gmail.com").unwrap();
+    let b = s.add_account(AccountKind::Gmail, "me@gmail.com", None).unwrap();
     s.set_mailboxes(b, &mailboxes()).unwrap();
     s.upsert_message(a, &msg("x", -5, "in", "negative"), "w", None).unwrap();
     s.upsert_message(b, &msg("x", 1 << 40, "in", "far future"), "w", None).unwrap();
@@ -252,7 +252,7 @@ fn action_changes_membership_and_queues_atomically() {
 
     // A failing action changes nothing and queues nothing.
     let mut t = Store::open_in_memory().unwrap();
-    let b = t.add_account(AccountKind::Jmap, "x@y").unwrap();
+    let b = t.add_account(AccountKind::Jmap, "x@y", None).unwrap();
     let only_inbox = vec![Mailbox { remote_id: "in".into(), name: "Inbox".into(), role: Role::Inbox }];
     t.set_mailboxes(b, &only_inbox).unwrap();
     let id = t.upsert_message(b, &msg("r1", 10, "in", "hello"), "x", None).unwrap();
@@ -272,7 +272,7 @@ fn pending_action_survives_a_sync_until_confirmed() {
 
     // The server has not seen the actions yet and reports the old state.
     let mut batch = s.begin_sync(a).unwrap();
-    batch.upsert(&m, "x", None).unwrap();
+    batch.upsert(&m, &Body::text("x")).unwrap();
     batch.set_cursor(Some(&Cursor("c1".into()))).unwrap();
     batch.commit().unwrap();
     assert_eq!(s.count(ListKind::Inbox).unwrap(), 0);
@@ -408,7 +408,7 @@ fn reopening_keeps_data_and_refuses_newer_schema() {
     let path = dir.path().join("store.db");
     {
         let mut s = Store::open(&path).unwrap();
-        let a = s.add_account(AccountKind::Graph, "me@work.example").unwrap();
+        let a = s.add_account(AccountKind::Graph, "me@work.example", None).unwrap();
         s.set_mailboxes(a, &mailboxes()).unwrap();
         s.upsert_message(a, &msg("r1", 10, "in", "persisted"), "x", None).unwrap();
     }
@@ -424,14 +424,14 @@ fn reopening_keeps_data_and_refuses_newer_schema() {
 fn one_batch_with_repeats_removals_and_rekeys_indexes_only_the_end_state() {
     let (mut s, a) = setup();
     let mut batch = s.begin_sync(a).unwrap();
-    batch.upsert(&msg("r1", 300, "in", "first"), "apple", None).unwrap();
-    batch.upsert(&msg("r1", 300, "in", "first"), "banana", None).unwrap();
-    batch.upsert(&msg("r2", 100, "in", "second"), "cherry", None).unwrap();
-    batch.upsert(&msg("r3", 200, "in", "third"), "damson", None).unwrap();
+    batch.upsert(&msg("r1", 300, "in", "first"), &Body::text("apple")).unwrap();
+    batch.upsert(&msg("r1", 300, "in", "first"), &Body::text("banana")).unwrap();
+    batch.upsert(&msg("r2", 100, "in", "second"), &Body::text("cherry")).unwrap();
+    batch.upsert(&msg("r3", 200, "in", "third"), &Body::text("damson")).unwrap();
     batch.remove(&["r3".to_string()]).unwrap();
     // Moved in time inside the batch.
-    batch.upsert(&msg("r2", 400, "in", "second"), "cherry", None).unwrap();
-    batch.upsert(&msg("r4", 100, "in", "fourth"), "elder", None).unwrap();
+    batch.upsert(&msg("r2", 400, "in", "second"), &Body::text("cherry")).unwrap();
+    batch.upsert(&msg("r4", 100, "in", "fourth"), &Body::text("elder")).unwrap();
     batch.commit().unwrap();
 
     assert!(s.search("apple", 10, None).unwrap().is_empty());
@@ -444,8 +444,118 @@ fn one_batch_with_repeats_removals_and_rekeys_indexes_only_the_end_state() {
     // A batch dropped without commit leaves nothing behind.
     {
         let mut batch = s.begin_sync(a).unwrap();
-        batch.upsert(&msg("r9", 500, "in", "ghost"), "phantom", None).unwrap();
+        batch.upsert(&msg("r9", 500, "in", "ghost"), &Body::text("phantom")).unwrap();
     }
     assert!(s.search("phantom", 10, None).unwrap().is_empty());
     assert_eq!(s.count(ListKind::Inbox).unwrap(), 3);
+}
+
+#[test]
+fn links_preview_and_originals_round_trip() {
+    let (mut s, a) = setup();
+    let links = [doormat_model::Link { start: 6, end: 10, url: "https://t.example/1".into() }];
+    let mut batch = s.begin_sync(a).unwrap();
+    let up = batch
+        .upsert(
+            &msg("r1", 10, "in", "Shipped"),
+            &Body {
+                text: "Track here please",
+                preview: Some("Your parcel is on its way"),
+                links: &links,
+                html: Some("<p>Track <a href=x>here</a></p>"),
+                text_plain: Some("Track here: https://t.example/1"),
+            },
+        )
+        .unwrap();
+    batch.commit().unwrap();
+    assert!(up.created);
+    let m = s.message(up.id).unwrap().unwrap();
+    assert_eq!(m.links, links);
+    assert_eq!(m.text_plain.as_deref(), Some("Track here: https://t.example/1"));
+    assert!(m.html.is_some());
+    assert_eq!(s.list(ListKind::Inbox, 1, None).unwrap()[0].preview, "Your parcel is on its way");
+
+    let mut batch = s.begin_sync(a).unwrap();
+    assert!(!batch.upsert(&msg("r1", 10, "in", "Shipped"), &Body::text("x")).unwrap().created);
+    batch.commit().unwrap();
+    let m = s.message(up.id).unwrap().unwrap();
+    assert!(m.links.is_empty() && m.html.is_none() && m.text_plain.is_none());
+}
+
+#[test]
+fn keeping_original_bodies_is_on_until_turned_off() {
+    let (mut s, _) = setup();
+    assert!(s.keep_original_bodies().unwrap());
+    s.set_keep_original_bodies(false).unwrap();
+    assert!(!s.keep_original_bodies().unwrap());
+    s.set_keep_original_bodies(true).unwrap();
+    assert!(s.keep_original_bodies().unwrap());
+}
+
+#[test]
+fn relisting_marks_what_was_listed_and_spares_queued_actions() {
+    let (mut s, a) = setup();
+    for (id, at) in [("r1", 10), ("r2", 20), ("r3", 30)] {
+        s.upsert_message(a, &msg(id, at, "in", id), "x", None).unwrap();
+    }
+    s.set_cursor(a, Some(&Cursor("c9".into()))).unwrap();
+    let r3 = s.find_message(a, "r3").unwrap().unwrap();
+    s.apply_action(r3, &Action::Dismiss).unwrap();
+
+    s.begin_relist(a).unwrap();
+    let acc = s.account(a).unwrap().unwrap();
+    assert!(acc.relisting);
+    assert_eq!(acc.cursor, None);
+    let mut batch = s.begin_sync(a).unwrap();
+    batch.mark_listed(&["r1".to_owned(), "gone-meanwhile".to_owned()]).unwrap();
+    batch.commit().unwrap();
+    assert_eq!(s.relist_unseen(a).unwrap(), ["r2"]);
+
+    // A second relisting starts from scratch.
+    s.begin_relist(a).unwrap();
+    assert_eq!(s.relist_unseen(a).unwrap(), ["r1", "r2"]);
+
+    let mut batch = s.begin_sync(a).unwrap();
+    batch.finish_relist().unwrap();
+    batch.commit().unwrap();
+    assert!(!s.account(a).unwrap().unwrap().relisting);
+}
+
+#[test]
+fn unfetched_messages_are_counted_and_cleared_by_upsert_forget_or_remove() {
+    let (mut s, a) = setup();
+    let mut batch = s.begin_sync(a).unwrap();
+    batch.note_unfetched("r1", "truncated").unwrap();
+    batch.note_unfetched("r1", "truncated again").unwrap();
+    batch.note_unfetched("r2", "bad").unwrap();
+    batch.note_unfetched("r3", "bad").unwrap();
+    batch.commit().unwrap();
+    assert_eq!(
+        s.unfetched(a).unwrap()[0],
+        ("r1".to_owned(), "truncated again".to_owned(), 2)
+    );
+
+    let mut batch = s.begin_sync(a).unwrap();
+    batch.upsert(&msg("r1", 10, "in", "now fine"), &Body::text("x")).unwrap();
+    batch.forget_unfetched(&["r2".to_owned()]).unwrap();
+    assert_eq!(batch.remove(&["r3".to_owned()]).unwrap(), 0);
+    batch.commit().unwrap();
+    assert!(s.unfetched(a).unwrap().is_empty());
+}
+
+#[test]
+fn the_queue_is_served_per_account() {
+    let (mut s, a) = setup();
+    let b = s.add_account(AccountKind::Jmap, "other@example.com", Some("https://jmap.example")).unwrap();
+    s.set_mailboxes(b, &mailboxes()).unwrap();
+    assert_eq!(s.account(b).unwrap().unwrap().server_url.as_deref(), Some("https://jmap.example"));
+    let ma = s.upsert_message(a, &msg("r1", 10, "in", "a"), "x", None).unwrap();
+    let mb = s.upsert_message(b, &msg("r1", 10, "in", "b"), "x", None).unwrap();
+    s.apply_action(ma, &Action::Dismiss).unwrap();
+    let op_b = s.apply_action(mb, &Action::Trash).unwrap();
+    assert_eq!(s.next_operation_for(b, 0).unwrap().unwrap().id, op_b);
+    assert_eq!(s.next_operation_for(a, 0).unwrap().unwrap().account, a);
+    assert_eq!(s.pending_operations().unwrap().len(), 2);
+    assert_eq!(s.pending_remote_ids(b).unwrap().len(), 1);
+    assert_eq!(s.remote_ids(a).unwrap(), ["r1"]);
 }

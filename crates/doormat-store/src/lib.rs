@@ -29,6 +29,11 @@
 //! actions on top, so a sync that ran before the server saw the action cannot
 //! undo it on screen. Once the action is confirmed ([`Store::complete_operation`])
 //! the next sync shows the server's state, which by then includes it.
+//!
+//! Two pieces of sync state live here so that they commit with the pages
+//! they belong to and survive a crash: a full relisting's progress
+//! ([`Store::begin_relist`]) and the messages a sync could not fetch yet
+//! ([`Store::unfetched`]).
 
 mod actions;
 mod query;
@@ -37,12 +42,14 @@ mod sync;
 
 use std::path::Path;
 
-use doormat_model::{Address, AttachmentMeta, Cursor, RemoteId, Role, Timestamp};
-use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
+
+use doormat_model::{AccountKind, Address, AttachmentMeta, Cursor, Link, RemoteId, Role, Timestamp};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use actions::PendingOperation;
-pub use query::{AttachmentRow, ListKind, MessageRow, fts_query};
-pub use sync::SyncBatch;
+pub use query::{AttachmentRow, ListKind, MessageRow, RoleCount, fts_query};
+pub use sync::{Body, SyncBatch, Upserted};
 
 /// What can go wrong in the store.
 #[derive(Debug, thiserror::Error)]
@@ -96,34 +103,6 @@ pub struct ListPosition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OperationId(pub i64);
 
-/// Which kind of backend serves an account.
-// The model has no such type yet; this belongs there (see the crate report).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AccountKind {
-    Jmap,
-    Gmail,
-    Graph,
-}
-
-impl AccountKind {
-    fn as_str(self) -> &'static str {
-        match self {
-            AccountKind::Jmap => "jmap",
-            AccountKind::Gmail => "gmail",
-            AccountKind::Graph => "graph",
-        }
-    }
-
-    fn parse(s: &str) -> Result<Self> {
-        match s {
-            "jmap" => Ok(AccountKind::Jmap),
-            "gmail" => Ok(AccountKind::Gmail),
-            "graph" => Ok(AccountKind::Graph),
-            other => Err(StoreError::Corrupt(format!("account kind {other:?}"))),
-        }
-    }
-}
-
 /// One account as the store knows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Account {
@@ -131,8 +110,12 @@ pub struct Account {
     pub kind: AccountKind,
     /// The account's main address, for display and for choosing a sender.
     pub address: String,
+    /// The server's address, for kinds that need one (the JMAP base URL).
+    pub server_url: Option<String>,
     /// Where the account's change feed stands; `None` before the first sync.
     pub cursor: Option<Cursor>,
+    /// A full relisting is in progress (see [`Store::begin_relist`]).
+    pub relisting: bool,
 }
 
 /// One message in full, as shown when it is opened.
@@ -163,8 +146,12 @@ pub struct Message {
     pub subject: String,
     /// The readable text the caller stored with the message.
     pub text: String,
+    /// The links of `text`, in order.
+    pub links: Vec<Link>,
     /// The original HTML, when the caller chose to store it.
     pub html: Option<String>,
+    /// The original `text/plain` part, when the caller chose to store it.
+    pub text_plain: Option<String>,
     pub attachments: Vec<(AttachmentId, AttachmentMeta)>,
     pub list_unsubscribe: Option<String>,
     pub list_unsubscribe_post: Option<String>,
@@ -210,11 +197,17 @@ impl Store {
         &self.conn
     }
 
-    /// Adds an account and returns its id.
-    pub fn add_account(&mut self, kind: AccountKind, address: &str) -> Result<AccountId> {
+    /// Adds an account and returns its id. `server_url` is where its server
+    /// is, for kinds that need one.
+    pub fn add_account(
+        &mut self,
+        kind: AccountKind,
+        address: &str,
+        server_url: Option<&str>,
+    ) -> Result<AccountId> {
         self.conn.execute(
-            "INSERT INTO accounts (kind, address) VALUES (?1, ?2)",
-            params![kind.as_str(), address],
+            "INSERT INTO accounts (kind, address, server_url) VALUES (?1, ?2, ?3)",
+            params![kind.as_str(), address, server_url],
         )?;
         Ok(AccountId(self.conn.last_insert_rowid()))
     }
@@ -232,25 +225,30 @@ impl Store {
 
     /// Every account, in the order they were added.
     pub fn accounts(&self) -> Result<Vec<Account>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT id, kind, address, cursor FROM accounts ORDER BY id")?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, kind, address, server_url, cursor, relisting FROM accounts ORDER BY id",
+        )?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, bool>(5)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, kind, address, cursor) = row?;
+            let (id, kind, address, server_url, cursor, relisting) = row?;
             out.push(Account {
                 id: AccountId(id),
-                kind: AccountKind::parse(&kind)?,
+                kind: AccountKind::parse(&kind)
+                    .ok_or_else(|| StoreError::Corrupt(format!("account kind {kind:?}")))?,
                 address,
+                server_url,
                 cursor: cursor.map(Cursor),
+                relisting,
             });
         }
         Ok(out)
@@ -310,7 +308,9 @@ impl Store {
         SyncBatch::begin(&mut self.conn, account)
     }
 
-    /// Upserts one message in its own transaction. See [`SyncBatch::upsert`].
+    /// Upserts one message in its own transaction, with `text` as its
+    /// readable text (no links) and `html` as its stored original. For
+    /// tools and tests; a sync uses [`SyncBatch::upsert`].
     pub fn upsert_message(
         &mut self,
         account: AccountId,
@@ -319,9 +319,107 @@ impl Store {
         html: Option<&str>,
     ) -> Result<MessageId> {
         let mut batch = self.begin_sync(account)?;
-        let id = batch.upsert(message, text, html)?;
+        let up = batch.upsert(message, &Body { html, ..Body::text(text) })?;
         batch.commit()?;
-        Ok(id)
+        Ok(up.id)
+    }
+
+    /// Starts a full relisting of an account whose change cursor has
+    /// expired: clears the cursor (so the next `changes` lists everything),
+    /// forgets any earlier relisting's marks and sets
+    /// [`Account::relisting`], in one transaction. The sync then marks every
+    /// listed id with [`SyncBatch::mark_listed`] and, once the listing and
+    /// its catch-up are done, removes what [`Store::relist_unseen`] names
+    /// and calls [`SyncBatch::finish_relist`]. All of it survives a crash.
+    pub fn begin_relist(&mut self, account: AccountId) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE accounts SET cursor = NULL, relisting = 1 WHERE id = ?1",
+            [account.0],
+        )?;
+        if n == 0 {
+            return Err(StoreError::UnknownAccount(account));
+        }
+        tx.execute("DELETE FROM relist_seen WHERE account_id = ?1", [account.0])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// During a relisting: the account's local messages the listing has not
+    /// named, leaving out those with a queued action (an action the owner
+    /// took is never dropped on the strength of a listing).
+    pub fn relist_unseen(&self, account: AccountId) -> Result<Vec<RemoteId>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.remote_id FROM messages m WHERE m.account_id = ?1
+             AND NOT EXISTS (SELECT 1 FROM relist_seen s
+                             WHERE s.account_id = m.account_id AND s.remote_id = m.remote_id)
+             AND NOT EXISTS (SELECT 1 FROM pending_ops p
+                             WHERE p.account_id = m.account_id AND p.remote_id = m.remote_id)
+             ORDER BY m.id",
+        )?;
+        let rows = stmt.query_map([account.0], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Messages of the account that were listed but could not be fetched
+    /// yet: `(remote id, last error, attempts)`, oldest first.
+    pub fn unfetched(&self, account: AccountId) -> Result<Vec<(RemoteId, String, u32)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT remote_id, error, attempts FROM unfetched WHERE account_id = ?1 ORDER BY remote_id",
+        )?;
+        let rows = stmt.query_map([account.0], |r| {
+            Ok((r.get(0)?, r.get(1)?, u32::try_from(r.get::<_, i64>(2)?).unwrap_or(u32::MAX)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The remote id of every message stored for the account.
+    pub fn remote_ids(&self, account: AccountId) -> Result<Vec<RemoteId>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT remote_id FROM messages WHERE account_id = ?1 ORDER BY id")?;
+        let rows = stmt.query_map([account.0], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Remote ids of the account's messages that have a queued action.
+    pub fn pending_remote_ids(&self, account: AccountId) -> Result<HashSet<RemoteId>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT DISTINCT remote_id FROM pending_ops WHERE account_id = ?1")?;
+        let rows = stmt.query_map([account.0], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether a sync stores each message's original HTML and `text/plain`
+    /// part next to the readable text. On by default: measuring the text
+    /// conversion on real mail needs the originals. Turning it off affects
+    /// messages synced from then on; stored originals stay until the
+    /// message is next updated.
+    pub fn keep_original_bodies(&self) -> Result<bool> {
+        Ok(self.setting("keep_original_bodies")?.is_none_or(|v| v != "0"))
+    }
+
+    /// Sets [`keep_original_bodies`](Store::keep_original_bodies).
+    pub fn set_keep_original_bodies(&mut self, on: bool) -> Result<()> {
+        self.set_setting("keep_original_bodies", if on { "1" } else { "0" })
+    }
+
+    fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT value FROM settings WHERE key = ?1")?
+            .query_row([key], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn set_setting(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
     }
 
     /// The local id of a message by its remote id, e.g. to open the message

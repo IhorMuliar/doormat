@@ -1,0 +1,278 @@
+//! The plain values the facade hands out: owned data only, no lifetimes,
+//! no generics, so they map one to one onto UniFFI records and enums later.
+
+use doormat_model::{AccountKind, Role, Timestamp};
+use doormat_store::{AttachmentRow, ListKind, MessageRow};
+
+use crate::engine::{PassReport, VerifyReport};
+
+/// One configured account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountInfo {
+    pub id: i64,
+    pub kind: AccountKind,
+    pub address: String,
+    pub server_url: Option<String>,
+    /// False until the first sync has committed a page.
+    pub synced: bool,
+    /// A full relisting after an expired cursor is under way.
+    pub relisting: bool,
+    /// Local actions not yet confirmed by the server.
+    pub pending_actions: u64,
+    /// Of those, how many the server has refused at least once.
+    pub failing_actions: u64,
+    /// Messages listed by the server but not fetchable so far.
+    pub unfetched: u64,
+}
+
+/// What to set up a new account with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSetup {
+    pub kind: AccountKind,
+    pub address: String,
+    /// The JMAP base URL, e.g. `https://mail.example.com`.
+    pub server_url: String,
+}
+
+/// The lists the window shows, each across every account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MailList {
+    Inbox,
+    Junk,
+    /// Flagged mail outside Trash and Junk (spec item 4, "kept at hand").
+    Kept,
+}
+
+impl MailList {
+    pub(crate) fn kind(self) -> ListKind {
+        match self {
+            MailList::Inbox => ListKind::Inbox,
+            MailList::Junk => ListKind::Junk,
+            MailList::Kept => ListKind::Flagged,
+        }
+    }
+}
+
+/// Where a message is, as the owner thinks of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Location {
+    Inbox,
+    /// In the archive mailbox: put away, kept forever.
+    Dismissed,
+    Junk,
+    Trash,
+    Sent,
+    Drafts,
+    /// Only in folders or labels with no special meaning.
+    Folder,
+    /// In no mailbox at all.
+    Nowhere,
+}
+
+impl Location {
+    pub(crate) fn from_role(role: Option<Role>) -> Self {
+        match role {
+            Some(Role::Inbox) => Location::Inbox,
+            Some(Role::Archive) => Location::Dismissed,
+            Some(Role::Junk) => Location::Junk,
+            Some(Role::Trash) => Location::Trash,
+            Some(Role::Sent) => Location::Sent,
+            Some(Role::Drafts) => Location::Drafts,
+            Some(Role::Other) => Location::Folder,
+            None => Location::Nowhere,
+        }
+    }
+}
+
+/// Where a page of a list or of results ended. Pass the last row's
+/// position to get the next page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PagePosition {
+    pub received_at: Timestamp,
+    pub id: i64,
+}
+
+/// One row of a list or of search results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageSummary {
+    /// The message's local id: short, stable while it is stored, never
+    /// reused. What a person types on the command line.
+    pub id: i64,
+    pub account_id: i64,
+    pub received_at: Timestamp,
+    pub sender_name: Option<String>,
+    pub sender_email: Option<String>,
+    pub subject: String,
+    pub preview: String,
+    pub seen: bool,
+    /// Flagged: shown in the Kept list.
+    pub kept: bool,
+    pub has_files: bool,
+    pub location: Location,
+}
+
+impl MessageSummary {
+    /// This row's position, to continue a page after it.
+    pub fn position(&self) -> PagePosition {
+        PagePosition {
+            received_at: self.received_at,
+            id: self.id,
+        }
+    }
+
+    pub(crate) fn from_row(r: MessageRow) -> Self {
+        MessageSummary {
+            id: r.id.0,
+            account_id: r.account.0,
+            received_at: r.received_at,
+            sender_name: r.sender_name,
+            sender_email: r.sender_email,
+            subject: r.subject,
+            preview: r.preview,
+            seen: r.seen,
+            kept: r.flagged,
+            has_files: r.has_attachments,
+            location: Location::from_role(r.role),
+        }
+    }
+}
+
+/// A person in a header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Person {
+    pub name: Option<String>,
+    pub email: String,
+}
+
+/// A link of [`MessageView::text`]: the UTF-8 bytes `start..end` are its
+/// label, always on character boundaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkView {
+    pub start: u32,
+    pub end: u32,
+    pub url: String,
+}
+
+/// An attachment's description; the bytes are fetched on demand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileView {
+    pub id: i64,
+    pub name: Option<String>,
+    pub mime_type: String,
+    pub size: u64,
+    /// An image referenced from the HTML rather than attached.
+    pub inline: bool,
+}
+
+/// One message as shown when it is opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageView {
+    pub summary: MessageSummary,
+    /// The address of the account it belongs to.
+    pub account_address: String,
+    pub from: Vec<Person>,
+    pub to: Vec<Person>,
+    pub cc: Vec<Person>,
+    pub reply_to: Vec<Person>,
+    /// The address this copy was delivered to; a reply goes out from it.
+    pub delivered_to: Option<String>,
+    /// The `Date` header.
+    pub sent_at: Option<Timestamp>,
+    /// The readable text.
+    pub text: String,
+    pub links: Vec<LinkView>,
+    pub files: Vec<FileView>,
+    pub list_unsubscribe: Option<String>,
+    pub list_unsubscribe_post: Option<String>,
+    pub authentication_results: Option<String>,
+    pub spam_report: Option<String>,
+    /// The original HTML is stored and can be had from
+    /// `Doormat::original_html`.
+    pub has_original_html: bool,
+}
+
+/// One result in Files mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileHit {
+    pub file: FileView,
+    pub message: MessageSummary,
+}
+
+impl FileHit {
+    /// This result's position, to continue a page after it.
+    pub fn position(&self) -> PagePosition {
+        PagePosition {
+            received_at: self.message.received_at,
+            id: self.file.id,
+        }
+    }
+
+    pub(crate) fn from_row(r: AttachmentRow) -> Self {
+        FileHit {
+            file: FileView {
+                id: r.id.0,
+                name: r.name,
+                mime_type: r.mime_type,
+                size: r.size,
+                inline: false,
+            },
+            message: MessageSummary::from_row(r.message),
+        }
+    }
+}
+
+/// Something the owner does to a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UserAction {
+    /// Out of the inbox, kept forever (archive).
+    Dismiss,
+    /// Never wanted again (Trash, purged by the provider).
+    Trash,
+    /// Back to the inbox.
+    Restore,
+    /// Flag it: into the Kept list.
+    Keep,
+    Unkeep,
+    MarkSeen,
+    MarkUnseen,
+}
+
+impl UserAction {
+    pub(crate) fn action(self) -> doormat_model::Action {
+        use doormat_model::Action;
+        match self {
+            UserAction::Dismiss => Action::Dismiss,
+            UserAction::Trash => Action::Trash,
+            UserAction::Restore => Action::Restore,
+            UserAction::Keep => Action::SetFlagged(true),
+            UserAction::Unkeep => Action::SetFlagged(false),
+            UserAction::MarkSeen => Action::SetSeen(true),
+            UserAction::MarkUnseen => Action::SetSeen(false),
+        }
+    }
+}
+
+/// Why an account's sync stopped, for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutcomeError {
+    pub message: String,
+    /// Retrying will not help until the owner acts (password refused,
+    /// account set up wrongly).
+    pub needs_attention: bool,
+}
+
+/// How one account's sync pass (or flush) ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncOutcome {
+    pub account_id: i64,
+    pub address: String,
+    pub result: Result<PassReport, OutcomeError>,
+}
+
+/// How one account's verify pass ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyOutcome {
+    pub account_id: i64,
+    pub address: String,
+    pub result: Result<VerifyReport, OutcomeError>,
+}

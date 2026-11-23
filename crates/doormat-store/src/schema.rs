@@ -32,9 +32,10 @@ pub(crate) const PREFIX: &str = "1 2 3";
 pub(crate) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// The migrations, in order. Never edit one that has shipped; append.
-const MIGRATIONS: &[&str] = &[V1];
+const MIGRATIONS: &[&str] = &[V1, V2];
 
-/// Version 1.
+/// Version 1. (Its accounts and message details gained columns in version
+/// 2.)
 ///
 /// Message ids are assigned in insertion order and never reused; order is by
 /// `received_at` (then id) through indexes, not by id. The benchmark
@@ -165,6 +166,53 @@ CREATE TABLE pending_ops (
 CREATE INDEX pending_ops_message ON pending_ops(account_id, remote_id);
 "#;
 
+/// Version 2: what the core's sync engine and window need beyond version 1.
+///
+/// - `accounts.server_url`: where the account's server is (JMAP base URL).
+/// - `accounts.relisting` and `relist_seen`: a full relisting after an
+///   expired cursor, made crash-safe. While `relisting` is 1 every listed id
+///   is recorded in `relist_seen` in the same transaction as its page, so a
+///   relisting interrupted at any point resumes and still knows, at the end,
+///   which local messages the server no longer has.
+/// - `message_details.links`: the readable text's links (`[[start, end,
+///   url], ...]`), which the text alone cannot give back.
+/// - `message_details.text_plain`: the original `text/plain` part, stored
+///   with the original HTML while `keep_original_bodies` is on, so the text
+///   conversion can be re-run and judged on real mail.
+/// - `unfetched`: messages the server listed but would not deliver in a
+///   usable form (a backend `Protocol` error for that one message). The
+///   sync moves on instead of stalling every later page, and keeps each one
+///   here, in the same transaction as the page, to retry on every pass
+///   until it is stored or the server no longer has it. Nothing listed is
+///   ever silently dropped.
+/// - `settings`: small named values (see `Store::keep_original_bodies`).
+const V2: &str = r#"
+ALTER TABLE accounts ADD COLUMN server_url TEXT;
+ALTER TABLE accounts ADD COLUMN relisting INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE relist_seen (
+    account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    remote_id   TEXT NOT NULL,
+    PRIMARY KEY (account_id, remote_id)
+) WITHOUT ROWID;
+
+ALTER TABLE message_details ADD COLUMN links TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE message_details ADD COLUMN text_plain TEXT;
+
+CREATE TABLE unfetched (
+    account_id  INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    remote_id   TEXT NOT NULL,
+    error       TEXT NOT NULL,
+    attempts    INTEGER NOT NULL,
+    PRIMARY KEY (account_id, remote_id)
+) WITHOUT ROWID;
+
+CREATE TABLE settings (
+    key    TEXT PRIMARY KEY,
+    value  TEXT NOT NULL
+) WITHOUT ROWID;
+"#;
+
 /// Brings the schema up to [`VERSION`].
 pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
     let found: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -182,4 +230,31 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file written by a version-1 build gains version 2's columns with
+    /// their defaults, and keeps its data.
+    #[test]
+    fn version_one_files_are_upgraded_in_place() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let v1 = V1.replace("{TOKENIZE}", TOKENIZE).replace("{PREFIX}", PREFIX);
+        conn.execute_batch(&v1).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute("INSERT INTO accounts (kind, address, cursor) VALUES ('jmap', 'a@b', 'c1')", [])
+            .unwrap();
+
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, VERSION);
+        let (cursor, url, relisting): (String, Option<String>, i64) = conn
+            .query_row("SELECT cursor, server_url, relisting FROM accounts", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((cursor.as_str(), url, relisting), ("c1", None, 0));
+    }
 }

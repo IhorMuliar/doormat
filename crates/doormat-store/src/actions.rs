@@ -16,7 +16,29 @@ pub struct PendingOperation {
     pub action: Action,
     /// Failed attempts so far.
     pub attempts: u32,
+    /// It is not offered for sending before this time.
+    pub not_before: Timestamp,
     pub last_error: Option<String>,
+}
+
+const OP_COLUMNS: &str = "id, account_id, remote_id, action, attempts, not_before, last_error";
+
+type OpRow = (i64, i64, String, String, i64, i64, Option<String>);
+
+fn op_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<OpRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+}
+
+fn op_from((id, account, remote_id, action, attempts, not_before, last_error): OpRow) -> Result<PendingOperation> {
+    Ok(PendingOperation {
+        id: OperationId(id),
+        account: AccountId(account),
+        remote_id,
+        action: decode(&action)?,
+        attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+        not_before,
+        last_error,
+    })
 }
 
 /// Actions in one class overwrite each other's effect, so a newer one
@@ -145,27 +167,37 @@ impl Store {
     /// sending, it is sent again, which the backends' idempotent `apply`
     /// makes safe.
     pub fn next_operation(&self, now: Timestamp) -> Result<Option<PendingOperation>> {
-        let row: Option<(i64, i64, String, String, i64, Option<String>)> = self
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT {OP_COLUMNS} FROM pending_ops WHERE not_before <= ?1 ORDER BY id LIMIT 1"
+            ))?
+            .query_row([now], op_row)
+            .optional()?
+            .map(op_from)
+            .transpose()
+    }
+
+    /// Like [`next_operation`](Store::next_operation), for one account: what
+    /// a sync pass of that account sends.
+    pub fn next_operation_for(&self, account: AccountId, now: Timestamp) -> Result<Option<PendingOperation>> {
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT {OP_COLUMNS} FROM pending_ops WHERE account_id = ?1 AND not_before <= ?2
+                 ORDER BY id LIMIT 1"
+            ))?
+            .query_row(params![account.0, now], op_row)
+            .optional()?
+            .map(op_from)
+            .transpose()
+    }
+
+    /// Every queued action, oldest first, e.g. to show which are failing.
+    pub fn pending_operations(&self) -> Result<Vec<PendingOperation>> {
+        let mut stmt = self
             .conn
-            .prepare_cached(
-                "SELECT id, account_id, remote_id, action, attempts, last_error FROM pending_ops
-                 WHERE not_before <= ?1 ORDER BY id LIMIT 1",
-            )?
-            .query_row([now], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
-            })
-            .optional()?;
-        row.map(|(id, account, remote_id, action, attempts, last_error)| {
-            Ok(PendingOperation {
-                id: OperationId(id),
-                account: AccountId(account),
-                remote_id,
-                action: decode(&action)?,
-                attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
-                last_error,
-            })
-        })
-        .transpose()
+            .prepare_cached(&format!("SELECT {OP_COLUMNS} FROM pending_ops ORDER BY id"))?;
+        let rows = stmt.query_map([], op_row)?;
+        rows.map(|r| op_from(r?)).collect()
     }
 
     /// The server confirmed the operation: drop it from the queue. Unknown
