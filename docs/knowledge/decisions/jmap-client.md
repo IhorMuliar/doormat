@@ -4,7 +4,7 @@ title: The JMAP backend is a thin hand-written client, not the jmap-client crate
 description: doormat-jmap talks JMAP through its own small layer over reqwest and serde_json, because Stalwart's jmap-client 0.4.4 builds a new HTTP client for every request, reduces HTTP failures to a status string, posts credentials to whatever apiUrl the session names, and brings chrono, ahash, parking_lot, maybe-async and a WebSocket stack; the cost is writing push, submission and blob transfer ourselves.
 tags: [jmap, stalwart, rust, dependencies, http, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T17:40:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T18:56:00+02:00" }
 stale_after: "2027-11-23T00:00:00Z"
 sources:
   - id: crate
@@ -69,7 +69,7 @@ Typed builders for every JMAP object, and ready-made push, email
 submission, and blob upload and download: Doormat writes each itself.
 EventSource push is in `doormat-jmap/src/push.rs` (see
 [push and arrivals](/decisions/push-and-arrivals.md)); identities, upload,
-import into Sent and submission are in `doormat-jmap/src/backend/send.rs`
+import into Drafts and submission are in `doormat-jmap/src/backend/send.rs`
 (see [sending](/decisions/sending.md)), downloads in `backend.rs` and
 `client.rs`;
 WebSocket push is not needed. Stalwart-specific extensions that

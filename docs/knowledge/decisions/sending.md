@@ -1,11 +1,13 @@
 ---
 type: Decision
-title: Mail goes through a delayed outbox built at queue time, sent at most once, from the address the mail arrived at, by JMAP submission or the Gmail upload address
-description: A send is built by doormat-mime when it is queued and kept beside the database, waits 10 s so it can be taken back, and is then sent by the sync side under rules that never send a message twice (Sending is committed before any request, an unclear outcome is resolved with find_sent by Message-ID before anything else, retries wait half the entry's age between 30 s and 5 min, a clear refusal fails it at once); a reply is from the address the mail was delivered to when the owner sends from it, else the first To or Cc address the owner sends from, to its Reply-To else From, with one "Re:" prefix; the sender choices are the accounts, the identities read daily and arrival addresses on the owner's domains, plus any name at a domain set with `doormat account domains`; JMAP uploads, imports into Sent with $seen and submits in one request, with the envelope from an identity at the same domain because Stalwart 0.16 checks only the envelope; Gmail posts the raw message to the upload address (multipart with threadId for a reply).
+title: Mail goes through a delayed outbox built at queue time, never sent twice and never lost, from the address the mail arrived at and through the account that received it, by JMAP submission from Drafts or the Gmail upload address
+description: A send is built by doormat-mime when it is queued and kept, with its draft and files, in the outbox folder beside the database's canonical path, waits 10 s so it can be taken back, and is then sent by the sync side; once its outcome is unknown it is never sent again, only looked for with find_sent for 15 minutes and then ended as "may not have been sent"; only a failure certain to have sent nothing (NotSent, a rate limit, credentials) is retried, for as long as it takes; a failed, unsure or taken-back send keeps its draft until the window has it back; a reply is from the address the mail was delivered to when the owner sends from it and goes through the account that received it unless that account cannot send as the chosen From (then the window says which account it moves to); JMAP imports into Drafts with $draft and submits with onSuccessUpdateEmail moving it to Sent (Stalwart 0.16 applies it), and find_sent counts only a copy in Sent or one with a submission; Gmail posts the raw message to the upload address.
 tags: [sending, outbox, compose, reply, mime, jmap, stalwart, gmail, exactly-once, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T17:40:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T18:56:00+02:00" }
 sources:
+  - id: review
+    resource: "Review of the sending, files and unsubscribe code, 2026-11-24: a send whose sent copy was not found was sent again, a failure before the request could count as unknown, drafts were deleted before the window had them back, the JMAP copy was filed in Sent before submission, the outbox folder followed the path's spelling, and a reply could move to another account that also sends its address"
   - id: spec
     resource: docs/spec.md
     title: Doormat spec, Stated items 9 and 10 and "Search, writing and files" (one address per site; a reply goes from the address the mail was sent to)
@@ -13,7 +15,7 @@ sources:
     resource: prototypes/ux-doormat.html
     title: The interaction prototype; its composer, send, cancelCompose and undo are the behaviour implemented
   - id: storeoutbox
-    resource: crates/doormat-store/src/outbox.rs and crates/doormat-store/src/schema.rs (version 9, the outbox table)
+    resource: crates/doormat-store/src/outbox.rs and crates/doormat-store/src/schema.rs (version 9, the outbox table; version 11, unsure_since, discarded, message_ref)
     title: The outbox entries and their states
   - id: coreoutbox
     resource: crates/doormat-core/src/outbox.rs and crates/doormat-core/src/compose.rs
@@ -22,7 +24,7 @@ sources:
     resource: crates/doormat-core/src/engine/send.rs and crates/doormat-core/src/engine.rs (AccountSync::pass)
     title: The outbox step of a pass and its never-twice rules
   - id: local
-    resource: crates/doormat-core/src/local.rs (reply_draft, senders, queue_send, cancel_outgoing)
+    resource: crates/doormat-core/src/local.rs (reply_draft, senders, sending_account, queue_send, cancel_outgoing, unfinished_drafts, discard_outgoing, outbox_dir)
     title: The window's writing calls
   - id: outboxtests
     resource: crates/doormat-core/tests/outbox.rs and crates/doormat-core/tests/loop_outbox.rs
@@ -39,6 +41,11 @@ sources:
   - id: jmapcommit
     resource: "commit fd40aa2"
     title: "JMAP: sending, finding sent mail, downloads and identities"
+  - id: draftscommit
+    resource: "commit c344f7b"
+    title: "JMAP: send through Drafts, filed in Sent on submission; find_sent counts only Sent or a submission"
+  - id: stalwartsuccess
+    resource: "Check on 2026-11-24 against the local Stalwart 0.16 (crates/doormat-jmap/tests/sending.rs): a submission with onSuccessUpdateEmail came back created with undoStatus pending, with an implicit Email/set under the submission's call id whose updated named the email; afterwards it was in Sent only, $draft cleared, $seen set, and EmailSubmission/query by email id listed the submission"
   - id: rfc8621
     resource: https://www.rfc-editor.org/rfc/rfc8621.html
     title: RFC 8621, JMAP for Mail (sections 6, Identities, and 7, Email Submission)
@@ -61,7 +68,7 @@ sources:
     resource: https://developers.google.com/workspace/gmail/api/reference/quota
     title: Gmail API, Usage limits (messages.send 100 units, messages.list 5, settings.sendAs.list 1)
   - id: window
-    resource: apps/mac/Sources/DoormatKit/Compose/ComposeModel.swift, apps/mac/Sources/Doormat/Compose/, apps/mac/Tests/DoormatKitTests/ComposeModelTests.swift
+    resource: apps/mac/Sources/DoormatKit/Compose/ComposeModel.swift, apps/mac/Sources/Doormat/Compose/, apps/mac/Tests/DoormatKitTests/ComposeModelTests.swift and PanelModelTests.swift (WorkerThreadTests)
     title: The composer's model, views and tests
   - id: maccommit
     resource: "commit c7d3576"
@@ -84,39 +91,48 @@ Mail must not be lost, and must not go twice.
 
 | Question | Choice |
 |---|---|
-| What is queued | A send is built with `doormat-mime` when it is queued, files read once, and written to `<database>.outbox/<folder>/message.eml` before its entry is committed. The take-back window and every retry send exactly those bytes, with the same `Message-ID`; a file moved or changed after Send changes nothing[^coreoutbox] |
-| The window | The window queues every send for 10 s (`ComposeModel.sendDelay`); the core rounds the window up to a whole second, never down. `cancel_outgoing` takes an entry back while it is still `Queued` and removes its folder; once it is `Sending` it can no longer be taken back[^window][^local] |
-| States | `Queued` → `Sending` → `Sent`, or `Failed` (given up, with a sentence) or `Cancelled`. Finished entries are kept for a week[^storeoutbox][^local] |
+| What is queued | A send is built with `doormat-mime` when it is queued, files read once, and written to `<database>.outbox/<folder>/message.eml` before its entry is committed. The take-back window and every send exactly those bytes, with the same `Message-ID`; a file moved or changed after Send changes nothing. `<database>` is the canonical path, so the app and the CLI opening one file through a symlink share one folder[^coreoutbox][^review] |
+| The draft too | The entry's payload keeps the draft (From, To, subject, text, the replied message, from-arrival) and the folder keeps copies of its files (`files/<n>/<name>`), so a send that does not go out can be rebuilt whole (`Local::unfinished_drafts`)[^coreoutbox] |
+| The window | The window queues every send for 10 s (`ComposeModel.sendDelay`); the core rounds the window up to a whole second, never down. `cancel_outgoing` takes an entry back while it is still `Queued`; once it is `Sending` it can no longer be taken back[^window][^local] |
+| States | `Queued` → `Sending` → `Sent`, or `Failed` (given up, with a sentence) or `Cancelled`. Finished entries are kept for a week; a failed or taken-back send is kept, files and all, until the window says it has the draft back (`discard_outgoing`, the `discarded` column of schema version 11), and only then pruned. A sent entry's folder goes at once[^storeoutbox][^local] |
 | When it goes | In every pass and every flush, right after the queued actions and before the mailbox refresh and the pull, so the pull reads a server that already has the sent copy. The loop also wakes when the next entry's window ends[^step] |
 | The sent copy | Stored at once after a send, so it is in the local store even after a flush with no pull[^step] |
 | Refused before it is queued | No From the owner sends from ("Choose who this is from first."), no address to send to ("Add who it is to."), or files over 25 MB in all[^coreoutbox] |
 
-## Never twice
+## Never twice, never lost
 
 - An entry is made `Sending`, committed to disk, before any request that
   could send it. After a crash, a timeout, a lost connection, a 5xx or an
-  answer that cannot be read it stays `Sending`, and the next attempt first
-  asks the server whether it has the message (`Backend::find_sent` by its
-  `Message-ID`). Only "no" lets it be sent again; when the server cannot
-  tell, the entry waits and asks again, never sending blind.[^step]
-- A failure that says nothing left the Mac (no network, no DNS, no
-  connection, a rate limit, a request turned away before it was read) puts
-  the entry back to `Queued`. Credentials or set-up problems do the same and
-  also report the account's error.[^step]
-- A retry waits half the entry's age since it was queued, between 30 s and
-  5 min, so an entry waiting a week still gets a try every five minutes; it
-  is never given up on by count.[^step]
+  answer that cannot be read it stays `Sending`: its outcome is unknown,
+  and it is never sent again. A sent copy may just not be visible yet
+  (Gmail) or lie beyond what the server reads (JMAP scans the newest 256 in
+  Sent), so "not found" is no proof it did not go.[^step][^review]
+- From then on the following passes only ask the server
+  (`Backend::find_sent` by `Message-ID`), with the outbox's backoff counted
+  from when it became unsure (`outbox.unsure_since`) and the last question
+  exactly 15 minutes after (`UNSURE_FOR`). Found, it is sent. Still not
+  found then, it ends `Failed` with "It may not have been sent. Look in
+  Sent before sending it again." and its draft goes back to the window.
+  While the server cannot answer at all, it keeps waiting and asking.[^step]
+- Only a failure certain to have sent nothing is retried by itself:
+  `BackendError::NotSent` (the request that hands the message over was
+  never written: the sign-in or token refresh failed, no DNS, no
+  connection, a local rate-limit block), `RateLimited`, and refused
+  credentials or settings (which also report the account's error). The
+  entry goes back to `Queued`, and a retry waits half its age between 30 s
+  and 5 min, for as long as it takes; it is never given up on.[^step][^gmailsend][^jmapsend]
 - A clear refusal (the server read the message and said no) fails the entry
-  at once, with the reason as a sentence.[^step]
-- A `Sending` entry older than 3 days whose message the server does not find
-  is given up on, not sent: "It may not have been sent. Look in Sent before
-  writing it again." When the server's header search finds nothing, JMAP's
-  `find_sent` reads only the newest 256 messages in Sent, and the 5-minute
-  cap keeps the question well inside that.[^step][^jmapsend]
+  at once, with the reason as a sentence, and the draft goes back to the
+  window.[^step]
+- A failed, unsure or taken-back send keeps its message, its draft and its
+  files until the window has the draft back on screen and it was sent
+  again, or closed by the owner and its take-back window passed.[^coreoutbox][^window]
 
-The core's tests drive a fake server through every way a send can fail and
-check that a message is delivered at most once and that nothing is given up
-on while no clear answer came.[^outboxtests]
+The core's tests drive a fake server through every way a send can fail:
+a message is delivered at most once, a copy that shows up only on the
+fifth question is still found and never sent twice, one that never left
+is retried days later, and the draft of one never found comes back with
+its files.[^outboxtests]
 
 ## Who it is from, and to
 
@@ -126,7 +142,7 @@ on while no clear answer came.[^outboxtests]
 | A reply's To and subject | Its Reply-To, else its From. The subject gains "Re: " once: none is added when it already starts with one. `In-Reply-To` and `References` name the replied message; on the same account the reply keeps its thread id[^coreoutbox] |
 | The choices (`senders`) | Every account's address, then the identities the provider lists (read by the sync at most once a day, a failure tried again an hour later), then the addresses on the owner's domains that mail arrived at (at most 200, read through the index `message_details_delivered`), no address twice[^local][^step] |
 | Any name at a domain | A domain an account sends any name of: a JMAP wildcard identity (`*@domain`), or a domain set with `doormat account domains <id> <domain>…`. Gmail accounts send only from their verified addresses[^coreoutbox] |
-| Which account sends | The one that lists the address, else the one whose domain it is at[^coreoutbox] |
+| Which account sends | `Draft.account`: for a reply, the account that received the message, so it stays in its thread even when another account also sends that address (its own address being an alias of the receiving Gmail account, say). A From the receiving account cannot send as moves the reply to the account that can (`Local::sending_account`), and the window says so in a toast. New mail: the account that lists the address, else the one whose domain it is at[^coreoutbox][^review] |
 
 ## The message
 
@@ -156,14 +172,23 @@ their own.[^mime]
 
 ## JMAP
 
-One request after the upload: the blob is imported into the Sent mailbox
-with `$seen`, and an `EmailSubmission` is created for it (RFC 8621 sections
-6 and 7).[^jmapsend][^rfc8621] Nothing can have gone out before that
-request, so every failure up to it is a refusal. From that request on, a
-lost, cut-off or server-error answer is `Network` (outcome unknown); only an
-answer in which the server says it did not submit is `Refused`, and then the
-copy in Sent is destroyed so it is never taken for proof that the mail
-went.[^jmapsend][^jmaptests]
+One request after the upload: the blob is imported into Drafts with
+`$draft` and `$seen`, and an `EmailSubmission` is created for it whose
+`onSuccessUpdateEmail` moves it from Drafts to Sent and clears `$draft`
+(RFC 8621 sections 6 and 7). Stalwart 0.16 applies it within the same
+request and answers with an implicit `Email/set` under the submission's
+call id; when a server does not report the move, a second call makes
+it.[^jmapsend][^rfc8621][^stalwartsuccess][^draftscommit] So a copy in Sent
+is always one the server submitted.
+
+- Nothing can have gone out before that request: a failure up to it (the
+  session, the identities, the upload, no connection) is `NotSent`; a blob
+  the server reads and will not take (a 4xx to the upload) is `Refused`.
+- From that request on, a lost, cut-off or server-error answer is
+  `Network` (outcome unknown). Only an answer in which the server says it
+  did not submit is `Refused`; then the Drafts copy is destroyed and the
+  answer to the destroy is checked, so a leftover is reported, never
+  assumed gone.[^jmapsend][^jmaptests]
 
 What Stalwart 0.16 requires to send from any address on a domain:[^jmapsend][^jmaptests]
 
@@ -188,9 +213,14 @@ unconfigured name arrived with that `From` and the account's envelope, and
 the wildcard identity was refused and fell back.[^jmaptests]
 
 `find_sent` asks the server's header search first and then reads the newest
-256 messages in Sent, because Stalwart 0.16 does not index headers for
-search unless `indexEmailFields` lists `headers`, which it does not by
-default.[^jmapsend][^jmapcommit]
+256 messages in Sent and the newest 64 in Drafts, because Stalwart 0.16
+does not index headers for search unless `indexEmailFields` lists
+`headers`, which it does not by default.[^jmapsend][^jmapcommit] It counts
+a copy only when it is in Sent or has an `EmailSubmission`
+(`EmailSubmission/query` by email id): a submitted copy still in Drafts is
+moved to Sent and counted; a `$draft` copy with no submission is a leftover
+of an attempt that never submitted, and is destroyed and not
+counted.[^jmapsend][^draftscommit]
 
 ## Gmail
 
@@ -205,9 +235,10 @@ default.[^jmapsend][^jmapcommit]
 - At most 36,700,160 bytes, the method's upload `maxSize` in the discovery
   document; a larger message is refused before any request. One send may
   take up to 300 s, upload included.[^gmailsend][^discovery]
-- A send is made once: a 4xx is `Refused`; a 5xx, a timeout, a lost
-  connection or an unreadable answer leaves the outcome unknown and is never
-  retried by the backend.[^gmailsend]
+- A send is made once: a 4xx is `Refused`; a token refresh that failed, a
+  local rate-limit block, or a connection never made is `NotSent`; a 5xx, a
+  timeout, a lost connection or an unreadable answer leaves the outcome
+  unknown and is never retried by the backend.[^gmailsend]
 - `find_sent` is `messages.list` with `q=rfc822msgid:<id>`, label `SENT`,
   Spam and Trash included (a sent message the owner erased still counts);
   any failure is an error, so nothing is sent again until it can tell.[^gmailsend]
@@ -226,10 +257,17 @@ open. The picker offers the arrival address, the owner's addresses, then
 any name at one of the domains. Files are added through the open panel, up
 to 25 MB in all. ⌘Enter queues the send for 10 s and puts a replied mat
 letter away; Z cancels it and brings back both the draft and the letter. A
-refused or failed send reopens the draft as it was; a reply whose letter
-leaves the screen moves to the new-mail sheet; a draft that comes back
-while another is open waits for it. Nothing written is lost to a hide, a
-sync or a banner click.[^window][^maccommit][^proto] Opening the composer costs
+refused or failed send reopens the draft as it was, its files then the
+copies the core kept; a send queued before the app started that fails now
+reopens at once; drafts left from before the app started wait quietly and
+the newest opens when the panel is next shown, saying why. The model calls
+`discardOutgoing` only once such a draft was on screen and then was sent
+again, or closed with Esc and its "Draft closed." take-back window (the
+toast's 10 s) passed. A reply whose letter leaves the screen moves to the
+new-mail sheet; a draft that comes back while another is open waits for it.
+Nothing written is lost to a hide, a sync, a banner click, a failed send or
+a quit. Every core call that reads files or writes the outbox runs on the
+worker queue, never the main thread (checked by a test).[^window][^maccommit][^proto] Opening the composer costs
 13.2 ms of main-thread CPU for w (p95 21.3 ms, frame 38 ms) and 15.6 ms for
 R (p95 25.9 ms), over the 4 ms budget for key work.[^measured]
 
@@ -248,11 +286,12 @@ Against the local Stalwart through the real core, on 2026-11-24:[^flow]
 ## What this gives up
 
 - Every send waits at least 10 s before it leaves.
-- An entry the server cannot vouch for after 3 days is given up on, and the
-  owner looks in Sent; this trades a possible missing send for never a
-  duplicate.
+- A send whose outcome is unknown and whose copy the server does not show
+  within 15 minutes is not sent again: its draft comes back and the owner
+  looks in Sent. This trades a possible missing send for never a duplicate.
 - No Cc or Bcc, and no quoted text in a reply.
 
+[^review]: Review of the sending, files and unsubscribe code, 2026-11-24
 [^spec]: Doormat spec, Stated items 9 and 10 and "Search, writing and files"
 [^proto]: The interaction prototype
 [^storeoutbox]: The outbox entries and their states
@@ -264,6 +303,8 @@ Against the local Stalwart through the real core, on 2026-11-24:[^flow]
 [^jmapsend]: JMAP sending, identities and find_sent, with the module's notes on Stalwart 0.16
 [^jmaptests]: JMAP sending tests
 [^jmapcommit]: JMAP: sending, finding sent mail, downloads and identities
+[^draftscommit]: JMAP: send through Drafts, filed in Sent on submission; find_sent counts only Sent or a submission
+[^stalwartsuccess]: Check on 2026-11-24 against the local Stalwart 0.16: onSuccessUpdateEmail applied in the same request
 [^rfc8621]: RFC 8621, JMAP for Mail
 [^gmailsend]: Gmail sending, find_sent, send-as addresses and quota costs
 [^gmailcommit]: Gmail: sending through the upload address, finding sent mail, files by part id, send-as addresses and DKIM signatures

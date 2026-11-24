@@ -4,7 +4,7 @@ title: The window's search leaves Trash out, filters by sender inside the query,
 description: Each keystroke asks the core for one page of 50 results with no debounce, Trash left out and the "Only from" sender filter in the SQL so every page but the last is full, paged by keyset position, with the top 4 senders of every match on the first page (for messages and for Files); hit lines and highlights are computed in Rust from a fold table generated from the bundled SQLite and checked against it for every code point; a row's link chip is its only web link left after unsubscribe, settings, social and footer labels; schema version 10 adds a narrow messages_search index and a delivered-to index; a keystroke costs 0.84 ms in the core and 3.34 ms of main-thread work on a 1,961-message store; files are fetched on the sync thread into <caches>/files/<store id>/<attachment id>/<name> with the quarantine attribute, pruned past 30 days or 1 GB, shown with a QLPreviewView inside the panel and saved to Downloads without overwriting.
 tags: [search, files, attachments, fts5, tokenizer, quick-look, cache, mac, measurement, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T17:40:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T18:56:00+02:00" }
 sources:
   - id: spec
     resource: docs/spec.md
@@ -53,6 +53,9 @@ sources:
     title: The window's search, board and composer timings
   - id: measured
     resource: "Measurements on 2026-11-24 on an Apple M4, macOS 26, 60 Hz display, release test build, while the owner was using the Mac: apps/mac/measure.sh --store on a copy of the owner's store (1,961 messages in 5 accounts, migrated to schema 10 and reconverted with converter 4, every account pointed at a closed port), every prefix of 9 typed words (order, invoice, payment, meeting, password, delivery, github, рахунок, замовлення; 65 keystrokes), medians with p95"
+  - id: sizecommit
+    resource: "commit e3f091c"
+    title: "Gmail, core: a file without its data or of another size than the mail states is an error, and never cached"
   - id: layout
     resource: /decisions/store-layout.md
     title: The local store's FTS5 layout, tokenizer and typed-input rules
@@ -141,7 +144,7 @@ median is inside the 4 ms budget for key work and its p95 is over the
 
 | Question | Choice |
 |---|---|
-| Fetching | `fetchFile(id)` asks the sync thread; a pull in progress ends after its page, as the pull budget would, and the download runs before the next pass. Each file asked for is fetched once and reported with `MailObserver.fileReady`. A file over 100 MB is not downloaded. Gmail finds the file by its immutable part id when the stored attachment id has expired[^files][^ffi][^gmailfiles] |
+| Fetching | `fetchFile(id)` asks the sync thread; a pull in progress ends after its page, as the pull budget would, and the download runs before the next pass. Each file asked for is fetched once and reported with `MailObserver.fileReady`. A file over 100 MB is not downloaded. Gmail finds the file by its immutable part id when the stored attachment id has expired. An answer without its data, empty, or whose decoded length is not the size the message gives for that part (Gmail's `size`; the core checks every backend against the stored size, a decoded size for JMAP too) is an error, and nothing is cached[^files][^ffi][^gmailfiles][^sizecommit] |
 | Where | `<caches>/files/<store id>/<attachment id>/<name>`. `<caches>` is the app's caches folder, given with `setCacheDirectory` after the store opens and before `start`: `~/Library/Caches/Doormat` for the owner's build, `~/Library/Caches/<bundle id>` for any other bundle, so the test build never shares the owner's; `DOORMAT_CACHES` overrides. A folder inside the database's own is refused: the cache is thrown away freely, the database never[^files][^launch][^maccommit] |
 | Name and writing | The sender's file name made safe (no path separator, no leading dot, no control character, at most 255 bytes keeping the extension; `file-<id>` when nothing is left), written under a temporary name in the same folder and then renamed, so a half-written file never has the real name. Every file carries the `com.apple.quarantine` attribute from before it has its name[^files] |
 | Bounded | After each download, files older than 30 days go, then the oldest until the cache is under 1 GB[^files] |
@@ -179,4 +182,5 @@ quarantined.[^flow]
 [^flow]: The end-to-end check against the local Stalwart through the real core, 2026-11-24
 [^bench]: The window's search, board and composer timings
 [^measured]: Measurements on 2026-11-24 on an Apple M4, release test build, copy of the owner's store
+[^sizecommit]: Gmail, core: a file without its data or of another size than the mail states is an error, and never cached
 [^layout]: The local store's FTS5 layout, tokenizer and typed-input rules
