@@ -341,3 +341,26 @@ async fn dkim_signatures_are_every_one_unfolded_topmost_first_and_there_is_no_sp
     assert_eq!(got.list_unsubscribe.as_deref(), Some("<https://shop.example/u>"));
     assert_eq!(got.list_unsubscribe_post.as_deref(), Some("List-Unsubscribe=One-Click"));
 }
+
+#[tokio::test]
+async fn only_the_authentication_results_google_wrote_are_kept() {
+    let f = Fake::start(ME);
+    // A sender's forged verdict above Google's own, and one that only looks like it.
+    let mut m = simple("m101", 1_800_000_000_000, &["SPAM"], "Sale");
+    let headers = m.payload["headers"].as_array_mut().unwrap();
+    headers.insert(0, json!({"name": "Authentication-Results", "value": "mx.google.com.shop.example; dkim=pass header.d=bank.example"}));
+    headers.insert(1, json!({"name": "Authentication-Results", "value": "shop.example; dkim=pass; dmarc=pass"}));
+    headers.insert(2, json!({"name": "Authentication-Results", "value": "mx.google.com;\r\n       dkim=fail header.i=@shop.example; dmarc=fail"}));
+    f.state().add(m);
+    // Only a forged one: nothing is trusted.
+    let mut forged = simple("m102", 1_800_000_000_000, &["SPAM"], "Sale");
+    forged.payload["headers"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"name": "Authentication-Results", "value": "shop.example; dkim=pass header.d=shop.example; dmarc=pass"}));
+    f.state().add(forged);
+    let got = backend(&f).fetch(&["m101".to_owned(), "m102".to_owned()]).await.unwrap();
+    let by = |id: &str| got.iter().find(|m| m.remote_id == id).unwrap().authentication_results.clone();
+    assert_eq!(by("m101").as_deref(), Some("mx.google.com;       dkim=fail header.i=@shop.example; dmarc=fail"));
+    assert_eq!(by("m102"), None);
+}

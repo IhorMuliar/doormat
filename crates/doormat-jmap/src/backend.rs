@@ -826,13 +826,14 @@ impl Backend for JmapBackend {
         let requests = batches.into_iter().map(|calls| {
             let call_ids: Vec<String> = calls.iter().map(|c| c.2.clone()).collect();
             let account_address = session.username.clone();
+            let server_name = session.server_name.clone();
             async move {
                 let mut r = self.client.request(USING, calls).await?;
                 let mut out = Vec::new();
                 for id in call_ids {
                     let got: GetResponse<EmailWire> = r.ok(&id)?;
                     for w in got.list {
-                        out.push(convert::message(w, &account_address)?);
+                        out.push(convert::message(w, &account_address, server_name.as_deref())?);
                     }
                 }
                 BackendResult::Ok(out)

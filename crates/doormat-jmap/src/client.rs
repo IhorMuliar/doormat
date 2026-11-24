@@ -81,6 +81,11 @@ pub(crate) struct Session {
     pub download_url: Option<String>,
     /// The server offers `urn:ietf:params:jmap:submission` (sending).
     pub can_submit: bool,
+    /// The host name the server gives itself in the session's URLs (before
+    /// they are moved onto the configured origin): Stalwart builds them from
+    /// its configured hostname, which is also the authserv-id of the
+    /// Authentication-Results it writes on receipt.
+    pub server_name: Option<String>,
     /// Enforces the server's `maxConcurrentRequests`.
     limiter: Semaphore,
 }
@@ -513,8 +518,14 @@ pub(crate) fn session_from_wire(
             .map_err(|e| BackendError::Protocol(format!("malformed core capability: {e}")))?,
         None => CoreLimits::default(),
     };
+    let server_name = base
+        .join(&wire.api_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
+        .filter(|h| !h.is_empty());
     let api_url = resolve_session_url(&wire.api_url, base, trust_session_urls)?;
     Ok(Session {
+        server_name,
         api_url,
         account_id,
         username: wire.username,

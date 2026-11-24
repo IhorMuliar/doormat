@@ -55,8 +55,14 @@ pub(crate) fn message(m: Message, fetched: &HashMap<String, Vec<u8>>, account: &
         attachments,
         list_unsubscribe: header(h, "List-Unsubscribe").map(|v| v.trim().to_owned()),
         list_unsubscribe_post: header(h, "List-Unsubscribe-Post").map(|v| v.trim().to_owned()),
-        // The topmost is the one Gmail itself wrote on receipt.
-        authentication_results: header(h, "Authentication-Results").map(|v| v.trim().to_owned()),
+        // Only the one Gmail itself wrote on receipt (authserv-id
+        // `mx.google.com`), the topmost of those: a sender can put any
+        // Authentication-Results into its mail, and junk reasons and the
+        // unsubscribe offer trust what this one says.
+        authentication_results: doormat_net::trusted_authentication_results(
+            headers_named(h, "Authentication-Results"),
+            &[GOOGLE_AUTHSERV_ID],
+        ),
         // Gmail exposes no spam verdict header; the junk list shows the
         // authentication results instead.
         spam_report: None,
@@ -68,6 +74,9 @@ pub(crate) fn message(m: Message, fetched: &HashMap<String, Vec<u8>>, account: &
         remote_id: m.id,
     })
 }
+
+/// The authserv-id Gmail writes its Authentication-Results under.
+const GOOGLE_AUTHSERV_ID: &str = "mx.google.com";
 
 /// A header value with its line folds removed (RFC 5322 section 2.2.3:
 /// the CRLF goes, the white space after it stays), trimmed.

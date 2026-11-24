@@ -55,7 +55,8 @@ pub(crate) fn mailboxes(wire: &[MailboxWire]) -> Vec<Mailbox> {
 /// resolve [`delivered_to`]. A truncated body value is an error: the bodies
 /// were asked for whole, and storing a cut-off one would hide the rest of
 /// the message for good.
-pub(crate) fn message(wire: EmailWire, account_address: &str) -> BackendResult<FetchedMessage> {
+/// `server`: the name the server gives itself (`Session::server_name`).
+pub(crate) fn message(wire: EmailWire, account_address: &str, server: Option<&str>) -> BackendResult<FetchedMessage> {
     if wire.body_values.values().any(|v| v.is_truncated) {
         return Err(BackendError::Protocol(format!(
             "message {} came back with a truncated body",
@@ -110,7 +111,7 @@ pub(crate) fn message(wire: EmailWire, account_address: &str) -> BackendResult<F
         attachments,
         list_unsubscribe: wire.list_unsubscribe.first().cloned(),
         list_unsubscribe_post: wire.list_unsubscribe_post.first().cloned(),
-        authentication_results: wire.authentication_results.first().cloned(),
+        authentication_results: receivers_verdict(&wire, server),
         spam_report: wire.spam_result.first().cloned(),
         spam_score: wire.spam_score.first().cloned(),
         dkim_signatures: wire.dkim_signatures.clone(),
@@ -224,6 +225,40 @@ fn domain_of(address: &str) -> Option<&str> {
         .filter(|d| !d.is_empty())
 }
 
+/// The Authentication-Results the receiving server wrote: the topmost one
+/// whose authserv-id is the server's own name (as its session gives it) or
+/// the `by` host of the topmost `Received` (the hop that accepted the
+/// message). One the sender put in, under any other name, is never used,
+/// and mail with neither (imported, not received) has none.
+fn receivers_verdict(wire: &EmailWire, server: Option<&str>) -> Option<String> {
+    let by = wire.received.first().and_then(|r| received_by(r));
+    let trusted: Vec<&str> = server.into_iter().chain(by.as_deref()).collect();
+    doormat_net::trusted_authentication_results(wire.authentication_results.iter().map(String::as_str), &trusted)
+}
+
+/// The host after `by` in a `Received` value, comments left out.
+fn received_by(value: &str) -> Option<String> {
+    let mut plain = String::with_capacity(value.len());
+    let mut depth = 0usize;
+    for c in value.chars() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => plain.push(c),
+            _ => {}
+        }
+    }
+    let clauses = plain.split(';').next()?;
+    let mut words = clauses.split_whitespace();
+    while let Some(w) = words.next() {
+        if w.eq_ignore_ascii_case("by") {
+            let host = words.next()?.trim_end_matches('.').to_ascii_lowercase();
+            return (!host.is_empty()).then_some(host);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,7 +282,7 @@ mod tests {
 
     #[test]
     fn multipart_message_is_complete() {
-        let m = message(recorded().remove(0), "alice@doormat.test").unwrap();
+        let m = message(recorded().remove(0), "alice@doormat.test", Some("mail.doormat.test")).unwrap();
         assert_eq!(m.remote_id, "qaaaaae");
         assert_eq!(m.thread_id.as_deref(), Some("e"));
         assert_eq!(m.mailbox_ids, vec!["a".to_string()]);
@@ -312,7 +347,7 @@ mod tests {
 
     #[test]
     fn smtp_delivered_junk_keeps_its_headers() {
-        let m = message(recorded().remove(1), "alice@doormat.test").unwrap();
+        let m = message(recorded().remove(1), "alice@doormat.test", Some("mail.doormat.test")).unwrap();
         assert_eq!(m.text_plain.as_deref(), Some("Hello alias.\n"));
         // Plain-only: htmlBody repeats the text/plain part, which is not HTML.
         assert_eq!(m.html, None);
@@ -346,14 +381,14 @@ mod tests {
         let get: GetResponse<EmailWire> =
             serde_json::from_value(v["methodResponses"][0][1].clone()).unwrap();
         let mut list = get.list;
-        let junk = message(list.remove(1), "alice@doormat.test").unwrap();
+        let junk = message(list.remove(1), "alice@doormat.test", Some("mail.doormat.test")).unwrap();
         assert_eq!(junk.spam_score.as_deref(), Some("spam, score=13.20"));
         assert_eq!(
             junk.dkim_signatures,
             vec!["v=1; d=shop.example; h=From:List-Unsubscribe", "v=1; d=esp.example"]
         );
         // Neither header: nothing, not an error.
-        let plain = message(list.remove(0), "alice@doormat.test").unwrap();
+        let plain = message(list.remove(0), "alice@doormat.test", Some("mail.doormat.test")).unwrap();
         assert_eq!((plain.spam_score, plain.dkim_signatures), (None, Vec::new()));
     }
 
@@ -365,10 +400,10 @@ mod tests {
             serde_json::from_value(v["methodResponses"][0][1].clone()).unwrap();
         let mut list = get.list;
         assert!(matches!(
-            message(list.remove(0), "alice@doormat.test"),
+            message(list.remove(0), "alice@doormat.test", Some("mail.doormat.test")),
             Err(BackendError::Protocol(_))
         ));
-        assert!(message(list.remove(0), "alice@doormat.test").is_ok());
+        assert!(message(list.remove(0), "alice@doormat.test", Some("mail.doormat.test")).is_ok());
     }
 
     #[test]
@@ -433,5 +468,34 @@ mod tests {
         assert!(m[5].name.ends_with("Loop"));
         assert_eq!(role(Some("Important")), Role::Other);
         assert_eq!(role(Some("TRASH")), Role::Trash);
+    }
+
+    #[test]
+    fn only_the_receiving_servers_authentication_results_count() {
+        let mut list = recorded();
+        let mut w = list.remove(0);
+        // No server name and no Received: nothing is trusted.
+        assert_eq!(message(w.clone(), "alice@doormat.test", None).unwrap().authentication_results, None);
+        // The topmost Received names the server that accepted it.
+        w.received = vec![
+            "from mx.shop.example (mx.shop.example [203.0.113.5]) (by bad.example) by Mail.Doormat.Test (Stalwart SMTP) with ESMTPS id 1; Tue, 24 Nov 2026 10:00:00 +0000".into(),
+            "from x by forged.example; Tue, 24 Nov 2026 09:00:00 +0000".into(),
+        ];
+        assert_eq!(
+            message(w.clone(), "alice@doormat.test", None).unwrap().authentication_results.as_deref(),
+            Some("mail.doormat.test; dkim=pass header.d=shop.example")
+        );
+        // A sender's own above the server's is skipped.
+        w.authentication_results.insert(0, "shop.example; dkim=pass; dmarc=pass".into());
+        assert_eq!(
+            message(w.clone(), "alice@doormat.test", Some("other.example")).unwrap().authentication_results.as_deref(),
+            Some("mail.doormat.test; dkim=pass header.d=shop.example")
+        );
+        // Only the sender's: none.
+        w.authentication_results = vec!["forged.example; dkim=pass".into()];
+        w.received.clear();
+        assert_eq!(message(w, "alice@doormat.test", Some("mail.doormat.test")).unwrap().authentication_results, None);
+        assert_eq!(received_by("from a by b"), Some("b".into()));
+        assert_eq!(received_by("from a (by c) with x"), None);
     }
 }
