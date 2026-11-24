@@ -146,13 +146,13 @@ pub fn received_by(value: &str) -> Option<String> {
 /// unfolded (no CR or LF left in it) and trimmed, joined by `\n`, so a
 /// reader can tell one header from several (`doormat_text::junk` offers no
 /// unsubscribe when `List-Unsubscribe` or `List-Unsubscribe-Post` appears
-/// more than once). An empty instance says nothing and is left out.
-/// `None` with none left.
+/// more than once). An empty instance is still an instance and is kept, as
+/// an empty line: a second header that says nothing is still a second
+/// header. `None` only when the header does not appear at all.
 pub fn header_instances<'a>(values: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let all: Vec<String> = values
         .into_iter()
         .map(|v| v.replace(['\r', '\n'], "").trim().to_owned())
-        .filter(|v| !v.is_empty())
         .collect();
     (!all.is_empty()).then(|| all.join("\n"))
 }
@@ -311,8 +311,10 @@ mod tests {
             Some("<https://a.example/u>, <mailto:u@a.example>"));
         assert_eq!(header_instances(["<https://a.example/u>", "<https://b.example/u>"]).as_deref(),
             Some("<https://a.example/u>\n<https://b.example/u>"));
-        assert_eq!(header_instances(["List-Unsubscribe=One-Click", " \r\n"]).as_deref(), Some("List-Unsubscribe=One-Click"));
-        assert_eq!(header_instances([""]), None);
+        // An empty instance counts: it is kept as an empty line.
+        assert_eq!(header_instances(["List-Unsubscribe=One-Click", " \r\n"]).as_deref(), Some("List-Unsubscribe=One-Click\n"));
+        assert_eq!(header_instances(["", "<https://a.example/u>"]).as_deref(), Some("\n<https://a.example/u>"));
+        assert_eq!(header_instances([""]).as_deref(), Some(""));
     }
 
     #[test]

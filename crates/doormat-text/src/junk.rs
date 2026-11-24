@@ -455,12 +455,14 @@ pub fn unsubscribe(
 }
 
 /// How many headers a stored value holds. The converters keep every
-/// instance of a header unfolded, one per line (`doormat_net::header_instances`);
-/// a line that starts with white space continues the one before it (a fold
-/// in a value stored before they did).
+/// instance of a header unfolded, one per line, an empty instance as an
+/// empty line (`doormat_net::header_instances`), so nothing is trimmed
+/// before counting: an empty first or last line is a header too. A value
+/// with a CR in it was stored raw, before they did: there a line that
+/// starts with white space continues the one before it (a fold).
 fn instances(value: &str) -> usize {
+    let value = if value.contains('\r') { value.trim() } else { value };
     1 + value
-        .trim()
         .split('\n')
         .skip(1)
         .filter(|line| !line.starts_with([' ', '\t']))
@@ -824,6 +826,13 @@ mod tests {
         assert_eq!(unsub(same_twice, POST, GMAIL_PASS, &[SIG], "promo@shop.example"), None);
         assert_eq!(unsub(LU, "List-Unsubscribe=One-Click\nList-Unsubscribe=One-Click", GMAIL_PASS, &[SIG], "promo@shop.example"), None);
         assert_eq!(unsub(LU, "List-Unsubscribe=One-Click\nx=1", GMAIL_PASS, &[SIG], "promo@shop.example"), None);
+        // An empty second (or first) instance is still a second header.
+        let one = "<https://shop.example/u/abc123?l=1>";
+        assert!(unsub(one, POST, GMAIL_PASS, &[SIG], "promo@shop.example").is_some());
+        assert_eq!(unsub(&format!("{one}\n"), POST, GMAIL_PASS, &[SIG], "promo@shop.example"), None);
+        assert_eq!(unsub(&format!("\n{one}"), POST, GMAIL_PASS, &[SIG], "promo@shop.example"), None);
+        assert_eq!(unsub(one, "List-Unsubscribe=One-Click\n", GMAIL_PASS, &[SIG], "promo@shop.example"), None);
+        assert_eq!(unsub(one, "\nList-Unsubscribe=One-Click", GMAIL_PASS, &[SIG], "promo@shop.example"), None);
         // A fold (a line starting with white space) is one header.
         assert!(unsub("<mailto:u@shop.example>,\r\n <https://shop.example/u/abc123?l=1>", POST, GMAIL_PASS, &[SIG], "promo@shop.example").is_some());
         assert!(unsub(LU, POST, GMAIL_PASS, &[SIG], "promo@shop.example").is_some());
