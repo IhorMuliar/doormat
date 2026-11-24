@@ -9,3 +9,9 @@
 # FTS5, everything the store's SQL uses and the dbstat table (the CLI's
 # `stats` breakdown) stay.
 LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX -USQLITE_ENABLE_COLUMN_METADATA -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION"
+
+[build]
+# No rustc-wrapper cache for this workspace: the one configured in
+# ~/.cargo/config.toml leaves LIBSQLITE3_FLAGS and the bundled C archives out
+# of its cache key, and handed back a SQLite built with other flags.
+rustc-wrapper = ""
