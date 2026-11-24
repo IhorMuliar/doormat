@@ -24,17 +24,20 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         case row(MailRow)
         case junkHeading(count: Int)
         case letter(MailRow, CatchUpModel.LetterState?)
+        /// The reply being written to this row's message, under its letter.
+        case composer(Int64)
 
         var key: Key {
             switch self {
             case .row(let r): .row(r.id)
             case .junkHeading: .junkHeading
             case .letter(let r, _): .letter(r.id)
+            case .composer(let id): .composer(id)
             }
         }
     }
 
-    enum Key: Hashable { case row(Int64), junkHeading, letter(Int64) }
+    enum Key: Hashable { case row(Int64), junkHeading, letter(Int64), composer(Int64) }
 
     let scrollView = NSScrollView()
     let table = ClickTable()
@@ -46,6 +49,10 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     /// The open letter's cell, kept: there is at most one, and its height
     /// is measured on the same text system that draws it.
     private let letterCell = LetterCell()
+    /// The reply composer's view and its height for a width (the compose
+    /// package's), shown as a row under the letter replied to.
+    var composerView: NSView?
+    var composerHeight: (CGFloat) -> CGFloat = { _ in 0 }
 
     override init() {
         super.init()
@@ -74,13 +81,17 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     }
 
     /// Brings the table to the model's state with the smallest change.
-    func apply(rows: [MailRow], junkStart: Int, selectedID: Int64?, openID: Int64?, letter: CatchUpModel.LetterState?) {
+    /// `composerFor`: the message a reply is being written to, whose row
+    /// gets the composer under it (and under its letter, when open).
+    func apply(rows: [MailRow], junkStart: Int, selectedID: Int64?, openID: Int64?, letter: CatchUpModel.LetterState?,
+               composerFor: Int64? = nil) {
         var next: [Item] = []
-        next.reserveCapacity(rows.count + 2)
+        next.reserveCapacity(rows.count + 3)
         for (i, row) in rows.enumerated() {
             if i == junkStart { next.append(.junkHeading(count: rows.count - junkStart)) }
             next.append(.row(row))
             if row.id == openID { next.append(.letter(row, letter)) }
+            if row.id == composerFor, composerView != nil { next.append(.composer(row.id)) }
         }
         let old = items
         items = next
@@ -139,11 +150,12 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         switch items[row] {
-        case .row: return RowCell.height
+        case .row(let mail): return RowCell.height(for: mail)
         case .junkHeading: return HeadingCell.height
         case .letter(let mail, let state):
             letterCell.show(mail, state)
             return letterCell.height(forWidth: contentWidth)
+        case .composer: return composerHeight(contentWidth)
         }
     }
 
@@ -160,6 +172,8 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         case .letter(let mail, let state):
             letterCell.show(mail, state)
             return letterCell
+        case .composer:
+            return composerView
         }
     }
 
@@ -168,8 +182,10 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
 
     /// The letter row is not drawn as selected or hovered.
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        if case .letter = items[row] { return PlainRowView() }
-        return nil
+        switch items[row] {
+        case .letter, .composer: return PlainRowView()
+        default: return nil
+        }
     }
 
     /// The width a cell gets: the column, less the inset style's margins.

@@ -44,15 +44,19 @@ struct NoAccountMessage: View {
 }
 
 /// The caption: how much is on the mat (or "New mail" over a letter a
-/// notification opened), any sync problem, and whether new mail is silent.
+/// notification opened, or the caption of the part on screen), any sync
+/// problem, and whether new mail is silent.
 struct CaptionHost: View {
-    let model: CatchUpModel
+    let router: PanelModel
     let announcer: MailAnnouncer
 
     var body: some View {
-        CaptionBar(title: model.single != nil ? "New mail" : nil, count: model.counts.inbox,
+        let model = router.list
+        let part = router.caption
+        CaptionBar(title: part?.title ?? (model.single != nil ? "New mail" : nil), count: model.counts.inbox,
                    problem: model.listProblem ?? model.syncProblem,
-                   silent: announcer.permission.silent ? Self.silence(announcer.permission) : nil)
+                   silent: announcer.permission.silent ? Self.silence(announcer.permission) : nil,
+                   escape: part?.escape ?? "hide")
     }
 
     private static func silence(_ permission: NotificationPermission) -> String {
@@ -64,26 +68,27 @@ struct CaptionHost: View {
     }
 }
 
-/// The toast after an action, while it lasts.
+/// The toast after an action, while it lasts (any part's).
 struct ToastHost: View {
-    let model: CatchUpModel
+    let router: PanelModel
 
     var body: some View {
-        if let toast = model.toast {
-            ToastView(toast: toast) { model.handle(.takeBack) }
+        if let toast = router.toaster.toast {
+            ToastView(toast: toast) { router.handle(.takeBack) }
         }
     }
 }
 
-/// The action bar for the selected row; it only redraws when the kind of
-/// row (mat or junk) changes, not on every move.
+/// The action bar for what is on screen; it only redraws when its buttons
+/// change (the kind of row, not every move).
 struct ActionBarHost: View {
-    let model: CatchUpModel
+    let router: PanelModel
 
     var body: some View {
-        if let row = model.single ?? model.selectedRow {
+        let set = router.actions
+        if !set.actions.isEmpty || set.note != nil {
             Divider()
-            ActionBar(isJunk: row.place == .junk, hasCode: row.code != nil, single: model.single != nil) { model.handle($0) }
+            ActionBar(set: set) { router.handle($0) }
                 .equatable()
         }
     }
@@ -98,6 +103,8 @@ struct CaptionBar: View {
     let problem: String?
     /// Why banners do not appear, when they do not.
     let silent: String?
+    /// What Esc does here ("hide", "back", "clear", "cancel").
+    var escape: String = "hide"
 
     var body: some View {
         HStack(spacing: 10) {
@@ -117,7 +124,7 @@ struct CaptionBar: View {
                     .buttonStyle(.link)
                     .help("Open System Settings › Notifications › Doormat")
             }
-            KeyHint(key: "esc", label: "hide")
+            KeyHint(key: "esc", label: escape)
         }
         .font(.caption)
         .foregroundStyle(.secondary)

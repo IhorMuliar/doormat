@@ -11,6 +11,13 @@ final class RowCell: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("row")
     static let height: CGFloat = 44
 
+    /// A row's height (a junk row with a reason line may be taller).
+    static func height(for row: MailRow) -> CGFloat {
+        // CONTRACT STUB (junk): the reason line's height for junk rows.
+        _ = row
+        return height
+    }
+
     private let sender = RowCell.label(size: NSFont.systemFontSize, color: .labelColor)
     private let account = RowCell.label(size: NSFont.smallSystemFontSize, color: .secondaryLabelColor)
     private let time = RowCell.label(size: NSFont.smallSystemFontSize, color: .secondaryLabelColor)

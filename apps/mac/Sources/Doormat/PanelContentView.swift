@@ -6,77 +6,125 @@ import SwiftUI
 /// drawn by its own small SwiftUI view, around the AppKit list.
 ///
 /// ```
-/// caption       SwiftUI   "On the mat · 3" or "New mail", sync problem,
-///                         notifications off, esc hint
-/// list          AppKit    CatchUpList (or, when empty, a SwiftUI message);
-///                         a letter a notification opened is its one row,
-///                         open
-/// action bar    SwiftUI   the selected row's actions
-/// toast         SwiftUI   over the bottom of the list
+/// search field  AppKit    SearchBarView, over the list, the board and the
+///                         results (not over a single letter or new mail)
+/// caption       SwiftUI   "On the mat · 3", "The board", "New mail", sync
+///                         problem, notifications off, esc hint
+/// body          one of:   CatchUpList (AppKit; a single letter is its one
+///                         row, open; a reply in place is a row under its
+///                         letter), the empty state (SwiftUI), BoardView,
+///                         FindView, WriteView
+/// action bar    SwiftUI   the buttons for what is on screen
+/// toast         SwiftUI   over the bottom of the body
 /// ```
 ///
 /// Why this split: each SwiftUI part observes only what it draws, so a key
 /// press redraws the parts it changes and nothing re-lays out the panel as a
 /// whole; the list, where every key press lands, is not in SwiftUI at all.
-/// Search, the board and writing become further parts swapped in for the
-/// list here, without touching the others.
+/// Which body shows is the router's `view` (see `PanelModel`); each part's
+/// own view is its package's file, so the parts are built apart.
 final class PanelContentView: NSView {
     let list = CatchUpList()
-    private let model: CatchUpModel
+    private let router: PanelModel
     private var observer: ModelObserver?
+    private var searchFocusSeen = 0
 
-    init(model: CatchUpModel, announcer: MailAnnouncer) {
-        self.model = model
+    init(router: PanelModel, announcer: MailAnnouncer) {
+        self.router = router
         super.init(frame: .zero)
-        let caption = Self.host(CaptionHost(model: model, announcer: announcer))
+        let model = router.list
+        let searchBar = SearchBarView(router: router)
+        let caption = Self.host(CaptionHost(router: router, announcer: announcer))
         let empty = Self.host(EmptyStateHost(model: model))
-        let actions = Self.host(ActionBarHost(model: model))
-        let toast = Self.host(ToastHost(model: model))
+        let actions = Self.host(ActionBarHost(router: router))
+        let toast = Self.host(ToastHost(router: router))
+        let board = BoardView(router: router)
+        let find = FindView(router: router)
+        let write = WriteView(router: router)
+        let composer = ReplyComposerView(router: router)
         let rule = NSBox()
         rule.boxType = .separator
-        list.click = { [weak model] id in model?.click(id) }
-        list.shown = { [weak model] id in model?.selectionShown(id) }
-
-        for view in [caption, rule, list.scrollView, empty, actions, toast] as [NSView] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(view)
+        list.click = { [weak router] id in
+            guard let router, router.view == .list || router.view == .single, !router.compose.isReplying else { return }
+            router.list.click(id)
         }
+        list.shown = { [weak model] id in model?.selectionShown(id) }
+        list.composerView = composer
+        list.composerHeight = { [weak composer] width in composer?.height(forWidth: width) ?? 0 }
+
+        let body = NSView()
+        for view in [list.scrollView, empty, board, find, write] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            body.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.topAnchor.constraint(equalTo: body.topAnchor),
+                view.bottomAnchor.constraint(equalTo: body.bottomAnchor),
+                view.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+            ])
+        }
+        let stack = NSStackView(views: [searchBar, caption, rule, body, actions])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 0
+        stack.detachesHiddenViews = true
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        toast.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(toast)
+        for view in [searchBar, caption, rule, body, actions] as [NSView] {
+            view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        body.setContentHuggingPriority(.defaultLow, for: .vertical)
+        body.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         NSLayoutConstraint.activate([
-            caption.topAnchor.constraint(equalTo: topAnchor),
-            caption.leadingAnchor.constraint(equalTo: leadingAnchor),
-            caption.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
             caption.heightAnchor.constraint(equalToConstant: 32),
-            rule.topAnchor.constraint(equalTo: caption.bottomAnchor),
-            rule.leadingAnchor.constraint(equalTo: leadingAnchor),
-            rule.trailingAnchor.constraint(equalTo: trailingAnchor),
-            list.scrollView.topAnchor.constraint(equalTo: rule.bottomAnchor),
-            list.scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            list.scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            list.scrollView.bottomAnchor.constraint(equalTo: actions.topAnchor),
-            empty.topAnchor.constraint(equalTo: list.scrollView.topAnchor),
-            empty.bottomAnchor.constraint(equalTo: list.scrollView.bottomAnchor),
-            empty.leadingAnchor.constraint(equalTo: leadingAnchor),
-            empty.trailingAnchor.constraint(equalTo: trailingAnchor),
-            actions.leadingAnchor.constraint(equalTo: leadingAnchor),
-            actions.trailingAnchor.constraint(equalTo: trailingAnchor),
-            actions.bottomAnchor.constraint(equalTo: bottomAnchor),
             toast.centerXAnchor.constraint(equalTo: centerXAnchor),
-            toast.bottomAnchor.constraint(equalTo: list.scrollView.bottomAnchor, constant: -10),
+            toast.bottomAnchor.constraint(equalTo: body.bottomAnchor, constant: -10),
             toast.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -32),
         ])
 
         observer = ModelObserver { [weak self] in
             guard let self else { return }
-            let model = self.model
-            if let single = model.single {
-                self.list.apply(rows: [single], junkStart: 1, selectedID: single.id, openID: single.id, letter: model.letter)
-            } else {
+            let router = self.router
+            let model = router.list
+            let view = router.view
+            let replying = router.compose.replyingTo
+            var showList = false
+            if view == .single {
+                if let single = model.single {
+                    self.list.apply(rows: [single], junkStart: 1, selectedID: single.id, openID: single.id,
+                                    letter: model.letter, composerFor: replying)
+                } else if let open = router.partLetter {
+                    self.list.apply(rows: [open.row], junkStart: 1, selectedID: open.row.id, openID: open.row.id,
+                                    letter: open.letter, composerFor: replying)
+                }
+                showList = true
+            } else if view == .list {
                 self.list.apply(rows: model.rows, junkStart: model.junkStart, selectedID: model.selectedID,
-                                openID: model.openID, letter: model.letter)
+                                openID: model.openID, letter: model.letter, composerFor: replying)
+                showList = model.loadProblem == nil && !model.rows.isEmpty
             }
-            let showList = model.single != nil || (model.loadProblem == nil && !model.rows.isEmpty)
             if self.list.scrollView.isHidden == showList { self.list.scrollView.isHidden = !showList }
-            if empty.isHidden != showList { empty.isHidden = showList }
+            let showEmpty = view == .list && !showList
+            if empty.isHidden == showEmpty { empty.isHidden = !showEmpty }
+            if board.isHidden == (view == .board) {
+                board.isHidden = view != .board
+                if view == .board { board.shown() }
+            }
+            if find.isHidden == (view == .find) { find.isHidden = view != .find }
+            if write.isHidden == (view == .write) { write.isHidden = view != .write }
+            let showSearch = router.showsSearchField
+            if searchBar.isHidden == showSearch { searchBar.isHidden = !showSearch }
+            searchBar.show(query: router.search.query, files: router.search.files)
+            if router.searchFocusRequests != self.searchFocusSeen {
+                self.searchFocusSeen = router.searchFocusRequests
+                if showSearch { searchBar.focus() }
+            }
         }
     }
 

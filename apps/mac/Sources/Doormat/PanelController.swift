@@ -23,6 +23,8 @@ final class PanelController: NSObject, NSWindowDelegate {
     let panel: DoormatPanel
     private let host: PanelContentView
     private let model: CatchUpModel
+    /// The router between the list, the board, search and writing.
+    let router: PanelModel
     private let announcer: MailAnnouncer
     private let measure: Measure
     /// The status item's button, in screen coordinates; the panel opens under it.
@@ -40,8 +42,9 @@ final class PanelController: NSObject, NSWindowDelegate {
         self.model = model
         self.announcer = announcer
         self.measure = measure
+        router = PanelModel(list: model)
         panel = DoormatPanel(size: Self.size)
-        host = PanelContentView(model: model, announcer: announcer)
+        host = PanelContentView(router: router, announcer: announcer)
         super.init()
         host.frame = NSRect(origin: .zero, size: Self.size)
         host.autoresizingMask = [.width, .height]
@@ -71,7 +74,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// opens on that letter alone, once its text has been read. Mail that has
     /// left the mat since opens the list, whose toast says where it went.
     func openFromNotification(_ id: Int64) {
-        let listShowing = isShown && model.single == nil
+        let listShowing = isShown && model.single == nil && router.view == .list
         let asked = CACurrentMediaTime()
         model.openFromNotification(id, listShowing: listShowing) { [weak self] how in
             guard let self else { return }
@@ -152,11 +155,16 @@ final class PanelController: NSObject, NSWindowDelegate {
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
-        guard let command = KeyRouter.command(for: event) else { return false }
+        let focus = KeyRouter.focus(in: panel)
+        guard let command = KeyRouter.command(for: event, focus: focus) else { return false }
         let entered = CACurrentMediaTime()
         let cpu = measure.enabled ? Measure.threadCPU() : 0
         let interval = Measure.signposter.beginInterval("key")
-        if !model.handle(command), command == .escape { hide() }
+        if !router.handle(command), command == .escape {
+            // Esc in an empty search field over the list leaves the field
+            // (the prototype's blur); anywhere else it hides the panel.
+            if focus == .search, router.view == .list { panel.makeFirstResponder(nil) } else { hide() }
+        }
         Measure.signposter.endInterval("key", interval)
         measure.frame("key-\(command)", since: event.timestamp, entered: entered, cpuAtEntry: cpu)
         return true

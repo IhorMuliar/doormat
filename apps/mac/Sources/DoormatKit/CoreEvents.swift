@@ -50,6 +50,16 @@ final class CoreEvents: Sendable {
         }
     }
 
+    /// The core's `onFile`, on any thread: to every part that listens.
+    @Sendable func file(_ id: Int64, _ outcome: FileOutcome) {
+        worker.toMain { [self] in model?.feed.file(id, outcome) }
+    }
+
+    /// The core's `onOutgoing`, on any thread: to every part that listens.
+    @Sendable func outgoing(_ id: Int64, _ state: OutgoingState) {
+        worker.toMain { [self] in model?.feed.outgoing(id, state) }
+    }
+
     /// The core's `onState`, on any thread.
     @Sendable func state(_ state: SyncState) {
         let first = pending.withLock { p in
