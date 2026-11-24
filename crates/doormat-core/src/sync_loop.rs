@@ -120,6 +120,17 @@ pub trait SyncObserver: Send + Sync {
     fn push(&self, notice: &PushNotice) {
         let _ = notice;
     }
+    /// A file asked for with [`SyncWaker::fetch_file`] is in the cache at
+    /// this path, or could not be fetched (why, in a sentence). Once per
+    /// request.
+    fn file_ready(&self, attachment: i64, result: Result<std::path::PathBuf, String>) {
+        let _ = (attachment, result);
+    }
+    /// A queued send or unsubscribe (its outbox id) was sent, given up on,
+    /// or cancelled. Once per entry.
+    fn outgoing(&self, id: i64, state: &crate::OutgoingState) {
+        let _ = (id, state);
+    }
 }
 
 /// The loop's timing. [`SyncLoop::start`] clamps every value to a sane
@@ -290,6 +301,15 @@ impl SyncWaker {
         lock(&self.shared.wake).flush = true;
         self.shared.cv.notify_one();
     }
+
+    /// Asks for attachment `id` to be downloaded into the cache; the loop
+    /// reports it with [`SyncObserver::file_ready`]. A file already cached
+    /// is reported at once; one asked for twice is fetched once. A pass in
+    /// progress ends its pull early for it.
+    pub fn fetch_file(&self, id: i64) {
+        // CONTRACT STUB (core)
+        let _ = id;
+    }
 }
 
 /// The running loop. Dropping it stops it, like [`stop`](SyncLoop::stop).
@@ -348,6 +368,12 @@ impl SyncLoop {
     /// Asks for queued actions to be sent now.
     pub fn flush_soon(&self) {
         self.waker().flush_soon();
+    }
+
+    /// Asks for an attachment to be downloaded (see
+    /// [`SyncWaker::fetch_file`]).
+    pub fn fetch_file(&self, id: i64) {
+        self.waker().fetch_file(id);
     }
 
     /// True once [`stop`](SyncLoop::stop) has been asked for.

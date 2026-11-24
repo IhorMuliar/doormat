@@ -114,6 +114,9 @@ pub enum MailList {
     UnseenJunk,
     /// Flagged mail outside Trash and Junk (spec item 4, "kept at hand").
     Kept,
+    /// The board's pins: flagged mail out of the inbox (and not in Junk or
+    /// Trash), newest first. [`crate::Local::board`] splits it as shown.
+    Board,
 }
 
 impl MailList {
@@ -123,6 +126,7 @@ impl MailList {
             MailList::Junk => ListKind::Junk,
             MailList::UnseenJunk => ListKind::UnseenJunk,
             MailList::Kept => ListKind::Flagged,
+            MailList::Board => ListKind::Board,
         }
     }
 }
@@ -198,6 +202,13 @@ pub struct MessageSummary {
     /// The one-time code in the message (a sign-in or confirmation code),
     /// found when it was synced, to offer on the row and the notification.
     pub code: Option<String>,
+    /// The day it is good until, as that date at 00:00 UTC: "Pin until
+    /// 16 Dec". `None` once that day is over (`until + DAY <= now`).
+    pub until: Option<Timestamp>,
+    /// The junk row's reason line: "Gmail: SPF pass".
+    pub junk_why: Option<String>,
+    /// A trustworthy one-click unsubscribe is stored for it.
+    pub can_unsubscribe: bool,
 }
 
 impl MessageSummary {
@@ -223,8 +234,16 @@ impl MessageSummary {
             has_files: r.has_attachments,
             location: Location::from_role(r.role),
             code: r.code,
+            until: still_to_come(r.until),
+            junk_why: r.junk_why,
+            can_unsubscribe: r.can_unsubscribe,
         }
     }
+}
+
+/// An until day, or `None` once it is over.
+pub(crate) fn still_to_come(until: Option<Timestamp>) -> Option<Timestamp> {
+    until.filter(|u| u.saturating_add(doormat_text::DAY) > crate::engine::system_now())
 }
 
 /// New mail to announce: one message's row, with the address of its
@@ -290,6 +309,20 @@ pub struct MessageView {
     /// The readable text cannot stand in for the message (image-only mail),
     /// as the converter judged when it made the text: offer the original.
     pub needs_original: bool,
+    /// Who judged it junk ("Gmail", "Stalwart"), when its headers say.
+    pub reason_source: Option<String>,
+    /// Every reason it was judged junk, in order (empty when none is known).
+    pub reasons: Vec<String>,
+    /// The trustworthy one-click unsubscribe URL, if there is one.
+    pub unsubscribe: Option<String>,
+}
+
+/// A highlighted range of a text: the UTF-8 bytes `start..end`, on
+/// character boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Mark {
+    pub start: u32,
+    pub end: u32,
 }
 
 /// One result in Files mode.
@@ -297,6 +330,9 @@ pub struct MessageView {
 pub struct FileHit {
     pub file: FileView,
     pub message: MessageSummary,
+    /// Where the typed words match the file name (empty for an empty query
+    /// or a file with no name).
+    pub name_marks: Vec<Mark>,
 }
 
 impl FileHit {
@@ -318,8 +354,132 @@ impl FileHit {
                 inline: false,
             },
             message: MessageSummary::from_row(r.message),
+            name_marks: Vec::new(),
         }
     }
+}
+
+/// The board as the window shows it, from one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardList {
+    /// "Until a date · comes down by itself": pins whose until day is
+    /// still to come, soonest first.
+    pub dated: Vec<MessageSummary>,
+    /// "Until you take it down": the other pins, newest first.
+    pub undated: Vec<MessageSummary>,
+    /// The mat's count (the caption says "Nothing on the mat · the board"
+    /// at zero, and "Back to the mat" shows otherwise).
+    pub inbox_count: u64,
+    /// Junk not seen yet.
+    pub unseen_junk_count: u64,
+    /// All junk, seen or not ("Junk again · N" when none is unseen).
+    pub junk_count: u64,
+    pub addresses: Vec<(i64, String)>,
+}
+
+/// What narrows a search besides the typed words.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct SearchOptions {
+    /// Erased mail (Trash) is left out unless this is set.
+    pub include_trash: bool,
+    /// Only mail from this sender address (an "Only from" chip).
+    pub sender: Option<String>,
+}
+
+/// One search result: the row, with the line under its subject and what
+/// to highlight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    pub summary: MessageSummary,
+    pub account_address: String,
+    /// The first line of the text that matches, else the first line.
+    pub hit_line: String,
+    pub hit_marks: Vec<Mark>,
+    pub subject_marks: Vec<Mark>,
+    /// In the sender's display name, or the address when there is none.
+    pub sender_marks: Vec<Mark>,
+}
+
+/// A sender among all the matches, for the "Only from" chips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SenderCount {
+    pub name: Option<String>,
+    pub email: String,
+    pub messages: u64,
+}
+
+/// A page of search results with the top senders of all the matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchPage {
+    pub hits: Vec<SearchHit>,
+    /// At most 4, most matches first; empty after the first page.
+    pub senders: Vec<SenderCount>,
+}
+
+/// A message being written: a reply or a new email. Plain text only; no
+/// Cc, no quoting, no server draft.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Draft {
+    /// The message replied to (local id); `None` for a new email.
+    pub reply_to: Option<i64>,
+    /// The address it goes out from; `None` until chosen.
+    pub from: Option<String>,
+    /// `from` is the address the replied message was delivered to ("the
+    /// address it was sent to").
+    pub from_is_arrival: bool,
+    pub to: Vec<String>,
+    pub subject: String,
+    pub text: String,
+    /// Files to attach, by path; copied into the outbox when queued.
+    pub files: Vec<std::path::PathBuf>,
+}
+
+/// Where an address the owner can send from comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SenderKind {
+    /// An account's own address.
+    Account,
+    /// An identity the provider lists for the account.
+    Identity,
+    /// An address on one of the owner's domains that mail arrived at.
+    Arrival,
+}
+
+/// An address the owner can send from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SenderAddress {
+    pub address: String,
+    /// The account that sends it.
+    pub account_id: i64,
+    pub account_address: String,
+    pub kind: SenderKind,
+}
+
+/// A domain any address of which the owner can send from (typed on the
+/// spot: `any-name@domain`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SenderDomain {
+    pub domain: String,
+    pub account_id: i64,
+}
+
+/// The From picker's choices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SenderChoices {
+    /// Accounts first, then identities, then arrival addresses; no
+    /// address twice.
+    pub addresses: Vec<SenderAddress>,
+    pub domains: Vec<SenderDomain>,
+}
+
+/// How a queued send or unsubscribe ended (see `SyncObserver::outgoing`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum OutgoingState {
+    Sent,
+    /// Given up: why, in a sentence.
+    Failed(String),
+    /// Taken back before it went.
+    Cancelled,
 }
 
 /// Something the owner does to a message.
@@ -338,20 +498,28 @@ pub enum UserAction {
     Unkeep,
     MarkSeen,
     MarkUnseen,
+    /// Onto the board: flagged and out of the inbox, in one transaction.
+    Pin,
+    /// Off the board: unflagged and put away, in one transaction.
+    TakeDown,
 }
 
 impl UserAction {
-    pub(crate) fn action(self) -> doormat_model::Action {
+    /// The model actions it is made of, applied in this order in one
+    /// transaction.
+    pub(crate) fn actions(self) -> Vec<doormat_model::Action> {
         use doormat_model::Action;
         match self {
-            UserAction::Dismiss => Action::Dismiss,
-            UserAction::Trash => Action::Trash,
-            UserAction::Restore => Action::Restore,
-            UserAction::Junk => Action::Junk,
-            UserAction::Keep => Action::SetFlagged(true),
-            UserAction::Unkeep => Action::SetFlagged(false),
-            UserAction::MarkSeen => Action::SetSeen(true),
-            UserAction::MarkUnseen => Action::SetSeen(false),
+            UserAction::Dismiss => vec![Action::Dismiss],
+            UserAction::Trash => vec![Action::Trash],
+            UserAction::Restore => vec![Action::Restore],
+            UserAction::Junk => vec![Action::Junk],
+            UserAction::Keep => vec![Action::SetFlagged(true)],
+            UserAction::Unkeep => vec![Action::SetFlagged(false)],
+            UserAction::MarkSeen => vec![Action::SetSeen(true)],
+            UserAction::MarkUnseen => vec![Action::SetSeen(false)],
+            UserAction::Pin => vec![Action::SetFlagged(true), Action::Dismiss],
+            UserAction::TakeDown => vec![Action::SetFlagged(false), Action::Dismiss],
         }
     }
 }

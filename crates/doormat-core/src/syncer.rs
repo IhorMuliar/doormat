@@ -13,8 +13,8 @@ use std::task::Poll;
 use doormat_gmail::GmailBackend;
 use doormat_jmap::{Credentials, JmapBackend};
 use doormat_model::{
-    AccountKind, Action, Backend, BackendError, BackendResult, Changes, Cursor, FetchedMessage, Mailbox, PushStream,
-    RemoteId,
+    AccountKind, Action, Backend, BackendError, BackendResult, Changes, Cursor, FetchedMessage, Identity, Mailbox,
+    Outgoing, PushStream, RemoteId,
 };
 use doormat_store::{Account, AccountId, Store};
 use tokio::runtime::Runtime;
@@ -200,6 +200,34 @@ impl Backend for AnyBackend {
             // IMAP IDLE on the inbox as a wake-up signal, for an account
             // granted the IMAP scope; others are polled.
             AnyBackend::Gmail(b, _) => b.push(),
+        }
+    }
+
+    async fn send(&self, message: &Outgoing) -> BackendResult<RemoteId> {
+        match self {
+            AnyBackend::Jmap(b) => b.send(message).await,
+            AnyBackend::Gmail(b, _) => b.send(message).await,
+        }
+    }
+
+    async fn find_sent(&self, message_id: &str) -> BackendResult<Option<RemoteId>> {
+        match self {
+            AnyBackend::Jmap(b) => b.find_sent(message_id).await,
+            AnyBackend::Gmail(b, _) => b.find_sent(message_id).await,
+        }
+    }
+
+    async fn download(&self, remote_ref: &str) -> BackendResult<Vec<u8>> {
+        match self {
+            AnyBackend::Jmap(b) => b.download(remote_ref).await,
+            AnyBackend::Gmail(b, _) => b.download(remote_ref).await,
+        }
+    }
+
+    async fn identities(&self) -> BackendResult<Vec<Identity>> {
+        match self {
+            AnyBackend::Jmap(b) => b.identities().await,
+            AnyBackend::Gmail(b, _) => b.identities().await,
         }
     }
 }

@@ -4,12 +4,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-use doormat_store::{ListPosition, MessageId, Store, StoreError};
+use doormat_store::{AttachmentId, ListPosition, MessageId, Store, StoreError};
 
 use crate::api::{
-    AccountInfo, CatchUpList, FileHit, FileView, LinkView, Location, MailList, MessageSummary, MessageView, PagePosition,
-    Person, UserAction,
+    AccountInfo, BoardList, CatchUpList, Draft, FileHit, FileView, LinkView, Location, MailList, Mark, MessageSummary,
+    MessageView, PagePosition, Person, SearchHit, SearchOptions, SearchPage, SenderChoices, SenderCount, UserAction,
 };
 use crate::facade::{CoreError, CoreResult};
 use crate::syncer::sync_lock_path;
@@ -65,6 +66,26 @@ fn position(p: Option<PagePosition>) -> Option<ListPosition> {
         received_at: p.received_at,
         id: p.id,
     })
+}
+
+fn marks(v: Vec<doormat_store::Mark>) -> Vec<Mark> {
+    v.into_iter().map(|m| Mark { start: m.start, end: m.end }).collect()
+}
+
+fn store_options(o: &SearchOptions) -> doormat_store::SearchOptions {
+    doormat_store::SearchOptions {
+        include_trash: o.include_trash,
+        sender: o.sender.clone(),
+    }
+}
+
+/// How many senders the "Only from" chips show.
+const TOP_SENDERS: usize = 4;
+
+/// What a stub of the contract step answers (see
+/// `docs/contract-prototype-rest.md`).
+fn not_built(what: &str) -> crate::facade::CoreError {
+    CoreError::Invalid(format!("not built yet: {what}"))
 }
 
 fn people(v: Vec<doormat_model::Address>) -> Vec<Person> {
@@ -201,15 +222,22 @@ impl Local {
             let Some(m) = s.message_for_reading(MessageId(id))? else {
                 return Ok(None);
             };
-            let address = s.account(m.account)?.map(|a| a.address).unwrap_or_default();
-            Ok(Some((m, address)))
+            let account = s.account(m.account)?;
+            let kind = account.as_ref().map_or(doormat_model::AccountKind::Jmap, |a| a.kind);
+            Ok(Some((m, account.map(|a| a.address).unwrap_or_default(), kind)))
         })?;
         drop(store);
-        let Some((m, account_address)) = read else {
+        let Some((m, account_address, kind)) = read else {
             return Ok(None);
         };
         let has_files = m.attachments.iter().any(|(_, a)| !a.inline);
         let sender = m.from.first().cloned();
+        let reasons = doormat_text::junk::reasons(
+            crate::reconvert::provider(kind),
+            m.spam_report.as_deref(),
+            m.spam_score.as_deref(),
+            m.authentication_results.as_deref(),
+        );
         Ok(Some(MessageView {
             summary: MessageSummary {
                 id,
@@ -224,6 +252,9 @@ impl Local {
                 has_files,
                 location: Location::from_role(m.role),
                 code: m.code,
+                until: crate::api::still_to_come(m.until),
+                junk_why: m.junk_why,
+                can_unsubscribe: m.unsubscribe.is_some(),
             },
             account_address,
             from: people(m.from),
@@ -259,6 +290,9 @@ impl Local {
             spam_report: m.spam_report,
             has_original_html: m.has_original_html,
             needs_original: m.needs_original,
+            reason_source: reasons.as_ref().map(|r| r.source.clone()),
+            reasons: reasons.map(|r| r.lines).unwrap_or_default(),
+            unsubscribe: m.unsubscribe,
         }))
     }
 
@@ -331,7 +365,7 @@ impl Local {
     /// `CoreError::Store(StoreError::Busy)` and nothing applied. The server hears of it at the next
     /// sync or flush.
     pub fn apply(&self, id: i64, action: UserAction) -> CoreResult<()> {
-        match self.store().apply_action(MessageId(id), &action.action()) {
+        match self.store().apply_action_list(&[MessageId(id)], &action.actions()) {
             Ok(_) => Ok(()),
             Err(StoreError::UnknownMessage(_)) => Err(CoreError::UnknownMessage(id)),
             Err(e) => Err(e.into()),
@@ -342,7 +376,7 @@ impl Local {
     /// them, or none if any id is unknown or anything fails.
     pub fn apply_all(&self, ids: &[i64], action: UserAction) -> CoreResult<()> {
         let messages: Vec<MessageId> = ids.iter().copied().map(MessageId).collect();
-        match self.store().apply_actions(&messages, &action.action()) {
+        match self.store().apply_action_list(&messages, &action.actions()) {
             Ok(_) => Ok(()),
             Err(StoreError::UnknownMessage(m)) => Err(CoreError::UnknownMessage(m.0)),
             Err(e) => Err(e.into()),
@@ -366,6 +400,150 @@ impl Local {
     /// its version): a reconvert should run, on the sync side.
     pub fn text_is_stale(&self) -> CoreResult<bool> {
         Ok(self.store().converter_version()? != Some(doormat_text::CONVERTER_VERSION))
+    }
+
+    /// The board (pins with a date to come, soonest first; then the
+    /// others, newest first; each up to `limit`) with the counts its
+    /// caption and buttons need, from one snapshot.
+    pub fn board(&self, limit: u32) -> CoreResult<BoardList> {
+        use doormat_store::ListKind;
+        let now = crate::engine::system_now();
+        let store = self.store();
+        let (b, counts, accounts) = store.snapshot(|s| {
+            let b = s.board(now, limit as usize)?;
+            let counts = (s.count(ListKind::Inbox)?, s.count(ListKind::UnseenJunk)?, s.count(ListKind::Junk)?);
+            Ok((b, counts, s.accounts()?))
+        })?;
+        Ok(BoardList {
+            dated: b.dated.into_iter().map(MessageSummary::from_row).collect(),
+            undated: b.undated.into_iter().map(MessageSummary::from_row).collect(),
+            inbox_count: counts.0,
+            unseen_junk_count: counts.1,
+            junk_count: counts.2,
+            addresses: accounts.into_iter().map(|a| (a.id.0, a.address)).collect(),
+        })
+    }
+
+    /// A page of search results for `query` under `options`, newest
+    /// first, each with its hit line and highlights; with the top senders
+    /// of every match on the first page (`after` = `None`) only.
+    pub fn search_page(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+        limit: u32,
+        after: Option<PagePosition>,
+    ) -> CoreResult<SearchPage> {
+        let o = store_options(options);
+        let store = self.store();
+        let (rows, lines, senders, accounts) = store.snapshot(|s| {
+            let rows = s.search_with(query, &o, limit as usize, position(after))?;
+            let ids: Vec<MessageId> = rows.iter().map(|r| r.id).collect();
+            let lines = s.hit_lines(&ids, query)?;
+            let senders = if after.is_none() { s.search_senders(query, &o, TOP_SENDERS)? } else { Vec::new() };
+            Ok((rows, lines, senders, s.accounts()?))
+        })?;
+        drop(store);
+        let address = |id: i64| accounts.iter().find(|a| a.id.0 == id).map(|a| a.address.clone()).unwrap_or_default();
+        let hits = rows
+            .into_iter()
+            .map(|r| {
+                let line = lines.iter().find(|l| l.id == r.id);
+                let sender = r.sender_name.clone().filter(|n| !n.trim().is_empty()).or_else(|| r.sender_email.clone());
+                let summary = MessageSummary::from_row(r);
+                SearchHit {
+                    account_address: address(summary.account_id),
+                    hit_line: line.map(|l| l.line.clone()).unwrap_or_else(|| summary.preview.clone()),
+                    hit_marks: line.map(|l| marks(l.marks.clone())).unwrap_or_default(),
+                    subject_marks: marks(doormat_store::marks(&summary.subject, query)),
+                    sender_marks: sender.map(|n| marks(doormat_store::marks(&n, query))).unwrap_or_default(),
+                    summary,
+                }
+            })
+            .collect();
+        Ok(SearchPage {
+            hits,
+            senders: senders
+                .into_iter()
+                .map(|c| SenderCount {
+                    name: c.name,
+                    email: c.email,
+                    messages: c.messages,
+                })
+                .collect(),
+        })
+    }
+
+    /// Files mode under `options`, with the file names' highlights.
+    pub fn search_files_page(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+        limit: u32,
+        after: Option<PagePosition>,
+    ) -> CoreResult<Vec<FileHit>> {
+        let rows = self
+            .store()
+            .search_files_with(query, &store_options(options), limit as usize, position(after))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let name_marks = r.name.as_deref().map(|n| marks(doormat_store::marks(n, query))).unwrap_or_default();
+                FileHit {
+                    name_marks,
+                    ..FileHit::from_row(r)
+                }
+            })
+            .collect())
+    }
+
+    /// A reply to message `id`: From is the address it was delivered to
+    /// (`from_is_arrival`), else the first To or Cc address the owner
+    /// sends from, else `None` (the window opens the picker); To is its
+    /// Reply-To, else its From; the subject gains one "Re: ".
+    pub fn reply_draft(&self, id: i64) -> CoreResult<Draft> {
+        // CONTRACT STUB (core)
+        let _ = id;
+        Err(not_built("reply_draft"))
+    }
+
+    /// The addresses and domains the owner can send from.
+    pub fn senders(&self) -> CoreResult<SenderChoices> {
+        // CONTRACT STUB (core)
+        Err(not_built("senders"))
+    }
+
+    /// Queues `draft` to be sent once `delay` has passed (the take-back
+    /// window); its files are copied into the outbox first. Returns the
+    /// outbox id, for `cancel_outgoing`.
+    pub fn queue_send(&self, draft: &Draft, delay: Duration) -> CoreResult<i64> {
+        // CONTRACT STUB (core)
+        let _ = (draft, delay);
+        Err(not_built("queue_send"))
+    }
+
+    /// Erases junk message `id` now and queues its one-click unsubscribe
+    /// for after `delay`. Returns the outbox id.
+    pub fn queue_unsubscribe(&self, id: i64, delay: Duration) -> CoreResult<i64> {
+        // CONTRACT STUB (core)
+        let _ = (id, delay);
+        Err(not_built("queue_unsubscribe"))
+    }
+
+    /// Takes back a queued send or unsubscribe: true when it was still
+    /// waiting (it will not go), false when it is already on its way or
+    /// done.
+    pub fn cancel_outgoing(&self, id: i64) -> CoreResult<bool> {
+        // CONTRACT STUB (core)
+        let _ = id;
+        Err(not_built("cancel_outgoing"))
+    }
+
+    /// The downloaded copy of attachment `id`, if one is in the cache.
+    pub fn cached_file(&self, id: i64) -> CoreResult<Option<PathBuf>> {
+        // CONTRACT STUB (core)
+        let _ = AttachmentId(id);
+        Ok(None)
     }
 
     /// Runs `f` on this handle's connection. For the measurement tools in

@@ -51,6 +51,11 @@ final class Observer: MailObserver, @unchecked Sendable {
         cond.unlock()
     }
 
+    /// Files and the outbox are not checked here.
+    func fileReady(attachmentId: Int64, path: String?, error: String?) {}
+
+    func outgoing(id: Int64, state: OutgoingState) {}
+
     /// How many jobs have ended so far.
     var jobs: Int {
         cond.lock()

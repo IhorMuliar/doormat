@@ -71,13 +71,14 @@ Mail
                         stored originals with this build's converter;
                         --all rewrites even unchanged ones, which also
                         repairs a damaged search index
-  list [inbox|junk|unseen-junk|kept] [-n N]
+  list [inbox|junk|unseen-junk|kept|board] [-n N]
   show <id>             headers, readable text, numbered links
   dismiss <id>...       out of the inbox, kept forever (archive)
   trash <id>...         to Trash (the provider purges it)
   restore <id>...       back to the inbox (from Junk: tells the server it is not junk)
   junk <id>...          back to Junk (reported to the server as junk)
   keep <id>... / unkeep <id>...    flag / unflag (the Kept list)
+  pin <id>... / take-down <id>...  onto the board (flag, put away) / off it
   read <id>... / unread <id>...
   search <words...> [--files] [-n N]
 
@@ -301,8 +302,9 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
                 Some("junk") => MailList::Junk,
                 Some("unseen-junk") => MailList::UnseenJunk,
                 Some("kept") => MailList::Kept,
+                Some("board") => MailList::Board,
                 Some(other) => {
-                    return Err(usage(format!("no list called {other:?} (inbox, junk, unseen-junk, kept)")));
+                    return Err(usage(format!("no list called {other:?} (inbox, junk, unseen-junk, kept, board)")));
                 }
             };
             args.done()?;
@@ -312,7 +314,7 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
             let ids = args.ids()?;
             show(&open()?, &ids)
         }
-        "dismiss" | "trash" | "restore" | "junk" | "keep" | "unkeep" | "read" | "unread" => {
+        "dismiss" | "trash" | "restore" | "junk" | "keep" | "unkeep" | "pin" | "take-down" | "read" | "unread" => {
             let action = match command {
                 "dismiss" => UserAction::Dismiss,
                 "trash" => UserAction::Trash,
@@ -320,6 +322,8 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
                 "junk" => UserAction::Junk,
                 "keep" => UserAction::Keep,
                 "unkeep" => UserAction::Unkeep,
+                "pin" => UserAction::Pin,
+                "take-down" => UserAction::TakeDown,
                 "read" => UserAction::MarkSeen,
                 _ => UserAction::MarkUnseen,
             };
@@ -333,6 +337,8 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
                 UserAction::Junk => "moved to Junk",
                 UserAction::Keep => "kept",
                 UserAction::Unkeep => "no longer kept",
+                UserAction::Pin => "pinned to the board",
+                UserAction::TakeDown => "taken down and put away",
                 UserAction::MarkSeen => "marked read",
                 UserAction::MarkUnseen => "marked unread",
             };
@@ -809,6 +815,7 @@ fn list_cmd(core: &Doormat, list: MailList, n: u32) -> Res {
         MailList::Junk => "junk",
         MailList::UnseenJunk => "unseen junk",
         MailList::Kept => "kept",
+        MailList::Board => "the board",
     };
     if rows.is_empty() {
         writeln!(w, "{name} is empty")?;

@@ -145,6 +145,64 @@ impl doormat_ffi::MailObserver for Calls {
     fn arrived(&self, rows: Vec<doormat_ffi::MailRow>) {
         assert!(!rows.is_empty(), "arrived is never called with nothing");
     }
+
+    fn file_ready(&self, _attachment_id: i64, path: Option<String>, error: Option<String>) {
+        assert!(path.is_some() != error.is_some(), "a path or an error");
+    }
+
+    fn outgoing(&self, _id: i64, _state: doormat_ffi::OutgoingState) {}
+}
+
+/// The contract step's surface where its mapping is mechanical: a pin and
+/// a take-down as one action each, every junk message, file ids, search
+/// pages with their rows.
+#[test]
+fn pins_junk_files_and_search_map_through() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("doormat.db");
+    fill(&db);
+    let core = MailCore::open(db.to_str().unwrap().into()).unwrap();
+    let mat = core.catch_up(NativeInt(10)).unwrap();
+    let first = mat[0].id;
+
+    core.apply(MailAction::Pin, vec![first]).unwrap();
+    let pinned = core.letter(first).unwrap().row;
+    assert!(pinned.flagged && pinned.place == Place::Archive, "flagged and off the mat");
+    assert_eq!(core.counts().unwrap().inbox, NativeInt(2));
+    core.apply(MailAction::TakeDown, vec![first]).unwrap();
+    let down = core.letter(first).unwrap().row;
+    assert!(!down.flagged && down.place == Place::Archive, "unflagged and still put away");
+
+    // Junk again: seen junk too, newest first.
+    let junk: Vec<i64> = core.junk(NativeInt(10)).unwrap().iter().map(|r| r.received_at_secs()).collect();
+    assert_eq!(junk, [400, 250, 150]);
+
+    let letter = core.letter(first).unwrap();
+    assert_eq!(letter.files.len(), 1);
+    assert!(letter.files[0].id > 0);
+    assert_eq!((letter.cc.len(), letter.reply_to.len(), letter.reasons.len()), (0, 0, 0));
+
+    let page = core.search("subject".into(), None, None, NativeInt(50)).unwrap();
+    assert_eq!(page.hits.len(), 6);
+    assert_eq!(page.hits[0].row.account, "me@doormat.test");
+    let files = core.search_files(String::new(), None, NativeInt(50)).unwrap();
+    assert!(files.iter().all(|f| f.file.name == "label.pdf" && f.file.id > 0));
+
+    // Unknown pieces are refused whole, as before.
+    assert!(matches!(
+        core.apply(MailAction::Pin, vec![first, 999_999]),
+        Err(MailError::UnknownMessage { .. })
+    ));
+}
+
+trait Secs {
+    fn received_at_secs(&self) -> i64;
+}
+
+impl Secs for doormat_ffi::MailRow {
+    fn received_at_secs(&self) -> i64 {
+        self.received_at.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+    }
 }
 
 /// Starts from several threads at once, with intervals out of range,

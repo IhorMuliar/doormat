@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use doormat_core::{
-    Arrival, CoreError, KeychainSecrets, Local, Location, LoopOptions, MessageSummary, SecretStore, SyncLoop,
-    SyncObserver, SyncOptions, Syncer, UserAction,
+    Arrival, CoreError, KeychainSecrets, Local, Location, LoopOptions, MessageSummary, PagePosition, SecretStore,
+    SyncLoop, SyncObserver, SyncOptions, Syncer, UserAction,
 };
 
 uniffi::setup_scaffolding!();
@@ -62,6 +62,11 @@ pub enum MailError {
     /// Anything else, such as a path that cannot be created.
     #[error("{message}")]
     Other { message: String },
+    /// What was asked cannot be done as given (a draft with no sender, an
+    /// unsubscribe for mail that offers none, a file too large), said in a
+    /// sentence for the toast.
+    #[error("{message}")]
+    Invalid { message: String },
 }
 
 impl From<CoreError> for MailError {
@@ -70,6 +75,7 @@ impl From<CoreError> for MailError {
             CoreError::UnknownMessage(id) => MailError::UnknownMessage { id },
             CoreError::Store(doormat_core::StoreError::Busy) => MailError::Busy,
             CoreError::Store(e) => MailError::Store { message: e.to_string() },
+            CoreError::Invalid(message) => MailError::Invalid { message },
             other => MailError::Other {
                 message: other.to_string(),
             },
@@ -131,6 +137,16 @@ pub struct MailRow {
     /// should be pasted, when the converter found exactly one worth
     /// offering. Found at sync, so reading it costs nothing.
     pub code: Option<String>,
+    /// The day it is good until ("Pin until 16 Dec"): that date at 00:00
+    /// UTC, so format it in UTC. `nil` once the day is over.
+    #[uniffi(default)]
+    pub until: Option<SystemTime>,
+    /// Junk only: the row's reason line, "Gmail: SPF pass".
+    #[uniffi(default)]
+    pub junk_why: Option<String>,
+    /// A trustworthy one-click unsubscribe exists ("can unsubscribe").
+    #[uniffi(default)]
+    pub can_unsubscribe: bool,
 }
 
 /// A link in [`Letter::text`]: the UTF-8 bytes `start..end` of the text are
@@ -146,6 +162,10 @@ pub struct MailLink {
 /// are fetched on demand, later.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct MailFile {
+    /// The attachment's id, for `fetchFile` and `cachedFile`. A sync that
+    /// rewrites the message's files gives them new ids.
+    #[uniffi(default)]
+    pub id: i64,
     /// The file name, empty when the sender gave none.
     pub name: String,
     pub mime_type: String,
@@ -159,6 +179,12 @@ pub struct Letter {
     pub row: MailRow,
     /// The `To` addresses.
     pub to: Vec<String>,
+    /// The `Cc` addresses.
+    #[uniffi(default)]
+    pub cc: Vec<String>,
+    /// The `Reply-To` addresses; a reply goes to them, else to the sender.
+    #[uniffi(default)]
+    pub reply_to: Vec<String>,
     /// The address this copy was delivered to; a reply goes out from it.
     pub delivered_to: Option<String>,
     /// The readable text.
@@ -168,6 +194,13 @@ pub struct Letter {
     /// Image-only mail: the text cannot stand in for it, offer the
     /// original. Judged when the message was converted, at sync.
     pub needs_original: bool,
+    /// Every reason it was judged junk, in order ("Gmail does not say
+    /// why", "SPF pass", ...); empty when none is known.
+    #[uniffi(default)]
+    pub reasons: Vec<String>,
+    /// Who judged it: "Gmail", "Stalwart", "Microsoft".
+    #[uniffi(default)]
+    pub reason_source: Option<String>,
 }
 
 /// Something the owner does to messages.
@@ -185,6 +218,10 @@ pub enum MailAction {
     Junk,
     SetSeen(bool),
     SetFlagged(bool),
+    /// Onto the board: flagged and off the mat, in one transaction.
+    Pin,
+    /// Off the board: unflagged and put away, in one transaction.
+    TakeDown,
 }
 
 impl From<MailAction> for UserAction {
@@ -198,6 +235,135 @@ impl From<MailAction> for UserAction {
             MailAction::SetSeen(false) => UserAction::MarkUnseen,
             MailAction::SetFlagged(true) => UserAction::Keep,
             MailAction::SetFlagged(false) => UserAction::Unkeep,
+            MailAction::Pin => UserAction::Pin,
+            MailAction::TakeDown => UserAction::TakeDown,
+        }
+    }
+}
+
+/// The board, read in one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct Board {
+    /// "Until a date · comes down by itself": soonest first.
+    pub dated: Vec<MailRow>,
+    /// "Until you take it down": newest first.
+    pub undated: Vec<MailRow>,
+    pub counts: Counts,
+    /// All junk, seen or not ("Junk again · N").
+    pub junk: NativeInt,
+}
+
+/// A highlighted range: the UTF-8 bytes `start..end` of its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct TextMark {
+    pub start: NativeInt,
+    pub end: NativeInt,
+}
+
+/// Where a page of results ended: the last row's time and id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct PageAfter {
+    pub received_at: SystemTime,
+    /// The message's id (for files: the file's id).
+    pub id: i64,
+}
+
+/// One search result.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct SearchHit {
+    pub row: MailRow,
+    /// The first line of the text with a match, else the first line.
+    pub hit: String,
+    pub hit_marks: Vec<TextMark>,
+    pub subject_marks: Vec<TextMark>,
+    /// In `row.sender_name`.
+    pub sender_marks: Vec<TextMark>,
+}
+
+/// A sender among all the matches ("Only from" chips).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct SenderCount {
+    /// The display name, or the address when there is none.
+    pub name: String,
+    /// What `search(sender:)` takes.
+    pub email: String,
+    pub count: NativeInt,
+}
+
+/// A page of results, with the top senders on the first page.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct SearchPage {
+    pub hits: Vec<SearchHit>,
+    pub senders: Vec<SenderCount>,
+}
+
+/// One Files result: the file and the message it came with.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct FileRow {
+    pub file: MailFile,
+    pub row: MailRow,
+    /// In `file.name`.
+    pub name_marks: Vec<TextMark>,
+}
+
+/// A reply or a new email being written.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct Draft {
+    /// The message replied to; `nil` for a new email.
+    pub reply_to: Option<i64>,
+    /// `nil` until chosen ("Choose who this is from").
+    pub from: Option<String>,
+    /// `from` is the address the replied message was sent to.
+    pub from_is_arrival: bool,
+    pub to: Vec<String>,
+    pub subject: String,
+    pub text: String,
+    /// Files to attach, by path.
+    pub files: Vec<String>,
+}
+
+/// Where a From address comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum SenderKind {
+    /// An account's own address.
+    Account,
+    /// An identity the provider lists.
+    Identity,
+    /// An address on the owner's domain that mail arrived at.
+    Arrival,
+}
+
+/// An address the owner can send from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct SenderAddress {
+    pub address: String,
+    /// The address of the account that sends it.
+    pub account: String,
+    pub kind: SenderKind,
+}
+
+/// The From picker's choices: addresses, and the domains on which any
+/// name can be typed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct SenderChoices {
+    pub addresses: Vec<SenderAddress>,
+    pub domains: Vec<String>,
+}
+
+/// How a queued send or unsubscribe ended.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum OutgoingState {
+    Sent,
+    Failed { message: String },
+    Cancelled,
+}
+
+impl From<&doormat_core::OutgoingState> for OutgoingState {
+    fn from(s: &doormat_core::OutgoingState) -> Self {
+        match s {
+            doormat_core::OutgoingState::Sent => OutgoingState::Sent,
+            doormat_core::OutgoingState::Failed(message) => OutgoingState::Failed { message: message.clone() },
+            doormat_core::OutgoingState::Cancelled => OutgoingState::Cancelled,
         }
     }
 }
@@ -273,6 +439,12 @@ pub trait MailObserver: Send + Sync {
     /// acted on, too old). Each message can arrive once per store, ever:
     /// the first time it is stored. Never called with nothing.
     fn arrived(&self, rows: Vec<MailRow>);
+    /// A file asked for with `fetchFile(id:)` is downloaded (`path`), or
+    /// could not be (`error`, a sentence). Once per request.
+    fn file_ready(&self, attachment_id: i64, path: Option<String>, error: Option<String>);
+    /// A queued send or unsubscribe (the id `send` or `unsubscribe`
+    /// returned) was sent, failed for good, or was cancelled.
+    fn outgoing(&self, id: i64, state: OutgoingState);
 }
 
 /// Hands the core loop's news to the foreign observer.
@@ -293,6 +465,17 @@ impl SyncObserver for Relay {
             .map(|a| row(a.summary.clone(), a.account_address.clone()))
             .collect();
         self.0.arrived(rows);
+    }
+
+    fn file_ready(&self, attachment: i64, result: Result<std::path::PathBuf, String>) {
+        match result {
+            Ok(path) => self.0.file_ready(attachment, Some(path.display().to_string()), None),
+            Err(e) => self.0.file_ready(attachment, None, Some(e)),
+        }
+    }
+
+    fn outgoing(&self, id: i64, state: &doormat_core::OutgoingState) {
+        self.0.outgoing(id, state.into());
     }
 }
 
@@ -338,6 +521,58 @@ fn row(m: MessageSummary, account: String) -> MailRow {
         has_attachment: m.has_files,
         place: m.location.into(),
         code: m.code,
+        until: m.until.map(time),
+        junk_why: m.junk_why,
+        can_unsubscribe: m.can_unsubscribe,
+    }
+}
+
+fn marks(v: Vec<doormat_core::Mark>) -> Vec<TextMark> {
+    v.into_iter()
+        .map(|m| TextMark {
+            start: NativeInt::of(m.start),
+            end: NativeInt::of(m.end),
+        })
+        .collect()
+}
+
+fn page(after: Option<PageAfter>) -> Option<PagePosition> {
+    after.map(|p| PagePosition {
+        received_at: match p.received_at.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        },
+        id: p.id,
+    })
+}
+
+fn limit(n: NativeInt) -> u32 {
+    u32::try_from(n.0.max(0)).unwrap_or(u32::MAX)
+}
+
+/// A delay in seconds as a duration: 0 to a day; 10 if not a number.
+fn delay(seconds: f64) -> Duration {
+    if seconds.is_nan() {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_secs_f64(seconds.clamp(0.0, 86_400.0))
+    }
+}
+
+fn address_of(addresses: &[(i64, String)], id: i64) -> String {
+    addresses
+        .iter()
+        .find(|(a, _)| *a == id)
+        .map(|(_, address)| address.clone())
+        .unwrap_or_default()
+}
+
+fn file(f: doormat_core::FileView) -> MailFile {
+    MailFile {
+        id: f.id,
+        name: f.name.unwrap_or_default(),
+        mime_type: f.mime_type,
+        size: NativeInt::of(f.size).0,
     }
 }
 
@@ -422,6 +657,8 @@ impl MailCore {
         Ok(Letter {
             row: row(m.summary, m.account_address),
             to: m.to.into_iter().map(|p| p.email).collect(),
+            cc: m.cc.into_iter().map(|p| p.email).collect(),
+            reply_to: m.reply_to.into_iter().map(|p| p.email).collect(),
             delivered_to: m.delivered_to,
             text: m.text,
             links: m
@@ -433,18 +670,186 @@ impl MailCore {
                     url: l.url,
                 })
                 .collect(),
-            files: m
-                .files
+            files: m.files.into_iter().filter(|f| !f.inline).map(file).collect(),
+            needs_original: m.needs_original,
+            reasons: m.reasons,
+            reason_source: m.reason_source,
+        })
+    }
+
+    /// Every junk message, seen or not, newest first, up to `limit`: the
+    /// end of the list after "Junk again".
+    pub fn junk(&self, limit: NativeInt) -> Result<Vec<MailRow>, MailError> {
+        let addresses = self.local.account_addresses()?;
+        let rows = self.local.list(doormat_core::MailList::Junk, self::limit(limit), None)?;
+        Ok(rows
+            .into_iter()
+            .map(|m| {
+                let account = address_of(&addresses, m.account_id);
+                row(m, account)
+            })
+            .collect())
+    }
+
+    /// The board: pins with a date still to come (soonest first), then the
+    /// others (newest first), each up to `limit`, with the counts its
+    /// caption and buttons need, from one snapshot.
+    pub fn board(&self, limit: NativeInt) -> Result<Board, MailError> {
+        let b = self.local.board(self::limit(limit))?;
+        let to_row = |m: &MessageSummary| row(m.clone(), address_of(&b.addresses, m.account_id));
+        Ok(Board {
+            dated: b.dated.iter().map(to_row).collect(),
+            undated: b.undated.iter().map(to_row).collect(),
+            counts: Counts {
+                inbox: NativeInt::of(b.inbox_count),
+                junk_unseen: NativeInt::of(b.unseen_junk_count),
+            },
+            junk: NativeInt::of(b.junk_count),
+        })
+    }
+
+    /// Messages matching every typed word by the start of a word, across
+    /// every account, erased mail left out, newest first; only from
+    /// `sender` when given. A page continues after `after`; the first page
+    /// also carries the top 4 senders of all the matches.
+    pub fn search(
+        &self,
+        query: String,
+        sender: Option<String>,
+        after: Option<PageAfter>,
+        limit: NativeInt,
+    ) -> Result<SearchPage, MailError> {
+        let options = doormat_core::SearchOptions { include_trash: false, sender };
+        let p = self.local.search_page(&query, &options, self::limit(limit), page(after))?;
+        Ok(SearchPage {
+            hits: p
+                .hits
                 .into_iter()
-                .filter(|f| !f.inline)
-                .map(|f| MailFile {
-                    name: f.name.unwrap_or_default(),
-                    mime_type: f.mime_type,
-                    size: NativeInt::of(f.size).0,
+                .map(|h| SearchHit {
+                    row: row(h.summary, h.account_address),
+                    hit: h.hit_line,
+                    hit_marks: marks(h.hit_marks),
+                    subject_marks: marks(h.subject_marks),
+                    sender_marks: marks(h.sender_marks),
                 })
                 .collect(),
-            needs_original: m.needs_original,
+            senders: p
+                .senders
+                .into_iter()
+                .map(|c| SenderCount {
+                    name: c.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| c.email.clone()),
+                    email: c.email,
+                    count: NativeInt::of(c.messages),
+                })
+                .collect(),
         })
+    }
+
+    /// Files mode: files whose name, sender or subject match every typed
+    /// word by prefix (all files for an empty query), erased mail left
+    /// out, newest first.
+    pub fn search_files(&self, query: String, after: Option<PageAfter>, limit: NativeInt) -> Result<Vec<FileRow>, MailError> {
+        let addresses = self.local.account_addresses()?;
+        let options = doormat_core::SearchOptions::default();
+        let hits = self.local.search_files_page(&query, &options, self::limit(limit), page(after))?;
+        Ok(hits
+            .into_iter()
+            .map(|h| {
+                let account = address_of(&addresses, h.message.account_id);
+                FileRow {
+                    file: file(h.file),
+                    row: row(h.message, account),
+                    name_marks: marks(h.name_marks),
+                }
+            })
+            .collect())
+    }
+
+    /// Asks the sync thread to download attachment `id` into the cache;
+    /// `MailObserver.fileReady` says when it is there (or why not).
+    /// Returns at once; nothing happens while the sync is not started.
+    pub fn fetch_file(&self, id: i64) {
+        if let Some(running) = self.running() {
+            running.fetch_file(id);
+        }
+    }
+
+    /// The path of attachment `id`'s downloaded copy, if it is cached.
+    pub fn cached_file(&self, id: i64) -> Result<Option<String>, MailError> {
+        Ok(self.local.cached_file(id)?.map(|p| p.display().to_string()))
+    }
+
+    /// A reply to message `id`, ready to edit: From the address it was
+    /// sent to when known, To its Reply-To or sender, "Re: " subject.
+    pub fn reply_draft(&self, id: i64) -> Result<Draft, MailError> {
+        let d = self.local.reply_draft(id)?;
+        Ok(Draft {
+            reply_to: d.reply_to,
+            from: d.from,
+            from_is_arrival: d.from_is_arrival,
+            to: d.to,
+            subject: d.subject,
+            text: d.text,
+            files: d.files.into_iter().map(|p| p.display().to_string()).collect(),
+        })
+    }
+
+    /// The addresses (and domains) the owner can send from.
+    pub fn senders(&self) -> Result<SenderChoices, MailError> {
+        let c = self.local.senders()?;
+        Ok(SenderChoices {
+            addresses: c
+                .addresses
+                .into_iter()
+                .map(|a| SenderAddress {
+                    address: a.address,
+                    account: a.account_address,
+                    kind: match a.kind {
+                        doormat_core::SenderKind::Account => SenderKind::Account,
+                        doormat_core::SenderKind::Identity => SenderKind::Identity,
+                        doormat_core::SenderKind::Arrival => SenderKind::Arrival,
+                    },
+                })
+                .collect(),
+            domains: c.domains.into_iter().map(|d| d.domain).collect(),
+        })
+    }
+
+    /// Queues `draft` to go out after `delay_seconds` (the take-back
+    /// window; 10 if not a number) and returns its outbox id. Never sent
+    /// twice. `MailObserver.outgoing` reports how it ended.
+    pub fn send(&self, draft: Draft, delay_seconds: f64) -> Result<i64, MailError> {
+        let d = doormat_core::Draft {
+            reply_to: draft.reply_to,
+            from: draft.from,
+            from_is_arrival: draft.from_is_arrival,
+            to: draft.to,
+            subject: draft.subject,
+            text: draft.text,
+            files: draft.files.into_iter().map(std::path::PathBuf::from).collect(),
+        };
+        let id = self.local.queue_send(&d, delay(delay_seconds))?;
+        if let Some(running) = self.running() {
+            running.flush_soon();
+        }
+        Ok(id)
+    }
+
+    /// Erases junk message `id` at once and queues its one-click
+    /// unsubscribe for after `delay_seconds`. Fails with
+    /// `MailError.Invalid` when it has no trustworthy one.
+    pub fn unsubscribe(&self, id: i64, delay_seconds: f64) -> Result<i64, MailError> {
+        let outbox = self.local.queue_unsubscribe(id, delay(delay_seconds))?;
+        if let Some(running) = self.running() {
+            running.flush_soon();
+        }
+        Ok(outbox)
+    }
+
+    /// Takes back a queued send or unsubscribe: true when it will not go,
+    /// false when it is already on its way or done.
+    pub fn cancel_outgoing(&self, id: i64) -> Result<bool, MailError> {
+        Ok(self.local.cancel_outgoing(id)?)
     }
 
     /// One message's row as it is now, or `nil` when the message is gone
