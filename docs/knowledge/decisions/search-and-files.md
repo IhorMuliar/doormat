@@ -1,7 +1,7 @@
 ---
 type: Decision
 title: The window's search leaves Trash out, filters by sender inside the query, marks hits with SQLite's own tokenizer rules, and fetches files into the app's caches folder
-description: Each keystroke asks the core for one page of 50 results with no debounce, Trash left out and the "Only from" sender filter in the SQL so every page but the last is full, paged by keyset position, with the top 4 senders of every match on the first page (for messages and for Files); hit lines and highlights are computed in Rust from a fold table generated from the bundled SQLite and checked against it for every code point; a row's link chip is its only web link left after unsubscribe, settings, social and footer labels; schema version 10 adds a narrow messages_search index and a delivered-to index; a keystroke costs 0.84 ms in the core and 3.34 ms of main-thread work on a 1,961-message store; files are fetched on the sync thread into <caches>/files/<store id>/<attachment id>/<name> with the quarantine attribute, pruned past 30 days or 1 GB, shown with a QLPreviewView inside the panel and saved to Downloads without overwriting.
+description: Each keystroke asks the core for one page of 50 results with no debounce, Trash left out and the "Only from" sender filter in the SQL so every page but the last is full, paged by keyset position, with the top 4 senders of every match on the first page (for messages and for Files); hit lines and highlights are computed in Rust from a fold table generated from the bundled SQLite and checked against it for every code point; a row's link chip is its only web link left after unsubscribe, settings, social and footer labels; schema version 10 adds a narrow messages_search index and a delivered-to index; a keystroke costs 0.84 ms in the core and 0.6 ms of main-thread work on a 1,961-message store; files are fetched on the sync thread into <caches>/files/<store id>/<attachment id>/<name> with the quarantine attribute, pruned past 30 days or 1 GB, shown with a QLPreviewView inside the panel and saved to Downloads without overwriting.
 tags: [search, files, attachments, fts5, tokenizer, quick-look, cache, mac, measurement, decision]
 status: stable
 generated: { by: claude-code/opus-5-5, at: "2026-11-24T23:30:00+02:00" }
@@ -132,15 +132,19 @@ prefix of 9 words (65 keystrokes), medians with p95:[^measured][^bench]
 |---|---|
 | The core alone, through the adapter and the FFI, per keystroke | 0.84 ms (2.92), max 6.86 ms |
 | The same in Files mode | 0.13 ms (0.98) |
-| The window's main-thread work per keystroke (the keystroke's pass plus the answer's) | 3.34 ms (11.84) |
-| of which the keystroke / the answer | 0.32 ms (8.72) / 2.99 ms (4.77) |
+| The window's main-thread work per keystroke (the keystroke's pass plus the answer's) | 0.59 ms (p95 4.0-6.0 in three runs) |
+| of which the keystroke / the answer | 0.44 ms / 0.17 ms |
 | Keystroke to answer | 1.0 ms (11.1) |
 | Keystroke to the frame showing it | 27.6 ms (37.1) |
 | Results per answer | 19 median, 50 at most |
 
-The core is far inside its 20 ms budget per keystroke. The main thread's
-median is inside the 4 ms budget for key work and its p95 is over the
-8.3 ms one.
+The core is far inside its 20 ms budget per keystroke, and the main
+thread inside the 4 ms budget for key work and the 8.3 ms one at p95. The
+answer had cost 3 ms of main-thread work while the "Only from" chips were
+new buttons with every answer, and the keystroke's p95 8.7 ms while AppKit's
+AutoFill heuristic ran as the field took the focus; both are fixed, see
+[the Mac window](/decisions/mac-window.md). The main-thread rows were
+measured again on 2026-11-24 evening.
 
 ## Files
 

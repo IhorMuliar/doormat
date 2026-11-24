@@ -1,10 +1,10 @@
 ---
 type: Decision
 title: Doormat is a Rust core with a native AppKit window on the Mac
-description: Sync, storage and search live in one Rust core shared by every device and the relay; the Mac window is a native AppKit panel whose list is an AppKit table with small SwiftUI views around it, not a GPU renderer of our own, because custom drawing gains no visible speed for this window and costs memory, text handling and the iPhone.
+description: Sync, storage and search live in one Rust core shared by every device and the relay; the Mac window is a native AppKit panel whose list, caption and action bar are AppKit, with small SwiftUI views for the toast and the empty state, not a GPU renderer of our own, because custom drawing gains no visible speed for this window and costs memory, text handling and the iPhone.
 tags: [stack, rust, appkit, swiftui, sqlite, decision]
 status: stable
-generated: { by: claude-code/fable-5-2, at: "2026-11-24T12:30:00Z" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T20:00:00+02:00" }
 sources:
   - id: options
     resource: /research/stack-options.md
@@ -75,8 +75,9 @@ both windows.[^owner]
 The same catch-up list built in SwiftUI cost 4 to 6 ms of CPU per selection
 move and about 10 ms per opened letter with 14 rows, because SwiftUI laid
 the whole panel out again on every change; as an `NSTableView` driven from
-the model a selection move costs 0.4 ms. SwiftUI stays for the caption, the
-action bar, the toast and the empty state.[^macwindow]
+the model a selection move costs 0.4 ms. The caption and the action bar,
+which change with every switch of part, went the same way (about 10 ms per
+Tab in SwiftUI); SwiftUI stays for the toast and the empty state.[^macwindow]
 
 ## What this gives up
 

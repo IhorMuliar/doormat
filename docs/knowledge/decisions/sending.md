@@ -287,8 +287,10 @@ letter leaves the screen moves to the new-mail sheet; a draft that comes
 back while another is open waits for it. Nothing written is lost to a
 hide, a sync, a banner click, a failed send, a quit or a crash. Every core call that reads files or writes the outbox runs on the
 worker queue, never the main thread (checked by a test).[^window][^maccommit][^proto] Opening the composer costs
-13.2 ms of main-thread CPU for w (p95 21.3 ms, frame 38 ms) and 15.6 ms for
-R (p95 25.9 ms), over the 4 ms budget for key work.[^measured]
+3.6 ms of main-thread CPU for w, inside the 4 ms budget for key work, and
+5.1 ms for R, over it: R also opens the letter (3.1-3.8 ms on its own). They
+had cost 13.2 and 15.6 ms while the composer made a button for every From
+address on each open; see [the Mac window](/decisions/mac-window.md).[^measured]
 
 ## Checked end to end
 

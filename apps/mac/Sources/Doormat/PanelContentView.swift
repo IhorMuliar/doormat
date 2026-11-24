@@ -8,31 +8,49 @@ import SwiftUI
 /// ```
 /// search field  AppKit    SearchBarView, over the list, the board and the
 ///                         results (not over a single letter or new mail)
-/// caption       SwiftUI   "On the mat · 3", "The board", "New mail", sync
-///                         problem, notifications off, esc hint
+/// caption       AppKit    CaptionView: "On the mat · 3", "The board",
+///                         "New mail", sync problem, notifications off, esc
+///                         hint
 /// body          one of:   CatchUpList (AppKit; a single letter is its one
 ///                         row, open; a reply in place is a row under its
 ///                         letter), the empty state (SwiftUI), BoardView,
 ///                         FindView, WriteView
-/// action bar    SwiftUI   the buttons for what is on screen
+/// action bar    AppKit    ActionBarView, the buttons for what is on screen
 /// toast         SwiftUI   over the bottom of the body
 /// ```
 ///
 /// Why this split: each SwiftUI part observes only what it draws, so a key
 /// press redraws the parts it changes and nothing re-lays out the panel as a
-/// whole; the list, where every key press lands, is not in SwiftUI at all.
+/// whole; the list, where every key press lands, is not in SwiftUI at all,
+/// and neither are the caption and the action bar, which change with every
+/// switch of part (in SwiftUI those two cost 10 ms a Tab). The action bar's
+/// buttons are made once the panel is ready (`prepareForFirstUse`).
 /// Which body shows is the router's `view` (see `PanelModel`); each part's
 /// own view is its package's file, so the parts are built apart.
 final class PanelContentView: NSView {
     let list = CatchUpList()
     private let router: PanelModel
     private var observer: ModelObserver?
+    private var actionsObserver: ModelObserver?
+    private let actions = ActionBarView()
+    private var captionObserver: ModelObserver?
+    private let caption = CaptionView()
     private let searchBar: SearchBarView
     private var searchFocusSeen = 0
     /// What the search field was last told: to have the keys, or not.
     private var searchFocusWanted = false
     /// The part on screen last time the model was applied.
     private var shownView: PanelModel.View?
+    private let body = NSView()
+    /// Made after launch (`prepareForFirstUse`), or when first needed if
+    /// that is sooner: the two SwiftUI parts (the first hosting view starts
+    /// SwiftUI, about 11 ms) and the two composers (about 7 ms), which were
+    /// part of launch.
+    private var empty: NSView?
+    private var toast: NSView?
+    private var write: WriteView?
+    private var composer: ReplyComposerView?
+    private var toastObserver: ModelObserver?
 
     init(router: PanelModel, announcer: MailAnnouncer) {
         self.router = router
@@ -40,14 +58,10 @@ final class PanelContentView: NSView {
         super.init(frame: .zero)
         let model = router.list
         let searchBar = self.searchBar
-        let caption = Self.host(CaptionHost(router: router, announcer: announcer))
-        let empty = Self.host(EmptyStateHost(model: model))
-        let actions = Self.host(ActionBarHost(router: router))
-        let toast = Self.host(ToastHost(router: router))
+        let caption = self.caption
+        let actions = self.actions
         let board = BoardView(router: router)
         let find = FindView(router: router)
-        let write = WriteView(router: router)
-        let composer = ReplyComposerView(router: router)
         let rule = NSBox()
         rule.boxType = .separator
         list.click = { [weak router] id in
@@ -55,20 +69,10 @@ final class PanelContentView: NSView {
             router.list.click(id)
         }
         list.shown = { [weak model] id in model?.selectionShown(id) }
-        list.composerView = composer
-        list.composerHeight = { [weak composer] width in composer?.height(forWidth: width) ?? 0 }
+        list.composerHeight = { [weak self] width in self?.composer?.height(forWidth: width) ?? 0 }
 
-        let body = NSView()
-        for view in [list.scrollView, empty, board, find, write] as [NSView] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            body.addSubview(view)
-            NSLayoutConstraint.activate([
-                view.topAnchor.constraint(equalTo: body.topAnchor),
-                view.bottomAnchor.constraint(equalTo: body.bottomAnchor),
-                view.leadingAnchor.constraint(equalTo: body.leadingAnchor),
-                view.trailingAnchor.constraint(equalTo: body.trailingAnchor),
-            ])
-        }
+        let body = self.body
+        for view in [list.scrollView, board, find] as [NSView] { fill(view) }
         let stack = NSStackView(views: [searchBar, caption, rule, body, actions])
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -76,8 +80,6 @@ final class PanelContentView: NSView {
         stack.detachesHiddenViews = true
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
-        toast.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(toast)
         for view in [searchBar, caption, rule, body, actions] as [NSView] {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
@@ -89,17 +91,29 @@ final class PanelContentView: NSView {
             stack.leadingAnchor.constraint(equalTo: leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor),
             caption.heightAnchor.constraint(equalToConstant: 32),
-            toast.centerXAnchor.constraint(equalTo: centerXAnchor),
-            toast.bottomAnchor.constraint(equalTo: body.bottomAnchor, constant: -10),
-            toast.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -32),
         ])
 
+        actions.perform = { [weak router] command in router?.handle(command) }
+        captionObserver = ModelObserver { [weak self, announcer] in
+            guard let self else { return }
+            self.caption.show(CaptionView.content(self.router, announcer))
+        }
+        // A toast before the parts are prepared makes its view at once.
+        toastObserver = ModelObserver { [weak self] in
+            guard let self, self.toast == nil, self.router.toaster.toast != nil else { return }
+            self.makeToast()
+        }
+        actionsObserver = ModelObserver { [weak self] in
+            guard let self else { return }
+            self.actions.show(self.router.actions)
+        }
         observer = ModelObserver { [weak self] in
             guard let self else { return }
             let router = self.router
             let model = router.list
             let view = router.view
             let replying = router.compose.replyingTo
+            if replying != nil || view == .write { self.makeComposers() }
             var showList = false
             if view == .single {
                 if let single = model.single {
@@ -117,10 +131,13 @@ final class PanelContentView: NSView {
             }
             if self.list.scrollView.isHidden == showList { self.list.scrollView.isHidden = !showList }
             let showEmpty = view == .list && !showList
-            if empty.isHidden == showEmpty { empty.isHidden = !showEmpty }
+            if showEmpty || self.empty != nil {
+                let empty = self.makeEmpty()
+                if empty.isHidden == showEmpty { empty.isHidden = !showEmpty }
+            }
             if board.isHidden == (view == .board) { board.isHidden = view != .board }
             if find.isHidden == (view == .find) { find.isHidden = view != .find }
-            if write.isHidden == (view == .write) { write.isHidden = view != .write }
+            if let write = self.write, write.isHidden == (view == .write) { write.isHidden = view != .write }
             let showSearch = router.showsSearchField
             if searchBar.isHidden == showSearch { searchBar.isHidden = !showSearch }
             searchBar.show(query: router.search.query, files: router.search.files)
@@ -159,7 +176,75 @@ final class PanelContentView: NSView {
         router.panelHidden()
     }
 
+    /// Once the panel is ready and the main thread idle (after launch):
+    /// makes the parts left out of launch, and the action bar's buttons for
+    /// the board, the results, a letter on the mat and a junk letter, so the
+    /// first Tab or search does not make them (about 0.5 ms a button).
+    func prepareForFirstUse() {
+        makeComposers()
+        _ = makeEmpty()
+        makeToast()
+        let list = router.list
+        var sets = [router.board.actions, router.search.actions]
+        for row in [list.rows.first { $0.place == .inbox }, list.rows.first { $0.place == .junk }] {
+            guard let row else { continue }
+            sets.append(ListActions.set(for: row, single: false))
+            sets.append(ListActions.set(for: row, single: true))
+        }
+        actions.prepare(sets)
+    }
+
     required init?(coder: NSCoder) { fatalError("PanelContentView is built in code") }
+
+    // MARK: Parts made after launch
+
+    /// Adds `view` to the body, filling it.
+    private func fill(_ view: NSView) {
+        view.translatesAutoresizingMaskIntoConstraints = false
+        body.addSubview(view)
+        NSLayoutConstraint.activate([
+            view.topAnchor.constraint(equalTo: body.topAnchor),
+            view.bottomAnchor.constraint(equalTo: body.bottomAnchor),
+            view.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: body.trailingAnchor),
+        ])
+    }
+
+    /// The empty state, made hidden the first time.
+    private func makeEmpty() -> NSView {
+        if let empty { return empty }
+        let view = Self.host(EmptyStateHost(model: router.list))
+        view.isHidden = true
+        fill(view)
+        empty = view
+        return view
+    }
+
+    private func makeToast() {
+        guard toast == nil else { return }
+        let view = Self.host(ToastHost(router: router))
+        view.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(view)
+        NSLayoutConstraint.activate([
+            view.centerXAnchor.constraint(equalTo: centerXAnchor),
+            view.bottomAnchor.constraint(equalTo: body.bottomAnchor, constant: -10),
+            view.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, constant: -32),
+        ])
+        toast = view
+    }
+
+    /// The write sheet (hidden) and the reply composer the list shows as a
+    /// row; each follows the compose model from when it is made.
+    private func makeComposers() {
+        guard write == nil else { return }
+        let sheet = WriteView(router: router)
+        sheet.isHidden = true
+        fill(sheet)
+        write = sheet
+        let row = ReplyComposerView(router: router)
+        composer = row
+        list.composerView = row
+    }
 
     /// A hosting view that sizes to its SwiftUI content.
     private static func host<Content: View>(_ view: Content) -> NSHostingView<Content> {

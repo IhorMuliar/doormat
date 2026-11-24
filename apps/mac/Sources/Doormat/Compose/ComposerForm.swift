@@ -37,7 +37,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     private let subjectField = ComposeTextField()
     private let subjectFixed = ComposerForm.note("")
     private let textScroll = NSScrollView()
-    private let textView = ComposeTextView(frame: NSRect(x: 0, y: 0, width: 400, height: 110))
+    private let textView = ComposeTextView.make(frame: NSRect(x: 0, y: 0, width: 400, height: 110))
     private var fileChips: [NSTextField] = []
     private let sendButton = NSButton(title: "Send ⌘Enter", target: nil, action: nil)
     private let attachButton = NSButton(title: "Attach a file", target: nil, action: nil)
@@ -52,6 +52,12 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     /// What the height depends on, to tell the table only when it changes.
     private var shape: [Int] = []
     private var choosingFile = false
+    private var shownFrom: (String, Bool)?
+    /// Natural widths of the buttons and labels, measured once per title:
+    /// measuring a button's title was most of a layout pass, and the form is
+    /// measured (the row's height) and laid out on every opened reply.
+    private var widths: [ObjectIdentifier: CGFloat] = [:]
+    private var fromWidths: [String: CGFloat] = [:]
 
     private static let pad: CGFloat = 12, labelWidth: CGFloat = 66, rowHeight: CGFloat = 22, gap: CGFloat = 8
     private static let rowTextHeight: CGFloat = 110, minTextHeight: CGFloat = 96, buttonsHeight: CGFloat = 24
@@ -150,7 +156,15 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             if textView.string != model.text { textView.string = model.text }
         }
 
-        fromButton.attributedTitle = Self.fromTitle(model.fromTitle, warning: model.needsFrom)
+        let from = (model.fromTitle, model.needsFrom)
+        if shownFrom.map({ $0 != from }) ?? true {
+            shownFrom = from
+            fromButton.attributedTitle = Self.fromTitle(from.0, warning: from.1)
+            // The From title goes from the provisional one to the address
+            // and back on every reply: its widths are kept by title.
+            widths[ObjectIdentifier(fromButton)] = fromWidths["\(from.0)\u{1}\(from.1)"]
+            needsLayout = true
+        }
         arrivalNote.isHidden = !model.fromIsArrival
         toFixed.stringValue = model.fixedTo
         subjectFixed.stringValue = model.fixedSubject
@@ -162,16 +176,30 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         subjectField.isHidden = !showsSubject || reply
         subjectFixed.isHidden = !showsSubject || !reply
 
-        if choices != shownChoices {
+        // The picker's address buttons exist only once the picker is open on
+        // the form on screen, and are kept and retitled after: a store with
+        // several accounts has dozens of addresses, and making a button for
+        // each on every opened draft, in both forms, cost 10-20 ms per w or R.
+        if active, picking, choices != shownChoices {
             shownChoices = choices
-            choiceButtons.forEach { $0.removeFromSuperview() }
-            choiceButtons = choices.map { address in
-                let b = NSButton(title: address, target: self, action: #selector(choose(_:)))
+            while choiceButtons.count < choices.count {
+                let b = NSButton(title: "", target: self, action: #selector(choose(_:)))
                 b.bezelStyle = .push
                 b.controlSize = .small
                 b.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
                 addSubview(b)
-                return b
+                choiceButtons.append(b)
+            }
+            if choiceButtons.count > choices.count {
+                choiceButtons[choices.count...].forEach {
+                    forgetWidth($0)
+                    $0.removeFromSuperview()
+                }
+                choiceButtons.removeLast(choiceButtons.count - choices.count)
+            }
+            for (b, address) in zip(choiceButtons, choices) where b.title != address {
+                b.title = address
+                forgetWidth(b)
             }
         }
         if domains != shownDomains {
@@ -179,8 +207,10 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             domainPopup.removeAllItems()
             domainPopup.addItems(withTitles: domains.map { "@\($0)" })
             domainLabel.stringValue = domains.first.map { "@\($0)" } ?? ""
+            forgetWidth(domainPopup)
+            forgetWidth(domainLabel)
         }
-        for b in choiceButtons { b.isHidden = !picking }
+        for b in choiceButtons where b.isHidden == picking { b.isHidden = !picking }
         aliasField.isHidden = !picking || domains.isEmpty
         useButton.isHidden = aliasField.isHidden
         domainLabel.isHidden = aliasField.isHidden || domains.count > 1
@@ -188,7 +218,10 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
         if files != shownFiles {
             shownFiles = files
-            fileChips.forEach { $0.removeFromSuperview() }
+            fileChips.forEach {
+                forgetWidth($0)
+                $0.removeFromSuperview()
+            }
             fileChips = files.map { url in
                 let chip = NSTextField(labelWithString: url.lastPathComponent)
                 chip.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -254,6 +287,20 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
     // MARK: Layout
 
+    private func naturalWidth(_ view: NSView) -> CGFloat {
+        let id = ObjectIdentifier(view)
+        if let w = widths[id] { return w }
+        let w = view.intrinsicContentSize.width
+        widths[id] = w
+        if view === fromButton, let from = shownFrom { fromWidths["\(from.0)\u{1}\(from.1)"] = w }
+        return w
+    }
+
+    /// `view`'s title changed (or it is going away).
+    private func forgetWidth(_ view: NSView) {
+        widths[ObjectIdentifier(view)] = nil
+    }
+
     /// The height the form needs at `width` (the row's; the sheet's text
     /// grows to fill whatever is left).
     func height(forWidth width: CGFloat) -> CGFloat {
@@ -281,7 +328,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
         // From
         frames.append((fromLabel, NSRect(x: left, y: y + 4, width: Self.labelWidth - 6, height: 14)))
-        let fromW = min(fieldW, fromButton.intrinsicContentSize.width + 8)
+        let fromW = min(fieldW, naturalWidth(fromButton) + 8)
         frames.append((fromButton, NSRect(x: fieldX, y: y, width: fromW, height: rowH)))
         if !arrivalNote.isHidden {
             let x = fieldX + fromW + 8
@@ -294,7 +341,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             var x = fieldX
             var any = false
             for b in choiceButtons {
-                let w = min(fieldW, b.intrinsicContentSize.width + 8)
+                let w = min(fieldW, naturalWidth(b) + 8)
                 if x > fieldX, x + w > right {
                     x = fieldX
                     y += rowH + 6
@@ -307,8 +354,8 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             if !aliasField.isHidden {
                 let domain: NSView = domainPopup.isHidden ? domainLabel : domainPopup
                 let domainW = domainPopup.isHidden
-                    ? domainLabel.intrinsicContentSize.width + 4 : domainPopup.intrinsicContentSize.width
-                let useW = useButton.intrinsicContentSize.width + 8
+                    ? naturalWidth(domainLabel) + 4 : naturalWidth(domainPopup)
+                let useW = naturalWidth(useButton) + 8
                 let aliasW = max(60, min(160, fieldW - domainW - useW - 12))
                 frames.append((aliasField, NSRect(x: fieldX, y: y, width: aliasW, height: rowH)))
                 let dy: CGFloat = domainPopup.isHidden ? 4 : 0
@@ -347,7 +394,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         var chipRows: [[(NSTextField, CGFloat)]] = []
         var x = left
         for chip in fileChips {
-            let w = min(right - left, chip.intrinsicContentSize.width + 14)
+            let w = min(right - left, naturalWidth(chip) + 14)
             if chipRows.isEmpty || (x > left && x + w > right) {
                 chipRows.append([])
                 x = left
@@ -374,7 +421,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
         var bx = left
         for b in [sendButton, attachButton, cancelButton] {
-            let w = b.intrinsicContentSize.width + 8
+            let w = naturalWidth(b) + 8
             frames.append((b, NSRect(x: bx, y: y, width: w, height: Self.buttonsHeight)))
             bx += w + 8
         }
@@ -490,6 +537,26 @@ final class ComposeTextField: NSTextField {}
 /// The plain text of a draft: no rich text, no smart quotes or dashes, a
 /// placeholder while empty.
 final class ComposeTextView: NSTextView {
+    /// The text system it was made with, kept alive here (TextKit 1: the
+    /// text storage owns the layout manager, which owns the container).
+    private var storage: NSTextStorage?
+
+    /// A text view on TextKit 1. A draft is short plain text in a scroll
+    /// view, which TextKit 1 lays out for a fraction of TextKit 2's cost:
+    /// with TextKit 2 the empty text view alone cost 0.7 ms of layout each
+    /// time a reply opened (its content height estimated again); the
+    /// letter, which can be tall and is drawn whole, stays on TextKit 2.
+    static func make(frame: NSRect) -> ComposeTextView {
+        let storage = NSTextStorage()
+        let layout = NSLayoutManager()
+        storage.addLayoutManager(layout)
+        let container = NSTextContainer(size: NSSize(width: frame.width, height: .greatestFiniteMagnitude))
+        layout.addTextContainer(container)
+        let view = ComposeTextView(frame: frame, textContainer: container)
+        view.storage = storage
+        return view
+    }
+
     override init(frame: NSRect) {
         super.init(frame: frame)
         configure()

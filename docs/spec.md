@@ -214,19 +214,20 @@ synthetic corpus for scale. Details and method:
 
    | What | Budget | Measured |
    |---|---|---|
-   | Hotkey to panel on screen | 50 ms | 30 ms |
-   | Move the selection, put away | 4 ms | 1.9 ms, 1.4 ms |
-   | Open a letter | 10 ms | 4.8 ms |
+   | Hotkey to panel on screen | 50 ms | 31 ms |
+   | Move the selection, put away | 4 ms | 1.6 ms, 1.4 ms |
+   | Open a letter | 10 ms | 3.7 ms |
    | Search, per keystroke, in the core (through the app) | 20 ms | 0.8 ms |
-   | Search, per keystroke, key work | 4 ms | 3.3 ms; **over** at the 95th percentile (11.8 ms against 8.3 ms) |
-   | Show the board (Tab), key work | 4 ms | **19.5 ms, over** |
-   | Open the composer: new mail (w) / reply (R), key work | 4 ms | **13.2 ms / 15.6 ms, over** |
-   | Launch to ready | 150 ms | about 150 ms, at the budget |
-   | Memory, idle / with a letter open | 25 MB / 30 MB | 23 MB / 25 MB |
+   | Search, per keystroke, key work | 4 ms | 0.6 ms (95th percentile 4-6 ms, under 8.3 ms) |
+   | Show the board (Tab), key work | 4 ms | 3.3 ms |
+   | Open the composer: new mail (w) / reply (R), key work | 4 ms | 3.6 ms / **5.1 ms, over** (R opens the letter too, 3.7 ms of it) |
+   | Launch to ready | 150 ms | 120 ms |
+   | Memory, idle / with a letter open | 25 MB / 30 MB | 18 MB / 19 MB |
    | CPU while hidden | 0% | 0% |
-   | App bundle, core included | 10 MB | **10.4 MiB, over** |
+   | App bundle, core included | 10 MB | 9.2 MiB (9.6 MB) |
 
-   Measured values are medians.
+   Measured values are medians; each is inside its budget in all three
+   runs of `measure.sh`, except R.
 
 ## Open technical question
 
