@@ -1,0 +1,557 @@
+import Foundation
+import Testing
+@testable import DoormatKit
+
+/// Writing against the fake core: a reply in place and new mail on the
+/// sheet, the From picker, files, the delayed send and taking it back, a
+/// send that fails later, Esc, and every sentence the prototype says.
+@MainActor
+struct ComposeModelTests {
+    let now = Date()
+    let core: FakeMailCore
+    let worker = ManualWorker()
+    let list: CatchUpModel
+    let panel: PanelModel
+    var compose: ComposeModel { panel.compose }
+
+    init() {
+        core = FakeMailCore(sample: .desk, now: now)
+        list = CatchUpModel(core: core, worker: worker, toastDuration: .seconds(3600))
+        panel = PanelModel(list: list)
+        list.start()
+        worker.drain()
+        core.settle()
+        worker.drain()
+    }
+
+    /// Selects a mat row by id.
+    private func select(_ id: Int64) {
+        while list.selectedID != id, list.handle(.previous) {}
+        while list.selectedID != id, list.handle(.next) {}
+        #expect(list.selectedID == id)
+    }
+
+    /// R on the Meta letter, sent to facebook@mydomain.example.
+    private func replyToMeta() {
+        select(4)
+        #expect(panel.handle(.reply))
+        worker.drain()
+    }
+
+    private var toast: String? { list.toast?.text }
+
+    // MARK: Replying
+
+    @Test func rOpensTheLetterWithTheReplyUnderItFromTheAddressItWasSentTo() {
+        select(4)
+        #expect(panel.handle(.reply))
+        #expect(compose.isReplying, "in place at once")
+        #expect(compose.replyingTo == 4)
+        #expect(list.openID == 4, "the letter opens")
+        #expect(compose.loading)
+        #expect(compose.fromTitle == "…")
+        worker.drain()
+        #expect(!compose.loading)
+        #expect(compose.from == "facebook@mydomain.example")
+        #expect(compose.fromIsArrival, "marked: the address it was sent to")
+        #expect(compose.fixedTo == "case@support.meta.example")
+        #expect(compose.fixedSubject == "Re: About your ad account review")
+        #expect(!compose.picking)
+        #expect(!compose.needsFrom)
+        #expect(compose.focusRequest?.field == .text)
+        #expect(panel.view == .list)
+        #expect(!compose.isWritingNew)
+        #expect(panel.actions == .none, "the action bar is hidden")
+        #expect(compose.caption == nil)
+    }
+
+    @Test func whileReplyingTheListKeysDoNothing() {
+        replyToMeta()
+        for command in [PanelCommand.next, .previous, .open, .putAway, .erase, .rescue, .copyCode, .tab, .search,
+                        .write, .reply, .pin, .unsubscribe, .backOnMat, .toggleFiles, .save, .openMessage] {
+            #expect(!panel.handle(command), "\(command)")
+        }
+        worker.drain()
+        #expect(list.selectedID == 4)
+        #expect(list.openID == 4)
+        #expect(core.snapshot(of: 4)?.place == .inbox)
+        #expect(panel.view == .list)
+        #expect(compose.replyingTo == 4)
+    }
+
+    @Test func junkAndErasedMailAreNotRepliedTo() throws {
+        let junk = try #require(list.rows.first { $0.place == .junk })
+        #expect(!compose.reply(to: junk))
+        let erased = try #require(try core.row(id: 23))
+        #expect(erased.place == .trash)
+        #expect(!compose.reply(to: erased))
+        #expect(compose.draft == nil)
+    }
+
+    @Test func aReplyToMailSentToAnAccountComesFromThatAccount() {
+        select(2)
+        panel.handle(.reply)
+        worker.drain()
+        #expect(compose.from == "me@work.example")
+        #expect(compose.fromIsArrival, "the address it was sent to is the account")
+        #expect(compose.fixedSubject == "Re: Load test window on Thursday", "one Re:")
+    }
+
+    @Test func aReplyThatCannotBeReadSaysSoAndCloses() {
+        select(4)
+        panel.handle(.reply)
+        core.vanish(4)
+        worker.drain()
+        #expect(compose.draft == nil)
+        #expect(!compose.isReplying)
+        #expect(toast == "Not done: No message 4")
+    }
+
+    @Test func sendWhileTheReplyIsStillLoadingWaits() {
+        select(4)
+        panel.handle(.reply)
+        #expect(panel.handle(.send))
+        #expect(toast == nil, "no From warning while From is on its way")
+        #expect(core.sentDrafts.isEmpty)
+    }
+
+    // MARK: The From picker
+
+    @Test func thePickerOffersTheArrivalAddressThenTheOwnersThenAnyName() {
+        replyToMeta()
+        #expect(compose.fromChoices.first == "facebook@mydomain.example")
+        #expect(Array(compose.fromChoices[1...4]) == ["me@work.example", "me@gmail.example", "me@mydomain.example",
+                                                      "me@university.example"])
+        #expect(compose.fromChoices.count == Set(compose.fromChoices.map { $0.lowercased() }).count, "none twice")
+        #expect(compose.domains == ["mydomain.example"])
+
+        compose.togglePicker()
+        #expect(compose.picking)
+        #expect(compose.focusRequest?.field == .alias)
+        compose.choose("me@work.example")
+        #expect(compose.from == "me@work.example")
+        #expect(!compose.fromIsArrival, "no longer the address it was sent to")
+        #expect(!compose.picking)
+        #expect(compose.focusRequest?.field == .text)
+        compose.togglePicker()
+        compose.choose("facebook@mydomain.example")
+        #expect(compose.fromIsArrival)
+        compose.togglePicker()
+        compose.togglePicker()
+        #expect(!compose.picking, "the From button closes it again")
+    }
+
+    @Test func anyNameAtTheOwnersDomain() {
+        panel.handle(.write)
+        worker.drain()
+        compose.setAlias("   ")
+        compose.useAlias(domain: "mydomain.example")
+        #expect(toast == "Type the name before the @.")
+        #expect(compose.from == nil)
+        #expect(compose.picking)
+        compose.setAlias(" shop@elsewhere.example ")
+        compose.useAlias(domain: "mydomain.example")
+        #expect(compose.from == "shop@mydomain.example", "anything after the @ is dropped")
+        #expect(!compose.picking)
+        #expect(compose.focusRequest?.field == .to, "new mail with no To yet")
+        compose.togglePicker()
+        compose.setAlias("@mydomain.example")
+        compose.useAlias(domain: "mydomain.example")
+        #expect(toast == "Type the name before the @.")
+        #expect(compose.from == "shop@mydomain.example", "kept")
+        compose.setAlias("магазин")
+        compose.useAlias(domain: "mydomain.example")
+        #expect(compose.from == "магазин@mydomain.example", "typed in any script")
+    }
+
+    // MARK: New mail
+
+    @Test func wStartsANewEmailWithFromToBeChosen() {
+        #expect(panel.handle(.write))
+        #expect(panel.view == .write)
+        #expect(compose.isWritingNew)
+        #expect(!compose.isReplying)
+        #expect(panel.caption == PanelCaption("New email", escape: "cancel"))
+        #expect(compose.needsFrom, "the warning style")
+        #expect(compose.fromTitle == "Choose who this is from")
+        #expect(compose.picking, "the picker is open")
+        #expect(compose.focusRequest?.field == .to)
+        #expect(!compose.isReply)
+        worker.drain()
+        #expect(compose.fromChoices == (try? core.senders())?.addresses.map(\.address))
+        #expect(!panel.handle(.next))
+        #expect(!panel.handle(.putAway))
+        #expect(list.selectedID == 1)
+    }
+
+    @Test func sendingAsksForFromThenToThenSends() throws {
+        panel.handle(.write)
+        worker.drain()
+        compose.togglePicker()
+        #expect(!compose.picking)
+        compose.setTo("friend@example.org")
+        #expect(panel.handle(.send))
+        #expect(toast == "Choose who this is from first.")
+        #expect(compose.picking, "the picker opens")
+        #expect(compose.focusRequest?.field == .alias)
+        compose.choose("me@mydomain.example")
+        compose.setTo("friend")
+        panel.handle(.send)
+        #expect(toast == "Add who it is to.")
+        #expect(compose.focusRequest?.field == .to)
+        #expect(compose.draft != nil)
+        compose.setTo("friend@example.org, other@example.org")
+        compose.setSubject("Ключі від квартири")
+        compose.setText("Привіт! Ключі в пані Галі, кв. 14.")
+        #expect(panel.handle(.send))
+        #expect(toast == "Sent from me@mydomain.example.")
+        #expect(list.toast?.canTakeBack == true)
+        #expect(compose.draft == nil)
+        #expect(panel.view == .list)
+        worker.drain()
+        core.releaseOutgoing()
+        worker.drain()
+        let sent = try #require(core.sentDrafts.first)
+        #expect(sent.from == "me@mydomain.example")
+        #expect(sent.to == ["friend@example.org", "other@example.org"])
+        #expect(sent.subject == "Ключі від квартири")
+        #expect(sent.text == "Привіт! Ключі в пані Галі, кв. 14.")
+        #expect(sent.replyTo == nil)
+        #expect(core.sentDrafts.count == 1)
+    }
+
+    @Test func toIsSplitAtCommasSemicolonsAndSpaces() {
+        #expect(ComposeModel.addresses(" a@b.example, c@d.example;e@f.example  g@h.example ")
+                == ["a@b.example", "c@d.example", "e@f.example", "g@h.example"])
+        #expect(ComposeModel.looksLikeAddress("x@y"))
+        #expect(!ComposeModel.looksLikeAddress("x@"))
+        #expect(!ComposeModel.looksLikeAddress("@y"))
+        #expect(!ComposeModel.looksLikeAddress("x@y@z"))
+        #expect(!ComposeModel.looksLikeAddress("xy"))
+    }
+
+    // MARK: Sending a reply and taking it back
+
+    @Test func sendingAReplyPutsTheLetterAwayAndZBringsBothBack() throws {
+        replyToMeta()
+        compose.setText("The website is https://example.org.")
+        #expect(panel.handle(.send))
+        #expect(toast == "Sent from facebook@mydomain.example. Letter put away.")
+        #expect(list.toast?.canTakeBack == true)
+        #expect(list.row(id: 4) == nil, "off the mat at once")
+        #expect(!compose.isReplying)
+        #expect(compose.draft == nil)
+        worker.drain()
+        #expect(core.snapshot(of: 4)?.place == .archive)
+        #expect(core.outgoingState(1) == nil, "waiting out its delay")
+
+        #expect(panel.handle(.takeBack))
+        worker.drain()
+        #expect(toast == "Back in your draft. Nothing was sent.")
+        #expect(core.outgoingState(1) == .cancelled)
+        #expect(core.snapshot(of: 4)?.place == .inbox, "the letter is back on the mat")
+        #expect(list.row(id: 4) != nil)
+        #expect(list.openID == 4, "open again, with the draft under it")
+        #expect(compose.replyingTo == 4)
+        #expect(compose.text == "The website is https://example.org.")
+        #expect(compose.from == "facebook@mydomain.example")
+        #expect(compose.fromIsArrival)
+        core.releaseOutgoing()
+        #expect(core.sentDrafts.isEmpty, "nothing was sent")
+
+        // Sent again, it goes once.
+        panel.handle(.send)
+        worker.drain()
+        core.releaseOutgoing()
+        worker.drain()
+        #expect(core.sentDrafts.map(\.text) == ["The website is https://example.org."])
+        #expect(core.sentDrafts.first?.replyTo == 4)
+    }
+
+    @Test func zAfterTheSendHasGoneSaysSo() {
+        replyToMeta()
+        compose.setText("Done.")
+        panel.handle(.send)
+        worker.drain()
+        core.releaseOutgoing()
+        worker.drain()
+        #expect(panel.handle(.takeBack))
+        worker.drain()
+        #expect(toast == "Already sent: it cannot be taken back.")
+        #expect(core.snapshot(of: 4)?.place == .archive, "the letter stays put away")
+        #expect(compose.draft == nil)
+        #expect(core.sentDrafts.count == 1)
+    }
+
+    @Test func zBeforeTheCoreHasQueuedItStillCancels() {
+        replyToMeta()
+        compose.setText("Quick.")
+        panel.handle(.send)
+        // Z in the same moment: the take-back waits behind the send.
+        panel.handle(.takeBack)
+        worker.drain()
+        #expect(toast == "Back in your draft. Nothing was sent.")
+        #expect(core.outgoingState(1) == .cancelled)
+        #expect(core.snapshot(of: 4)?.place == .inbox)
+        #expect(compose.text == "Quick.")
+    }
+
+    @Test func aReplyToALetterNotOnTheMatLeavesItWhereItIs() throws {
+        let away = try #require(try core.row(id: 19))
+        #expect(away.place == .archive)
+        #expect(compose.reply(to: away))
+        worker.drain()
+        #expect(compose.fixedTo == "support@penstore.example", "its Reply-To")
+        #expect(compose.from == "penstore@mydomain.example")
+        // Not on screen in this test (search is another package): on the sheet.
+        #expect(compose.isWritingNew)
+        #expect(panel.caption == PanelCaption("Reply", escape: "cancel"))
+        compose.setText("Is the nib replaceable?")
+        panel.handle(.send)
+        #expect(toast == "Sent from penstore@mydomain.example.")
+        worker.drain()
+        #expect(core.snapshot(of: 19)?.place == .archive)
+    }
+
+    // MARK: When a send does not go
+
+    @Test func aSendTheCoreRefusesBringsTheDraftBack() {
+        let id = core.deliver(Sample.Template(account: Sample.own, to: "shop@\(Sample.domain)", name: "Nobody", email: "",
+                                              subject: "No address", text: "Reply to nobody."),
+                              receivedAt: now.addingTimeInterval(-5))
+        list.reload()
+        worker.drain()
+        select(id)
+        panel.handle(.reply)
+        worker.drain()
+        compose.setText("Hello?")
+        panel.handle(.send)
+        #expect(list.row(id: id) == nil)
+        worker.drain()
+        #expect(toast == "Not sent: Add who it is to.")
+        #expect(compose.text == "Hello?")
+        #expect(compose.replyingTo == id, "back under its letter, which is back on the mat")
+        #expect(list.row(id: id) != nil)
+        #expect(core.snapshot(of: id)?.place == .inbox)
+        #expect(list.undoDepth == 0, "nothing to take back")
+    }
+
+    @Test func aSendThatFailsLaterBringsTheDraftBack() {
+        panel.handle(.write)
+        worker.drain()
+        compose.choose("me@gmail.example")
+        compose.setTo("friend@example.org")
+        compose.setSubject("Lunch")
+        compose.setText("Friday?")
+        panel.handle(.send)
+        worker.drain()
+        #expect(compose.draft == nil)
+        list.feed.outgoing(1, .failed("The server refused the message."))
+        #expect(toast == "Not sent: The server refused the message.")
+        #expect(panel.view == .write)
+        #expect(compose.from == "me@gmail.example")
+        #expect(compose.to == "friend@example.org")
+        #expect(compose.subject == "Lunch")
+        #expect(compose.text == "Friday?")
+        // Heard once: a second word on the same id changes nothing.
+        list.say("Other.", canTakeBack: false)
+        list.feed.outgoing(1, .failed("Again."))
+        #expect(toast == "Other.")
+    }
+
+    @Test func outcomesOfSendsThisPartDidNotQueueAreIgnored() {
+        list.feed.outgoing(42, .failed("Unsubscribe failed."))
+        list.feed.outgoing(43, .sent)
+        #expect(toast == nil)
+        #expect(compose.draft == nil)
+        // A send that went is forgotten: a late failure for it is not ours.
+        panel.handle(.write)
+        compose.choose("me@gmail.example")
+        compose.setTo("friend@example.org")
+        panel.handle(.send)
+        worker.drain()
+        list.feed.outgoing(1, .sent)
+        list.say("Quiet.", canTakeBack: false)
+        list.feed.outgoing(1, .failed("Late."))
+        #expect(toast == "Quiet.")
+        #expect(compose.draft == nil)
+    }
+
+    @Test func aDraftThatComesBackWhileAnotherIsOpenWaitsForIt() {
+        panel.handle(.write)
+        compose.choose("me@gmail.example")
+        compose.setTo("first@example.org")
+        compose.setText("First.")
+        panel.handle(.send)
+        worker.drain()
+        panel.handle(.write)
+        compose.setText("Second, being written.")
+        list.feed.outgoing(1, .failed("Offline."))
+        #expect(toast == "Not sent: Offline.")
+        #expect(compose.text == "Second, being written.", "the open draft is not replaced")
+        panel.handle(.escape)
+        #expect(toast == "Draft closed.")
+        #expect(compose.text == "First.", "the failed one opens next")
+        #expect(compose.to == "first@example.org")
+    }
+
+    // MARK: Esc
+
+    @Test func escClosesAnEmptyDraftQuietly() {
+        replyToMeta()
+        #expect(panel.handle(.escape))
+        #expect(compose.draft == nil)
+        #expect(toast == nil, "nothing was written")
+        #expect(list.openID == 4, "the letter stays open")
+        #expect(panel.handle(.escape), "then Esc closes the letter")
+        #expect(list.openID == nil)
+        panel.handle(.write)
+        #expect(panel.handle(.escape))
+        #expect(toast == nil)
+        #expect(panel.view == .list)
+    }
+
+    @Test func escOnADraftWithSomethingWrittenCanBeTakenBack() {
+        replyToMeta()
+        compose.togglePicker()
+        compose.choose("me@work.example")
+        compose.setText("Half a thought")
+        let depth = list.undoDepth
+        #expect(panel.handle(.escape))
+        #expect(toast == "Draft closed.")
+        #expect(list.toast?.canTakeBack == true)
+        #expect(list.undoDepth == depth + 1)
+        #expect(compose.draft == nil)
+        let opened = compose.opened
+        #expect(panel.handle(.takeBack))
+        #expect(toast == "Back in your draft. Nothing was sent.")
+        #expect(compose.opened == opened + 1, "the fields are filled again")
+        #expect(compose.text == "Half a thought")
+        #expect(compose.from == "me@work.example")
+        #expect(compose.replyingTo == 4)
+        #expect(list.openID == 4)
+    }
+
+    @Test func escOnNewMailWithOnlyToTypedCanBeTakenBack() {
+        panel.handle(.write)
+        compose.setTo("friend@example.org")
+        panel.handle(.escape)
+        #expect(toast == "Draft closed.")
+        panel.handle(.takeBack)
+        #expect(panel.view == .write)
+        #expect(compose.to == "friend@example.org")
+        #expect(compose.picking, "as it was")
+    }
+
+    @Test func escWhileAnInputMethodIsComposingEndsOnlyTheComposition() {
+        var composing = true
+        compose.onEscape {
+            defer { composing = false }
+            return composing
+        }
+        panel.handle(.write)
+        compose.setText("Приві")
+        #expect(panel.handle(.escape))
+        #expect(compose.draft != nil, "the draft stays")
+        #expect(panel.handle(.escape))
+        #expect(compose.draft == nil)
+    }
+
+    // MARK: Files
+
+    @Test func filesAreAttachedUpTo25MBInAll() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("compose-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        func file(_ name: String, megabytes: Int) throws -> URL {
+            let url = folder.appendingPathComponent(name)
+            FileManager.default.createFile(atPath: url.path, contents: nil)
+            let handle = try FileHandle(forWritingTo: url)
+            try handle.truncate(atOffset: UInt64(megabytes) * 1024 * 1024)
+            try handle.close()
+            return url
+        }
+        let small = try file("акт-жовтень.pdf", megabytes: 1)
+        let half = try file("half.zip", megabytes: 13)
+        let big = try file("big.mov", megabytes: 26)
+
+        panel.handle(.write)
+        compose.attach([big])
+        #expect(toast == "Files over 25 MB cannot be sent.")
+        #expect(compose.files.isEmpty)
+        compose.attach([small, half])
+        #expect(compose.files == [small, half])
+        #expect(compose.focusRequest?.field == .text)
+        compose.attach([small])
+        #expect(compose.files == [small, half], "the same file once")
+        let other = try file("other.zip", megabytes: 12)
+        compose.attach([other])
+        #expect(toast == "Files over 25 MB cannot be sent.", "together over 25 MB")
+        #expect(compose.files == [small, half])
+
+        compose.choose("me@gmail.example")
+        compose.setTo("friend@example.org")
+        panel.handle(.send)
+        worker.drain()
+        core.releaseOutgoing()
+        #expect(core.sentDrafts.first?.files == [small, half])
+    }
+
+    // MARK: The letter a notification opened
+
+    @Test func aReplyFromTheNotificationsLetterFinishesIt() {
+        var finished = 0
+        list.onSingleFinished = { finished += 1 }
+        list.openFromNotification(4, listShowing: false) { _ in }
+        worker.drain()
+        #expect(list.single?.id == 4)
+        #expect(panel.handle(.reply))
+        worker.drain()
+        #expect(compose.replyingTo == 4, "in place under the letter shown alone")
+        #expect(panel.view == .single)
+        #expect(panel.actions == .none)
+        compose.setText("Thanks.")
+        panel.handle(.send)
+        #expect(toast == "Sent from facebook@mydomain.example. Letter put away.")
+        #expect(finished == 1)
+        #expect(list.single == nil)
+        worker.drain()
+        #expect(core.snapshot(of: 4)?.place == .archive)
+        // Z on the list afterwards: the letter and the draft come back there.
+        panel.handle(.takeBack)
+        worker.drain()
+        #expect(toast == "Back in your draft. Nothing was sent.")
+        #expect(list.row(id: 4) != nil)
+        #expect(compose.replyingTo == 4)
+        #expect(panel.view == .list)
+    }
+
+    // MARK: A reply whose letter leaves the screen
+
+    @Test func aReplyWhoseLetterLeavesTheMatMovesToTheSheet() {
+        replyToMeta()
+        compose.setText("Still here")
+        core.move(4, to: .archive)
+        list.reload()
+        worker.drain()
+        #expect(list.row(id: 4) == nil)
+        #expect(!compose.isReplying)
+        #expect(compose.isWritingNew)
+        #expect(panel.view == .write)
+        #expect(panel.caption == PanelCaption("Reply", escape: "cancel"))
+        #expect(compose.text == "Still here")
+        #expect(compose.fixedTo == "case@support.meta.example")
+        panel.handle(.send)
+        #expect(toast == "Sent from facebook@mydomain.example.", "nothing to put away")
+        worker.drain()
+        core.releaseOutgoing()
+        #expect(core.sentDrafts.first?.replyTo == 4)
+    }
+
+    @Test func nothingButEscAndSendActsWithNoDraft() {
+        #expect(!compose.handle(.send))
+        #expect(!compose.handle(.escape))
+        #expect(compose.actions == .none)
+        #expect(compose.openLetter == nil)
+    }
+}
