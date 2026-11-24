@@ -13,7 +13,8 @@
 //!   with backoff, for [`UNSURE_FOR`]: found, it is sent; still not found
 //!   then, it ends as "may not have been sent", its draft kept for the
 //!   window with a sentence telling the owner to look in Sent. While the
-//!   server cannot answer at all, it keeps waiting and asking.
+//!   server cannot answer at all, it keeps waiting and asking, for at most
+//!   [`UNSURE_GIVE_UP`] (a day), and then ends the same way.
 //! - Only a failure that is certain nothing left this Mac
 //!   (`BackendError::NotSent`: no sign-in, no DNS, no connection; a rate
 //!   limit; refused credentials or settings) puts the entry back to
@@ -46,6 +47,12 @@ pub const OUTBOX_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 /// How long after its outcome became unknown a send is looked for before
 /// it ends as "may not have been sent" (it is never sent again).
 pub const UNSURE_FOR: i64 = 15 * 60;
+
+/// How long after its outcome became unknown a send is given up on even
+/// when the server never could answer whether it has it: it then ends as
+/// "may not have been sent" and its draft goes back to the window, as when
+/// the server answers "not found" for [`UNSURE_FOR`]. Never sent again.
+pub const UNSURE_GIVE_UP: i64 = 24 * 3600;
 
 /// The sentence for a send whose outcome stayed unknown.
 pub const MAY_NOT_HAVE_BEEN_SENT: &str = "It may not have been sent. Look in Sent before sending it again.";
@@ -122,6 +129,7 @@ impl<B: Backend> AccountSync<'_, B> {
             return Ok(());
         }
         let mut tried: HashSet<OutboxId> = HashSet::new();
+        let mut put_back = false;
         loop {
             let now = (self.options.clock)();
             let Some(entry) = self.store.next_outgoing(self.account, now)? else {
@@ -132,11 +140,22 @@ impl<B: Backend> AccountSync<'_, B> {
             }
             let step = match entry.kind {
                 OutboxKind::Send => self.send_entry(&entry, report).await?,
-                OutboxKind::Unsubscribe => self.unsubscribe_entry(&entry, report).await?,
+                OutboxKind::Unsubscribe => {
+                    let failed = report.outgoing_failed;
+                    let step = self.unsubscribe_entry(&entry, report).await?;
+                    put_back |= report.outgoing_failed > failed;
+                    step
+                }
             };
             if let Step::Stop = step {
                 break;
             }
+        }
+        // An unsubscribe given up on moved its message back to Junk (a
+        // queued action, see `Store::finish_outgoing`): sent now, not a pass
+        // later.
+        if put_back {
+            self.push(report).await?;
         }
         Ok(())
     }
@@ -179,6 +198,16 @@ impl<B: Backend> AccountSync<'_, B> {
                     self.finish(entry.id, OutboxOutcome::Unknown { error, retry_at: look_again_at(since, now), since })?;
                     report.outgoing_waiting += 1;
                     Ok(Step::Next)
+                }
+                Err(e) if now.saturating_sub(since) >= UNSURE_GIVE_UP => {
+                    // A day without an answer: the draft goes back to the
+                    // owner rather than wait for ever.
+                    self.finish(entry.id, OutboxOutcome::GaveUp { error: MAY_NOT_HAVE_BEEN_SENT })?;
+                    report.outgoing_failed += 1;
+                    match classify_send_error(&e) {
+                        SendFailure::Account => Err(SyncError::Backend(e)),
+                        _ => Ok(Step::Stop),
+                    }
                 }
                 Err(e) => {
                     // The server cannot tell: wait and ask again.

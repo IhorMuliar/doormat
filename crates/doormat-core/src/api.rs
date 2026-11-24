@@ -457,6 +457,29 @@ pub struct Draft {
     pub files: Vec<std::path::PathBuf>,
 }
 
+/// What a send replaces (see `Local::queue_send_replacing`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Replaces {
+    /// The failed or taken-back send whose kept draft this is, sent again:
+    /// it is let go in the transaction that queues this one.
+    pub entry: Option<i64>,
+    /// This send is the window's saved draft (`Local::save_draft`), which
+    /// goes in the same transaction.
+    pub saved_draft: bool,
+}
+
+/// The draft on the window's screen, kept by the core so it survives a
+/// quit or a crash (see `Local::save_draft`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedDraft {
+    /// As typed. For a reply, `account` is the account that received the
+    /// message.
+    pub draft: Draft,
+    /// The failed or taken-back send it came back from, if any (its kept
+    /// copy is the same draft, older).
+    pub entry: Option<i64>,
+}
+
 /// A send that did not go out and whose draft the window has not taken
 /// back yet (see `Local::unfinished_drafts`).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -6,9 +6,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use doormat_model::{AccountKind, Address, Role};
-use doormat_store::{AccountId, MessageId, OutboxId, OutboxKind, OutboxState, Store, StoreError};
+use doormat_store::{AccountId, MessageId, OutboxId, OutboxState, Store, StoreError};
 
-use crate::api::{Draft, SenderAddress, SenderChoices, SenderDomain, SenderKind, UnfinishedDraft};
+use crate::api::{Draft, Replaces, SavedDraft, SenderAddress, SenderChoices, SenderDomain, SenderKind, UnfinishedDraft};
 use crate::facade::{CoreError, CoreResult};
 use crate::outbox::{
     IDENTITIES, SEND_DOMAINS, SendPayload, UnsubscribePayload, keep_files, utc_offset_minutes, write_message,
@@ -21,6 +21,7 @@ pub const FILES_TOO_LARGE: &str = "Files over 25 MB cannot be sent.";
 pub const NO_UNSUBSCRIBE: &str = "No trustworthy unsubscribe for this sender.";
 pub const NOT_IN_JUNK: &str = "It is no longer in Junk.";
 pub const ALREADY_UNSUBSCRIBING: &str = "Already unsubscribing from it.";
+pub const NOT_REPLACEABLE: &str = "This draft is already on its way; it was not sent again.";
 
 /// The most arrival addresses the From picker lists.
 const ARRIVALS: usize = 200;
@@ -261,6 +262,8 @@ fn after(delay: Duration) -> i64 {
 /// What `queue_send` learnt under the store's lock before reading files.
 struct Plan {
     account: i64,
+    /// A reply's receiving account.
+    receiving: Option<i64>,
     from: Address,
     to: Vec<String>,
     in_reply_to: Option<String>,
@@ -275,10 +278,13 @@ fn plan(store: &Store, draft: &Draft) -> CoreResult<Plan> {
         .reply_to
         .map(|rid| store.message_for_reading(MessageId(rid))?.ok_or(CoreError::UnknownMessage(rid)))
         .transpose()?;
-    // The account the window chose (for a reply, the one that received the
-    // message), when it sends as `from`; else the one that does.
-    let preferred = draft.account.or(replied.as_ref().map(|m| m.account.0));
-    let account = resolve_account(store, preferred, from)?.ok_or_else(|| CoreError::Invalid(CHOOSE_FROM.into()))?;
+    // Decided here, from the From and the receiving account, never from an
+    // account the window worked out earlier (it may belong to an earlier
+    // From): a reply goes through the account that received the message
+    // when that account sends as `from`; anything else through the account
+    // that does.
+    let receiving = replied.as_ref().map(|m| m.account.0);
+    let account = resolve_account(store, receiving, from)?.ok_or_else(|| CoreError::Invalid(CHOOSE_FROM.into()))?;
     let to: Vec<String> = draft.to.iter().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect();
     if !to.iter().any(|t| domain_of(t).is_some()) {
         return Err(CoreError::Invalid(ADD_TO.into()));
@@ -304,6 +310,7 @@ fn plan(store: &Store, draft: &Draft) -> CoreResult<Plan> {
     }
     Ok(Plan {
         account,
+        receiving,
         from: Address { name, email: from.to_owned() },
         to,
         in_reply_to,
@@ -345,13 +352,15 @@ fn mime_error(e: doormat_mime::MimeError) -> CoreError {
 }
 
 /// Builds `draft` now, keeps the built message and the draft in the
-/// outbox folder `root` and queues it (see `Local::queue_send`). `lock`
-/// hands out the store.
+/// outbox folder `root` and queues it, letting go of what it replaces in
+/// the same transaction (see `Local::queue_send_replacing`). `lock` hands
+/// out the store.
 pub(crate) fn queue_send<'s>(
     root: &Path,
     lock: impl Fn() -> std::sync::MutexGuard<'s, Store>,
     draft: &Draft,
     delay: Duration,
+    replaces: Replaces,
 ) -> CoreResult<i64> {
     let plan = plan(&lock(), draft)?;
     let attachments = read_files(&draft.files)?;
@@ -399,21 +408,84 @@ pub(crate) fn queue_send<'s>(
         text: draft.text.clone(),
         from_is_arrival: draft.from_is_arrival,
         files: kept_files,
+        receiving: plan.receiving,
     };
-    let queued = lock().queue_outgoing(
+    let queued = lock().queue_send_replacing(
         AccountId(plan.account),
-        OutboxKind::Send,
         &payload.to_json(),
         Some(&built.message_id),
         after(delay),
+        replaces.entry.map(OutboxId),
+        replaces.saved_draft,
     );
     match queued {
-        Ok(id) => Ok(id.0),
+        Ok((id, replaced)) => {
+            // Its files were read into the new message and copied into the
+            // new folder above: the old folder can go.
+            if let Some(old) = replaced {
+                crate::outbox::remove_folder(root, &old.payload);
+            }
+            Ok(id.0)
+        }
         Err(e) => {
             let _ = std::fs::remove_dir_all(root.join(&plan.unique));
-            Err(e.into())
+            Err(match e {
+                StoreError::NotReplaceable(_) => CoreError::Invalid(NOT_REPLACEABLE.into()),
+                e => e.into(),
+            })
         }
     }
+}
+
+/// The window's saved draft as stored (JSON).
+fn saved_to_json(saved: &SavedDraft) -> String {
+    let d = &saved.draft;
+    serde_json::json!({
+        "v": 1,
+        "entry": saved.entry,
+        "reply_to": d.reply_to,
+        "from": d.from,
+        "from_is_arrival": d.from_is_arrival,
+        "account": d.account,
+        "to": d.to,
+        "subject": d.subject,
+        "text": d.text,
+        "files": d.files.iter().map(|f| f.to_string_lossy().into_owned()).collect::<Vec<_>>(),
+    })
+    .to_string()
+}
+
+fn saved_from_json(json: &str) -> Option<SavedDraft> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let strings = |key: &str| -> Vec<String> {
+        v[key].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+    };
+    Some(SavedDraft {
+        entry: v["entry"].as_i64(),
+        draft: Draft {
+            reply_to: v["reply_to"].as_i64(),
+            from: v["from"].as_str().map(str::to_owned),
+            from_is_arrival: v["from_is_arrival"].as_bool().unwrap_or_default(),
+            account: v["account"].as_i64(),
+            to: strings("to"),
+            subject: v["subject"].as_str().unwrap_or_default().to_owned(),
+            text: v["text"].as_str().unwrap_or_default().to_owned(),
+            files: strings("files").into_iter().map(std::path::PathBuf::from).collect(),
+        },
+    })
+}
+
+/// Keeps `saved` as the window's saved draft, or with `None` removes it
+/// (see `Local::save_draft`).
+pub(crate) fn save_draft(store: &mut Store, saved: Option<&SavedDraft>) -> CoreResult<()> {
+    let json = saved.map(saved_to_json);
+    Ok(store.set_saved_draft(json.as_deref())?)
+}
+
+/// The window's saved draft, if one is kept (see `Local::saved_draft`). A
+/// value that cannot be read back is no draft.
+pub(crate) fn saved_draft(store: &Store) -> CoreResult<Option<SavedDraft>> {
+    Ok(store.saved_draft()?.as_deref().and_then(saved_from_json))
 }
 
 /// Erases junk message `id` and queues its unsubscribe (see
@@ -460,7 +532,9 @@ pub(crate) fn unfinished_drafts(root: &Path, store: &Store) -> CoreResult<Vec<Un
                 reply_to: p.reply_to,
                 from: Some(p.from.clone()),
                 from_is_arrival: p.from_is_arrival,
-                account: Some(e.account.0),
+                // A reply keeps the account that received its message, not
+                // the one the last attempt went through.
+                account: Some(p.receiving.filter(|_| p.reply_to.is_some()).unwrap_or(e.account.0)),
                 to: p.to.clone(),
                 subject: p.subject.clone(),
                 text: p.text.clone(),

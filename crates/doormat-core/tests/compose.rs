@@ -170,6 +170,21 @@ fn a_reply_goes_through_the_account_that_received_it_even_when_another_sends_the
     let payload: serde_json::Value = serde_json::from_str(&e.payload).unwrap();
     assert_eq!(e.account, w.jmap);
     assert!(payload["thread_id"].is_null(), "another account's thread id means nothing here");
+
+    // Back to a From the receiving account sends, with the account the
+    // window worked out for the From before (stale): the core decides from
+    // the From and the receiving account, so it goes through Gmail again.
+    let back = Draft { from: Some(ME.into()), account: Some(w.jmap.0), ..moved.clone() };
+    let entry = w.local.queue_send(&back, std::time::Duration::from_secs(60)).unwrap();
+    assert_eq!(w.local.outbox().unwrap().into_iter().find(|e| e.id.0 == entry).unwrap().account, w.gmail);
+
+    // A reply that comes back (taken back) remembers the receiving account,
+    // not the one its last attempt went through.
+    let moved_entry = w.local.queue_send(&moved, std::time::Duration::from_secs(60)).unwrap();
+    assert!(w.local.cancel_outgoing(moved_entry).unwrap());
+    let u = w.local.unfinished_drafts().unwrap().into_iter().find(|u| u.id == moved_entry).unwrap();
+    assert_eq!(w.local.outbox().unwrap().into_iter().find(|e| e.id.0 == moved_entry).unwrap().account, w.jmap);
+    assert_eq!(u.draft.account, Some(w.gmail.0), "the receiving account");
 }
 
 #[test]

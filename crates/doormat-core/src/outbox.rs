@@ -65,12 +65,16 @@ pub(crate) struct SendPayload {
     /// The draft's files, as paths under the folder
     /// (`files/<n>/<name>`).
     pub files: Vec<String>,
+    /// A reply's receiving account (the replied message's), which a draft
+    /// coming back from this entry keeps; `None` for new mail and for
+    /// entries queued before it was kept.
+    pub receiving: Option<i64>,
 }
 
 impl SendPayload {
     pub fn to_json(&self) -> String {
         serde_json::json!({
-            "v": 2,
+            "v": 3,
             "folder": self.folder,
             "from": self.from,
             "to": self.to,
@@ -80,6 +84,7 @@ impl SendPayload {
             "text": self.text,
             "from_is_arrival": self.from_is_arrival,
             "files": self.files,
+            "receiving": self.receiving,
         })
         .to_string()
     }
@@ -105,6 +110,7 @@ impl SendPayload {
                 .as_array()
                 .map(|list| list.iter().filter_map(|f| f.as_str()).filter(|f| safe_file(f)).map(str::to_owned).collect())
                 .unwrap_or_default(),
+            receiving: v["receiving"].as_i64(),
         })
     }
 
@@ -303,12 +309,13 @@ mod tests {
             text: "Thanks.\n".into(),
             from_is_arrival: true,
             files: vec!["files/0/a.pdf".into()],
+            receiving: Some(3),
         };
         assert_eq!(SendPayload::parse(&p.to_json()), Some(p));
         assert_eq!(SendPayload::parse(r#"{"folder":"../x","from":"a@b","to":[]}"#), None);
         // A version-1 payload reads with no text and no files.
         let v1 = SendPayload::parse(r#"{"v":1,"folder":"ab","from":"a@b","to":["c@d"],"subject":"s"}"#).unwrap();
-        assert_eq!((v1.text.as_str(), v1.files.len(), v1.from_is_arrival), ("", 0, false));
+        assert_eq!((v1.text.as_str(), v1.files.len(), v1.from_is_arrival, v1.receiving), ("", 0, false, None));
         // Kept file paths never leave the folder.
         let odd = r#"{"folder":"ab","from":"a@b","to":[],"files":["files/0/ok.txt","../x","files/1/../../x","files/x/y","/etc/passwd","files/2/a/b"]}"#;
         assert_eq!(SendPayload::parse(odd).unwrap().files, ["files/0/ok.txt"]);

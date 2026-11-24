@@ -81,7 +81,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 mod send;
-pub use send::{OUTBOX_RETRY_MAX, OUTBOX_RETRY_MIN, MAY_NOT_HAVE_BEEN_SENT, SendFailure, UNSURE_FOR, classify_send_error};
+pub use send::{OUTBOX_RETRY_MAX, OUTBOX_RETRY_MIN, MAY_NOT_HAVE_BEEN_SENT, SendFailure, UNSURE_FOR, UNSURE_GIVE_UP, classify_send_error};
 
 use doormat_model::{AccountKind, Backend, BackendError, FetchedMessage, Link, RemoteId, Timestamp};
 use doormat_store::{AccountId, Body, PendingOperation, Store, StoreError, SyncBatch};

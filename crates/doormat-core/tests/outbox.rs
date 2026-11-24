@@ -14,6 +14,7 @@ use std::time::Duration;
 use common::{Fake, FakeBackend, FindDoes, SendDoes, Sink};
 use doormat_core::engine::{
     AccountSync, MAY_NOT_HAVE_BEEN_SENT, OUTBOX_RETRY_MAX, OUTBOX_RETRY_MIN, SyncError, SyncOptions, UNSURE_FOR,
+    UNSURE_GIVE_UP,
 };
 use doormat_core::{CoreError, Draft, Local};
 use doormat_model::{AccountKind, BackendError, FetchedMessage, Role};
@@ -409,6 +410,75 @@ async fn a_send_the_server_cannot_find_is_looked_for_a_quarter_hour_then_its_dra
 }
 
 #[tokio::test]
+async fn a_send_the_server_never_can_look_for_ends_after_a_day_and_its_draft_comes_back() {
+    let mut w = World::new();
+    let id = w.queue("never answered", 0);
+    w.fake.script_send([SendDoes::AcceptThenFail(BackendError::Network("timed out".into()))]);
+    w.pass().await.unwrap();
+    let since = w.entry(id).unsure_since.unwrap();
+    // Every question fails, for as long as the test asks.
+    w.fake.script_find((0..1000).map(|_| FindDoes::Fail(BackendError::Network("offline".into()))));
+    let mut questions = 0;
+    while w.entry(id).state == OutboxState::Sending {
+        w.until_due(id);
+        w.pass().await.unwrap();
+        questions += 1;
+        assert!(questions < 1000, "never given up");
+        assert_eq!(w.fake.sends(), 1, "never sent again");
+    }
+    let e = w.entry(id);
+    assert_eq!(e.state, OutboxState::Failed);
+    assert_eq!(e.last_error.as_deref(), Some(MAY_NOT_HAVE_BEEN_SENT));
+    let waited = clock() - since;
+    assert!((UNSURE_GIVE_UP..UNSURE_GIVE_UP + OUTBOX_RETRY_MAX.as_secs() as i64 + 1).contains(&waited), "{waited}");
+    let u = w.unfinished(id).expect("the draft is given back");
+    assert_eq!(u.reason.as_deref(), Some(MAY_NOT_HAVE_BEEN_SENT));
+    assert_eq!(u.draft.subject, "never answered");
+}
+
+#[tokio::test]
+async fn a_draft_sent_again_replaces_its_kept_copy_in_one_step() {
+    let mut w = World::new();
+    let id = w.queue("first try", 0);
+    w.fake.script_send([SendDoes::Fail(BackendError::Refused("no".into()))]);
+    w.pass().await.unwrap();
+    let u = w.unfinished(id).unwrap();
+    w.local.save_draft(Some(&doormat_core::SavedDraft { draft: u.draft.clone(), entry: Some(id) })).unwrap();
+    let again = w
+        .local
+        .queue_send_replacing(&u.draft, Duration::from_secs(60), doormat_core::Replaces { entry: Some(id), saved_draft: true })
+        .unwrap();
+    // One copy that can go: the new one; the old one is let go with its folder.
+    assert!(w.unfinished(id).is_none());
+    assert!(!w.folder_exists(id));
+    assert!(w.folder_exists(again));
+    assert_eq!(w.local.saved_draft().unwrap(), None);
+    // Sending it a second time as a replacement of the same entry adds no
+    // copy beside the one on its way.
+    let refused = w
+        .local
+        .queue_send_replacing(&u.draft, Duration::from_secs(60), doormat_core::Replaces { entry: Some(again), saved_draft: false });
+    assert!(matches!(&refused, Err(CoreError::Invalid(m)) if m == doormat_core::NOT_REPLACEABLE), "{refused:?}");
+    assert_eq!(w.local.outbox().unwrap().iter().filter(|e| e.state == OutboxState::Queued).count(), 1);
+}
+
+#[tokio::test]
+async fn the_saved_draft_survives_a_reopen_of_the_store() {
+    let w = World::new();
+    assert_eq!(w.local.saved_draft().unwrap(), None);
+    let saved = doormat_core::SavedDraft {
+        draft: Draft { reply_to: Some(7), account: Some(w.account.0), files: vec![PathBuf::from("/tmp/a b.pdf")], ..w.draft("Re: hi") },
+        entry: Some(3),
+    };
+    w.local.save_draft(Some(&saved)).unwrap();
+    drop(w.local);
+    let again = Local::open(&w.db).unwrap();
+    assert_eq!(again.saved_draft().unwrap(), Some(saved));
+    again.save_draft(None).unwrap();
+    assert_eq!(again.saved_draft().unwrap(), None);
+}
+
+#[tokio::test]
 async fn a_send_that_never_left_is_retried_days_later_and_never_given_up() {
     let mut w = World::new();
     let id = w.queue("never left", 0);
@@ -554,4 +624,20 @@ async fn an_unsubscribe_refused_by_the_page_fails_and_one_without_trust_is_not_q
     strict.pass().await.unwrap();
     assert_eq!(strict.entry(entry).state, OutboxState::Failed);
     assert!(sink.requests().is_empty());
+    // The core itself put the erased message back in Junk with the failure,
+    // whether or not a window was there to hear of it, and told the server
+    // in the same pass: the erase, then the move back.
+    let applied: Vec<doormat_model::Action> =
+        strict.fake.applied.lock().unwrap().iter().filter(|(r, _)| r.as_str() == "j1").map(|(_, a)| a.clone()).collect();
+    assert_eq!(applied, [doormat_model::Action::Trash, doormat_model::Action::Junk]);
+}
+
+#[tokio::test]
+async fn an_unsubscribe_taken_back_is_back_in_junk_with_the_cancel_itself() {
+    let mut w = World::new();
+    let sink = common::sink(200);
+    let id = junk_with_unsubscribe(&mut w, &sink.url());
+    let entry = w.local.queue_unsubscribe(id, Duration::from_secs(10)).unwrap();
+    assert!(w.local.cancel_outgoing(entry).unwrap());
+    assert_eq!(w.local.message(id).unwrap().unwrap().summary.location, doormat_core::Location::Junk);
 }

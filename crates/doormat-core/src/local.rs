@@ -648,7 +648,33 @@ impl Local {
     /// an address to send to, or with over 25 MB of files. It does not put
     /// the replied letter away: the window does, as part of its take-back.
     pub fn queue_send(&self, draft: &Draft, delay: Duration) -> CoreResult<i64> {
-        crate::compose::queue_send(&self.outbox_dir, || self.store(), draft, delay)
+        self.queue_send_replacing(draft, delay, crate::api::Replaces::default())
+    }
+
+    /// Like [`queue_send`](Local::queue_send), for a draft that replaces
+    /// what the window kept: the failed or taken-back send it came back
+    /// from (`replaces.entry`, sent again) is let go, and the saved draft
+    /// (`replaces.saved_draft`) removed, in the transaction that queues it,
+    /// so there are never two copies that could go and a crash between
+    /// keeps the old draft rather than losing it. Refused with
+    /// [`crate::NOT_REPLACEABLE`] when that entry is itself queued, on its
+    /// way or sent.
+    pub fn queue_send_replacing(&self, draft: &Draft, delay: Duration, replaces: crate::api::Replaces) -> CoreResult<i64> {
+        crate::compose::queue_send(&self.outbox_dir, || self.store(), draft, delay, replaces)
+    }
+
+    /// Keeps the draft on the window's screen (`None`: there is none to
+    /// keep), replacing the one kept before, so it survives a quit or a
+    /// crash. One short write; the window calls it shortly after each
+    /// change and at quit. It goes when its send is queued
+    /// (`Replaces::saved_draft`) or when the window removes it.
+    pub fn save_draft(&self, saved: Option<&crate::api::SavedDraft>) -> CoreResult<()> {
+        crate::compose::save_draft(&mut self.store(), saved)
+    }
+
+    /// The draft the window saved, if one is kept.
+    pub fn saved_draft(&self) -> CoreResult<Option<crate::api::SavedDraft>> {
+        crate::compose::saved_draft(&self.store())
     }
 
     /// Erases junk message `id` now (queued for the server like any erase)

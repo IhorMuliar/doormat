@@ -345,6 +345,16 @@ pub struct Draft {
     pub files: Vec<String>,
 }
 
+/// The draft on the window's screen, kept by the core so it survives a
+/// quit or a crash.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct SavedDraft {
+    /// As typed; for a reply, `account` is the account that received it.
+    pub draft: Draft,
+    /// The unfinished send it came back from, if any (`UnfinishedDraft.id`).
+    pub entry: Option<i64>,
+}
+
 /// A send that did not go out, whose draft the window has not taken back.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct UnfinishedDraft {
@@ -605,6 +615,19 @@ fn address_of(addresses: &[(i64, String)], id: i64) -> String {
 /// The id of the account whose address is `address`, ignoring case.
 fn account_id_of(addresses: &[(i64, String)], address: &str) -> Option<i64> {
     addresses.iter().find(|(_, a)| a.eq_ignore_ascii_case(address.trim())).map(|(id, _)| *id)
+}
+
+fn draft_in(draft: Draft, addresses: &[(i64, String)]) -> doormat_core::Draft {
+    doormat_core::Draft {
+        reply_to: draft.reply_to,
+        from: draft.from,
+        from_is_arrival: draft.from_is_arrival,
+        account: draft.account.and_then(|a| account_id_of(addresses, &a)),
+        to: draft.to,
+        subject: draft.subject,
+        text: draft.text,
+        files: draft.files.into_iter().map(std::path::PathBuf::from).collect(),
+    }
 }
 
 fn draft_out(d: doormat_core::Draft, addresses: &[(i64, String)]) -> Draft {
@@ -935,22 +958,26 @@ impl MailCore {
 
     /// Queues `draft` to go out after `delay_seconds` (the take-back
     /// window; 10 if not a number) and returns its outbox id. Never sent
-    /// twice. `MailObserver.outgoing` reports how it ended.
+    /// twice. `MailObserver.outgoing` reports how it ended. The account it
+    /// goes through is decided here, from its From and (for a reply) the
+    /// account that received the message; `draft.account` is not used.
+    /// `replacing`: the unfinished send whose draft this is, sent again; it
+    /// is let go in the same transaction, and when that one is itself on
+    /// its way nothing is queued (`MailError.Invalid`). `saved_draft`: this
+    /// is the saved draft (`saveDraft`), which goes in the same transaction.
     /// Reads the draft's files and writes the outbox's folder: call it on
     /// the worker.
-    pub fn send(&self, draft: Draft, delay_seconds: f64) -> Result<i64, MailError> {
+    pub fn send(
+        &self,
+        draft: Draft,
+        delay_seconds: f64,
+        replacing: Option<i64>,
+        saved_draft: bool,
+    ) -> Result<i64, MailError> {
         let addresses = self.local.account_addresses()?;
-        let d = doormat_core::Draft {
-            reply_to: draft.reply_to,
-            from: draft.from,
-            from_is_arrival: draft.from_is_arrival,
-            account: draft.account.and_then(|a| account_id_of(&addresses, &a)),
-            to: draft.to,
-            subject: draft.subject,
-            text: draft.text,
-            files: draft.files.into_iter().map(std::path::PathBuf::from).collect(),
-        };
-        let id = self.local.queue_send(&d, delay(delay_seconds))?;
+        let d = draft_in(draft, &addresses);
+        let replaces = doormat_core::Replaces { entry: replacing, saved_draft };
+        let id = self.local.queue_send_replacing(&d, delay(delay_seconds), replaces)?;
         if let Some(running) = self.running() {
             running.flush_soon();
         }
@@ -968,10 +995,34 @@ impl MailCore {
         Ok(outbox)
     }
 
+    /// Keeps the draft on screen (`nil`: none), in place of the one kept
+    /// before, so a quit or a crash never loses it. One short write: call
+    /// it on the worker, shortly after each change and at quit.
+    pub fn save_draft(&self, saved: Option<SavedDraft>) -> Result<(), MailError> {
+        let addresses = self.local.account_addresses()?;
+        let saved = saved.map(|s| doormat_core::SavedDraft { draft: draft_in(s.draft, &addresses), entry: s.entry });
+        Ok(self.local.save_draft(saved.as_ref())?)
+    }
+
+    /// The draft the window saved, if one is kept.
+    pub fn saved_draft(&self) -> Result<Option<SavedDraft>, MailError> {
+        let addresses = self.local.account_addresses()?;
+        Ok(self
+            .local
+            .saved_draft()?
+            .map(|s| SavedDraft { draft: draft_out(s.draft, &addresses), entry: s.entry }))
+    }
+
     /// Takes back a queued send or unsubscribe: true when it will not go,
-    /// false when it is already on its way or done.
+    /// false when it is already on its way or done. An unsubscribe's
+    /// message is back in Junk when this returns true.
     pub fn cancel_outgoing(&self, id: i64) -> Result<bool, MailError> {
-        Ok(self.local.cancel_outgoing(id)?)
+        let cancelled = self.local.cancel_outgoing(id)?;
+        if cancelled && let Some(running) = self.running() {
+            // An unsubscribe's move back to Junk is a queued action.
+            running.flush_soon();
+        }
+        Ok(cancelled)
     }
 
     /// One message's row as it is now, or `nil` when the message is gone
