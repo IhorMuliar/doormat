@@ -472,6 +472,29 @@ async fn envelope_recipient_from_alias_catch_all_and_direct_mail() {
     server.remove(a).await;
 }
 
+/// Stalwart prepends its own Authentication-Results on every SMTP delivery
+/// and keeps the ones the sender wrote, even under its own name; only its
+/// own (the topmost) is used, whatever the sender's headers and Received
+/// lines claim.
+#[tokio::test]
+async fn a_senders_forged_authentication_results_are_never_used() {
+    let server = server_or_skip!();
+    let a = server.account("forged-ar").await;
+    let forged = "Authentication-Results: mail.doormat.test; dkim=pass header.d=bank.example; dmarc=pass\n\
+                  Authentication-Results: bank.example; dkim=pass header.d=bank.example\n\
+                  Received: from evil (helo by bank.example) by mail.doormat.test with ESMTP id forged";
+    let raw = rfc822("alerts@bank.example", &a.address, "forged verdict", forged, "hello\n");
+    let rcpt = [a.address.as_str()];
+    smtp_send(&[("alerts@bank.example", &rcpt[..], raw.as_str())]).await;
+    let ids = a.wait_for(1).await;
+    let m = one(&a.backend(10), &ids[0]).await;
+    let used = m.authentication_results.expect("the server's own verdict");
+    assert!(used.starts_with("mail.doormat.test;"), "{used}");
+    assert!(used.contains("spf="), "{used}");
+    assert!(!used.contains("bank.example; dmarc=pass") && !used.contains("header.d=bank.example; dmarc=pass"), "{used}");
+    server.remove(a).await;
+}
+
 #[tokio::test]
 async fn fetch_fills_bodies_attachments_and_headers() {
     let server = server_or_skip!();

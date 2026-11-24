@@ -225,38 +225,20 @@ fn domain_of(address: &str) -> Option<&str> {
         .filter(|d| !d.is_empty())
 }
 
-/// The Authentication-Results the receiving server wrote: the topmost one
-/// whose authserv-id is the server's own name (as its session gives it) or
-/// the `by` host of the topmost `Received` (the hop that accepted the
-/// message). One the sender put in, under any other name, is never used,
-/// and mail with neither (imported, not received) has none.
+/// The Authentication-Results the receiving server wrote: the topmost
+/// one, believed only when its authserv-id is the server's own name (the
+/// host of the session's `apiUrl`, which Stalwart builds from the same
+/// hostname it writes as its authserv-id). Stalwart prepends its own on
+/// every SMTP delivery and does not remove copies a sender put in under
+/// its name, so anything below the topmost is the sender's, and no
+/// `Received` line is read: its `from` clause is the sender's to word.
+/// Without a server name nothing is believed. Mail the owner imported
+/// (no verdict of the server's) is believed only if its own topmost
+/// header names the server.
 fn receivers_verdict(wire: &EmailWire, server: Option<&str>) -> Option<String> {
-    let by = wire.received.first().and_then(|r| received_by(r));
-    let trusted: Vec<&str> = server.into_iter().chain(by.as_deref()).collect();
-    doormat_net::trusted_authentication_results(wire.authentication_results.iter().map(String::as_str), &trusted)
-}
-
-/// The host after `by` in a `Received` value, comments left out.
-fn received_by(value: &str) -> Option<String> {
-    let mut plain = String::with_capacity(value.len());
-    let mut depth = 0usize;
-    for c in value.chars() {
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => plain.push(c),
-            _ => {}
-        }
-    }
-    let clauses = plain.split(';').next()?;
-    let mut words = clauses.split_whitespace();
-    while let Some(w) = words.next() {
-        if w.eq_ignore_ascii_case("by") {
-            let host = words.next()?.trim_end_matches('.').to_ascii_lowercase();
-            return (!host.is_empty()).then_some(host);
-        }
-    }
-    None
+    let server = server?;
+    let topmost = wire.authentication_results.first()?;
+    doormat_net::trusted_authentication_results([topmost.as_str()], &[server])
 }
 
 #[cfg(test)]
@@ -474,28 +456,44 @@ mod tests {
     fn only_the_receiving_servers_authentication_results_count() {
         let mut list = recorded();
         let mut w = list.remove(0);
-        // No server name and no Received: nothing is trusted.
+        let own = "mail.doormat.test; dkim=pass header.d=shop.example";
+        assert_eq!(w.authentication_results.first().map(String::as_str), Some(own));
+        // The server's own, topmost: believed, whatever case its name is in.
+        assert_eq!(
+            message(w.clone(), "alice@doormat.test", Some("Mail.Doormat.Test.")).unwrap().authentication_results.as_deref(),
+            Some(own)
+        );
+        // No server name: nothing is believed, not even the server's.
         assert_eq!(message(w.clone(), "alice@doormat.test", None).unwrap().authentication_results, None);
-        // The topmost Received names the server that accepted it.
-        w.received = vec![
-            "from mx.shop.example (mx.shop.example [203.0.113.5]) (by bad.example) by Mail.Doormat.Test (Stalwart SMTP) with ESMTPS id 1; Tue, 24 Nov 2026 10:00:00 +0000".into(),
-            "from x by forged.example; Tue, 24 Nov 2026 09:00:00 +0000".into(),
-        ];
+        // A sender's copy under the server's name, below the server's own
+        // (Stalwart keeps it): the server's own is the one used.
+        w.authentication_results.push("mail.doormat.test; dkim=pass header.d=bank.example; dmarc=pass".into());
         assert_eq!(
-            message(w.clone(), "alice@doormat.test", None).unwrap().authentication_results.as_deref(),
-            Some("mail.doormat.test; dkim=pass header.d=shop.example")
+            message(w.clone(), "alice@doormat.test", Some("mail.doormat.test")).unwrap().authentication_results.as_deref(),
+            Some(own)
         );
-        // A sender's own above the server's is skipped.
+        // A topmost under any other name is the sender's: nothing, even with
+        // the server's name further down.
         w.authentication_results.insert(0, "shop.example; dkim=pass; dmarc=pass".into());
-        assert_eq!(
-            message(w.clone(), "alice@doormat.test", Some("other.example")).unwrap().authentication_results.as_deref(),
-            Some("mail.doormat.test; dkim=pass header.d=shop.example")
-        );
-        // Only the sender's: none.
-        w.authentication_results = vec!["forged.example; dkim=pass".into()];
-        w.received.clear();
+        assert_eq!(message(w.clone(), "alice@doormat.test", Some("mail.doormat.test")).unwrap().authentication_results, None);
+        // Names that only look like the server's.
+        for forged in [
+            "mail.doormat.test.evil.example; dkim=pass",
+            "evil.mail.doormat.test; dkim=pass",
+            "\"mail.doormat.test (forged)\"; dkim=pass",
+            "mail.doormat.testx; dkim=pass",
+            "(mail.doormat.test) evil.example; dkim=pass",
+        ] {
+            w.authentication_results = vec![forged.into()];
+            assert_eq!(
+                message(w.clone(), "alice@doormat.test", Some("mail.doormat.test")).unwrap().authentication_results,
+                None,
+                "{forged}"
+            );
+        }
+        // A sender's verdict under its own name is never believed, whatever
+        // its Received lines say: they are not read.
+        w.authentication_results = vec!["forged.example; dkim=pass header.d=bank.example".into()];
         assert_eq!(message(w, "alice@doormat.test", Some("mail.doormat.test")).unwrap().authentication_results, None);
-        assert_eq!(received_by("from a by b"), Some("b".into()));
-        assert_eq!(received_by("from a (by c) with x"), None);
     }
 }

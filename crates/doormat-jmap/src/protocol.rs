@@ -223,9 +223,6 @@ pub(crate) const HDR_SPAM_SCORE: &str = "header:X-Spam-Score:asText:all";
 /// Every signature, topmost first, so the junk list can check which
 /// headers a passing signature covers.
 pub(crate) const HDR_DKIM_SIGNATURE: &str = "header:DKIM-Signature:asText:all";
-/// Every `Received`, topmost first: the topmost is the receiving server's,
-/// whose `by` host names the server whose Authentication-Results count.
-pub(crate) const HDR_RECEIVED: &str = "header:Received:asText:all";
 /// Stalwart writes `Delivered-To` with the envelope recipient on local delivery.
 pub(crate) const HDR_DELIVERED_TO: &str = "header:Delivered-To:asAddresses:all";
 
@@ -282,8 +279,6 @@ pub(crate) struct EmailWire {
     pub dkim_signatures: Vec<String>,
     #[serde(rename = "header:Delivered-To:asAddresses:all", default)]
     pub delivered_to: Vec<Option<Vec<AddressWire>>>,
-    #[serde(rename = "header:Received:asText:all", default)]
-    pub received: Vec<String>,
 }
 
 /// Every `Email` property [`EmailWire`] reads, in request form.
@@ -314,7 +309,6 @@ pub(crate) const EMAIL_PROPERTIES: &[&str] = &[
     HDR_SPAM_SCORE,
     HDR_DKIM_SIGNATURE,
     HDR_DELIVERED_TO,
-    HDR_RECEIVED,
 ];
 
 /// Body part properties: enough to describe an attachment without its bytes.
