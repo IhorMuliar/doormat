@@ -188,9 +188,12 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         }
     }
 
-    /// The width a cell gets: the column, less the inset style's margins.
+    /// The width a cell gets: the column's (the inset style's margins are
+    /// outside it: a 520-point table has a 488-point column and cells).
+    /// Measured at any other width, an opened letter's text was laid out
+    /// twice, once for the row's height and again for the cell.
     private var contentWidth: CGFloat {
-        max(100, (table.tableColumns.first?.width ?? 480) - 20)
+        max(100, table.tableColumns.first?.width ?? 488)
     }
 }
 

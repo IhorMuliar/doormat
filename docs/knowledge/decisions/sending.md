@@ -4,7 +4,7 @@ title: Mail goes through a delayed outbox built at queue time, sent at most once
 description: A send is built by doormat-mime when it is queued and kept beside the database, waits 10 s so it can be taken back, and is then sent by the sync side under rules that never send a message twice (Sending is committed before any request, an unclear outcome is resolved with find_sent by Message-ID before anything else, retries wait half the entry's age between 30 s and 5 min, a clear refusal fails it at once); a reply is from the address the mail was delivered to when the owner sends from it, else the first To or Cc address the owner sends from, to its Reply-To else From, with one "Re:" prefix; the sender choices are the accounts, the identities read daily and arrival addresses on the owner's domains, plus any name at a domain set with `doormat account domains`; JMAP uploads, imports into Sent with $seen and submits in one request, with the envelope from an identity at the same domain because Stalwart 0.16 checks only the envelope; Gmail posts the raw message to the upload address (multipart with threadId for a reply).
 tags: [sending, outbox, compose, reply, mime, jmap, stalwart, gmail, exactly-once, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T17:40:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T20:00:00+02:00" }
 sources:
   - id: spec
     resource: docs/spec.md
@@ -230,8 +230,10 @@ refused or failed send reopens the draft as it was; a reply whose letter
 leaves the screen moves to the new-mail sheet; a draft that comes back
 while another is open waits for it. Nothing written is lost to a hide, a
 sync or a banner click.[^window][^maccommit][^proto] Opening the composer costs
-13.2 ms of main-thread CPU for w (p95 21.3 ms, frame 38 ms) and 15.6 ms for
-R (p95 25.9 ms), over the 4 ms budget for key work.[^measured]
+3.6 ms of main-thread CPU for w, inside the 4 ms budget for key work, and
+5.1 ms for R, over it: R also opens the letter (3.1-3.8 ms on its own). They
+had cost 13.2 and 15.6 ms while the composer made a button for every From
+address on each open; see [the Mac window](/decisions/mac-window.md).[^measured]
 
 ## Checked end to end
 

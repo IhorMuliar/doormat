@@ -4,7 +4,7 @@ title: A pin is flagged mail out of the inbox, dated pins come down by themselve
 description: The board lists pins, which are messages flagged and out of the inbox (not in Junk or Trash), so pinning is SetFlagged(true) plus Dismiss in one transaction and taking down is SetFlagged(false) plus Dismiss, while mail flagged in the inbox stays on the mat; pins with an until date (doormat_text::find_until, English, Ukrainian and Russian, only a date the words say is an end, on or after the arrival day) are listed soonest first and the rest newest first; after every sync pass and at each new UTC day take_down_expired unflags the pins whose day ended since its last run, so a pin made after its day never comes down by itself; the window's BoardModel shows the two groups, "Junk again", and an opened pin's actions, each with a take-back.
 tags: [board, pins, flag, until, dates, store, sync, mac, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T17:40:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T20:00:00+02:00" }
 sources:
   - id: spec
     resource: docs/spec.md
@@ -146,10 +146,12 @@ showed on the board, and was flagged and out of the inbox on the server;
 taking it down took it off the board, unflagged it, and left it in Archive
 on the server.[^flow] The sync loop test takes down a pin whose day is over
 after a pass.[^looptest] On a copy of the owner's store (1,961 messages)
-the core reads the board in 0.14 ms; showing it by Tab costs 19.5 ms of
-main-thread CPU (p95 22.1 ms) with the frame 43 ms after the key, and going
-back to the mat by Tab 13.4 ms (p95 14.9 ms), both over the window's 4 ms
-budget for key work.[^measured]
+the core reads the board in 0.14 ms; showing it by Tab costs 3.3 ms of
+main-thread CPU and going back to the mat by Tab 1.4 ms, inside the
+window's 4 ms budget for key work. Both had cost 19.5 ms and 13.4 ms while
+the caption and action bar were SwiftUI and AppKit's AutoFill heuristic ran
+whenever the search field took the focus; see
+[the Mac window](/decisions/mac-window.md).[^measured]
 
 ## What this gives up
 

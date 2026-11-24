@@ -27,6 +27,7 @@ final class FindView: NSView {
     private let onlyFrom = RowCell.label(size: NSFont.smallSystemFontSize, color: .secondaryLabelColor)
     private let newest = RowCell.label(size: NSFont.smallSystemFontSize, color: .secondaryLabelColor)
     private let chipBox = NSStackView()
+    private var chipButtons: [ChipButton] = []
     private let scrollView = NSScrollView()
     private let table = ClickTable()
     private let empty = NSTextField(wrappingLabelWithString: "")
@@ -45,6 +46,7 @@ final class FindView: NSView {
         newest.stringValue = "newest first"
         chipBox.orientation = .horizontal
         chipBox.spacing = 6
+        chipBox.detachesHiddenViews = true
         let spacer = NSView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         header.orientation = .horizontal
@@ -185,17 +187,33 @@ final class FindView: NSView {
         guard chips != shownChips || sender != shownSender else { return }
         shownChips = chips
         shownSender = sender
-        for view in chipBox.arrangedSubviews { view.removeFromSuperview() }
-        for chip in chips {
-            let button = ChipButton(title: "\(chip.name) \(chip.count)", target: self, action: #selector(chipClicked(_:)))
-            button.email = chip.email
+        // The chips change with nearly every keystroke's answer: the buttons
+        // are kept and retitled (making and sizing new ones was most of a
+        // keystroke's main-thread work).
+        while chipButtons.count < chips.count {
+            let button = ChipButton(title: "", target: self, action: #selector(chipClicked(_:)))
             button.setButtonType(.pushOnPushOff)
             button.bezelStyle = .push
             button.controlSize = .small
             button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-            button.state = sender?.caseInsensitiveCompare(chip.email) == .orderedSame ? .on : .off
-            button.setAccessibilityLabel("Only from \(chip.name), \(chip.count)")
+            chipButtons.append(button)
             chipBox.addArrangedSubview(button)
+        }
+        for (i, button) in chipButtons.enumerated() {
+            guard i < chips.count else {
+                if !button.isHidden { button.isHidden = true }
+                continue
+            }
+            let chip = chips[i]
+            let title = "\(chip.name) \(chip.count)"
+            if button.title != title {
+                button.title = title
+                button.setAccessibilityLabel("Only from \(chip.name), \(chip.count)")
+            }
+            button.email = chip.email
+            let state: NSControl.StateValue = sender?.caseInsensitiveCompare(chip.email) == .orderedSame ? .on : .off
+            if button.state != state { button.state = state }
+            if button.isHidden { button.isHidden = false }
         }
     }
 

@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
         LaunchMarks.mark("willFinish")
         NSApp.setActivationPolicy(.prohibited)
+        Self.turnOffAutoFillHeuristics()
         center = options.systemIntegration
             ? SystemBannerCenter()
             : InMemoryBannerCenter(permission: options.fakePermission, answer: .allowed)
@@ -38,7 +39,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         LaunchMarks.mark("didFinish")
         NSApp.setActivationPolicy(.accessory)
-        NSApp.mainMenu = Self.mainMenu()
 
         // Order matters for launch time: the status item first (it is what
         // the owner sees), then the core starts reading the list on its
@@ -121,6 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.panel = panel
         self.status = status
         self.hotKey = hotKey
+        prepareAfterLaunch()
 
         if let mode = options.bench {
             let bench = Bench(mode: mode, model: model, panel: panel, hotKey: hotKey, measure: measure,
@@ -144,6 +145,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             stopped.signal()
         }
         _ = stopped.wait(timeout: .now() + 1.5)
+    }
+
+    /// A second after launching (the first list is on the panel by then and
+    /// the main thread idle), once: the hidden main menu, and what the panel
+    /// would otherwise make on first use. Setting the main menu makes AppKit
+    /// add its text-input items to the Edit menu, which loads the Writing
+    /// Tools framework: some 15 ms that were part of launch. The menu is
+    /// only for ⌘C, ⌘A and ⌘Q, which nobody presses within that second.
+    private func prepareAfterLaunch() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            MainActor.assumeIsolated {
+                NSApp.mainMenu = Self.mainMenu()
+                self?.panel?.prepareForFirstUse()
+            }
+        }
     }
 
     /// Prints the launch time once the first list is on the panel.
@@ -170,6 +186,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         text.split(separator: " ", omittingEmptySubsequences: false)
             .map { $0.contains("@") ? "<address>" : String($0) }
             .joined(separator: " ")
+    }
+
+    /// AppKit's AutoFill heuristic runs on every text field or text view
+    /// that takes the focus: it walks the window's key-view loop (through
+    /// every SwiftUI hosting view) looking for a login form, and while the
+    /// system holds a one-time code delivered by Messages or Mail it also
+    /// builds a suggestion window. In the panel that cost 1-5 ms each time
+    /// the search field or a composer field took the focus (Tab to the
+    /// board, w, R). None of the panel's fields is a login form or a code
+    /// field, so the heuristic is turned off for this process, in the
+    /// in-memory registration domain (nothing is written to the owner's
+    /// preferences; a value they set themselves still wins). AppKit reads
+    /// the `NSAutoFillHeuristicsEnabled` default (checked on macOS 26: with
+    /// it off the heuristic returns before looking at anything).
+    private static func turnOffAutoFillHeuristics() {
+        UserDefaults.standard.register(defaults: ["NSAutoFillHeuristicsEnabled": false])
     }
 
     /// Never shown (the app is an agent), but key equivalents are looked up

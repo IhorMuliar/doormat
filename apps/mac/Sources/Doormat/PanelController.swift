@@ -67,6 +67,11 @@ final class PanelController: NSObject, NSWindowDelegate {
 
     var isShown: Bool { panel.isVisible }
 
+    /// After launch, on idle: views made on first use otherwise.
+    func prepareForFirstUse() {
+        host.prepareForFirstUse()
+    }
+
     /// The hotkey: show when hidden, hide when shown.
     func toggleFromHotKey(eventTime: CFTimeInterval) {
         if isShown { hide() } else { show(eventTime: eventTime) }

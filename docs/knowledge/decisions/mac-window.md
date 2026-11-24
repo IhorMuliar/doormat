@@ -1,10 +1,10 @@
 ---
 type: Decision
 title: The Mac window is a non-activating panel with a Carbon hotkey, an AppKit list driven by the model, and small SwiftUI parts, on the real core through an adapter
-description: Doormat's window is one NSPanel created at launch with .nonactivatingPanel in its init style mask and shown with makeKeyAndOrderFront without activating the app, toggled by a Carbon RegisterEventHotKey shortcut (default ⌃⌥M, no permission needed) and an NSStatusItem; the list is a view-based NSTableView driven straight from an @Observable model, with the caption, action bar, toast and empty state as separate small SwiftUI hosting views, because the same list in SwiftUI cost 4-6 ms of CPU per selection move and 10 ms per opened letter; the open letter is a TextKit 2 NSTextView, because TextKit 1 held about 60 MB of graphics memory after opening a tall letter; the Rust core is reached through a CoreBridge adapter that opens the store on the worker queue and turns every error into a sentence, a notification opens the same panel on one letter alone, which hides again after its action; typing into its fields activates the app only when the owner starts typing; on a copy of the owner's 1,961-message store the app launches in about 150 ms, idles at 23 MB and 0% CPU with the sync loop running, and is a 10.4 MiB ad-hoc-signed bundle, over its 10 MB budget, as are showing the board by Tab and opening the composer.
+description: Doormat's window is one NSPanel created at launch with .nonactivatingPanel in its init style mask and shown with makeKeyAndOrderFront without activating the app, toggled by a Carbon RegisterEventHotKey shortcut (default ⌃⌥M, no permission needed) and an NSStatusItem; the list is a view-based NSTableView driven straight from an @Observable model, the caption and action bar are AppKit views laid out by hand because they change with every switch of part, and only the toast and empty state are SwiftUI hosting views, made after launch; the open letter is a TextKit 2 NSTextView, because TextKit 1 held about 60 MB of graphics memory after opening a tall letter; AppKit's AutoFill heuristic is turned off for the process; the Rust core is reached through a CoreBridge adapter that opens the store on the worker queue and turns every error into a sentence, a notification opens the same panel on one letter alone, which hides again after its action; typing into its fields activates the app only when the owner starts typing; on a copy of the owner's 1,961-message store the app launches in 120 ms, idles at 18 MB and 0% CPU with the sync loop running, shows the board in 3.3 ms and opens new mail in 3.6 ms of key work, and is a 9.2 MiB ad-hoc-signed bundle; only R (5.1 ms, a letter opened with a composer under it) is over the 4 ms budget for key work.
 tags: [mac, appkit, swiftui, nspanel, hotkey, carbon, nstableview, swiftpm, measurement, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T17:40:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T20:00:00+02:00" }
 sources:
   - id: brief
     resource: "Owner's brief for the Mac window, 2026-11-23: menu-bar panel, global hotkey, the prototype's catch-up list, instant actions, measure everything; and the owner's note during testing that test runs must not take key focus or swallow their keys"
@@ -48,6 +48,14 @@ sources:
     resource: "Measurements on 2026-11-23 on the owner's Apple M4, macOS 26.7.2, 60 Hz display, release build, while the owner was using the Mac: apps/mac/measure.sh on the fake core and with --store on a migrated copy of the owner's store (948 messages, its account pointed at a closed port, passwords from the development keychain), plus one 20-show burst with key focus"
   - id: measured2
     resource: "Measurements on 2026-11-24 on the owner's Apple M4, macOS 26, 60 Hz display, release test build (DoormatTest.app), while the owner was using the Mac: apps/mac/measure.sh --store on a copy of the owner's store (1,961 messages in 5 accounts, one JMAP and four Gmail, every account pointed at a closed port, passwords from the development keychain, migrated to schema 10 and reconverted with converter 4 beforehand), medians with p95"
+  - id: measured3
+    resource: "Measurements on 2026-11-24 evening on the owner's Apple M4 (4 performance and 6 efficiency cores), macOS 26.7.2, release test build, while the owner was using the Mac (load average about 4): apps/mac/measure.sh --store on the same 1,961-message copy, three runs, medians; profiles from Instruments' Time Profiler (xctrace) attached to --bench=parts runs, symbolicated from the unstripped binary, and in-app CPU split per model observer; launch steps from LaunchMarks"
+  - id: autofill
+    resource: "AppKit on macOS 26.7.2, disassembled with lldb: -[NSAutoFillHeuristicController _showPasswordAutoFillIfNecessaryForView:withCompletionHandler:] and its block read the NSAutoFillHeuristicsEnabled app default (_NSGetBoolAppConfig) and return at once when it is NO; checked with a breakpoint on -[NSView previousValidKeyView] in a test program (11 calls with the heuristic on, 0 with the default registered NO)"
+    title: AppKit's AutoFill heuristic and the default that turns it off
+  - id: size
+    resource: "Linker map of the app (swift build -Xlinker -map), symbol sizes from nm, and rustc's invocation from cargo build -v (no -C lto for a crate built as both staticlib and lib); sizes of build/DoormatTest.app on 2026-11-24; core speed before and after from `doormat bench --runs 5` on copies of the store, three alternating rounds"
+    title: What the bundle is made of, and the build changes that cut it
   - id: typing
     resource: /decisions/text-input-in-panel.md
     title: The panel makes Doormat the active app only when the owner starts typing in a field
@@ -72,7 +80,8 @@ sources:
 | Status item | `NSStatusItem` titled "Mail 3 + 2 junk"; a sync problem adds a warning symbol and a tooltip. Its title follows the model 30 ms later, coalesced, off the key press's path. Right-click: Check for Mail Now, Open at Login (the login item's live state), Quit |
 | List | A view-based `NSTableView` (inset style, native selection, reused cells laid out by hand) driven straight from the model: each change is applied as the smallest table change (select one, remove one, insert the letter row) in the same run-loop pass, through `withObservationTracking` and a run-loop block |
 | Open letter | A row under the selected one holding a read-only TextKit 2 `NSTextView` (system selection and copy, links that open http, https and mailto only, text checking off). Opening an unseen mat letter marks it seen; junk is marked seen only by ⌫ |
-| SwiftUI | The caption, the action bar, the toast and the empty state, each its own `NSHostingView` that reads only what it draws, laid out by an AppKit container with Auto Layout |
+| SwiftUI and AppKit parts | The toast and the empty state are SwiftUI, each its own `NSHostingView` that reads only what it draws; they and the two composers are made a second after launch (or when first needed, if sooner). The caption (`CaptionView`) and the action bar (`ActionBarView`, one kept button per distinct action, made then too) are AppKit laid out by hand, because they change with every switch of part. An AppKit container lays the parts out with Auto Layout |
+| Text fields | AppKit's AutoFill heuristic is off for the process (`NSAutoFillHeuristicsEnabled` = NO in the in-memory registration domain, at launch): no field in the panel is a login form or a code field[^autofill] |
 | Model | `CatchUpModel` in the `DoormatKit` library (no AppKit): rows, selection by message id, open row, counts, and the panel's shared toast (`Toaster`) and take-back stack of 10 (`TakeBack`), which every part of the panel pushes to; `PanelModel` routes keys between the list and the other parts. Every action changes the screen first, then queues the core call on one serial user-initiated queue; a reload reads rows and counts as one snapshot (`catchUpSnapshot`), and one read before a later local change is discarded and asked again. Take back reverses every action, including a junk rescue and a junk erase (the core's `junk` action), puts the row back with its seen state, and its core call runs only if the action it undoes went through; a refused take-back goes back on the stack, and a new action pushes the oldest entry out only once it has gone through |
 | Selection moved by a sync | When a reload changes which letter is selected (the selected one was removed, or mail arrived in an empty list), ⌫, ⇧⌫ and i do nothing for 400 ms and until the table has shown the new selection; moving or clicking ends the wait at once. Every delete is a deliberate look at that row |
 | Core boundary | The `MailCore` protocol (its own file; `MailAction` gained `junk`; `MailRow.code`, `row(id:)` and an arrivals callback on `start` serve notifications; the board, all junk, search pages, files with fetching and the cache, reply drafts, sender choices, the delayed outbox and unsubscribing mirror the FFI one to one, with `start`'s file and outbox callbacks). The real core is the default: `CoreBridge.CoreAdapter` over the UniFFI bindings, on `~/Library/Application Support/Doormat/doormat.db` (`DOORMAT_DB` overrides; `DOORMAT_KEYCHAIN` names a keychain file instead of the login keychain; `DOORMAT_SYNC_INTERVAL` the seconds between passes, 60 by default). The adapter gives the core the app's caches folder right after the store opens, before `start`: `~/Library/Caches/Doormat` for the owner's build, `~/Library/Caches/<bundle id>` for any other, `DOORMAT_CACHES` overriding; a folder the core refuses leaves its default (see [search and files](/decisions/search-and-files.md)). `--fake-core` runs the in-memory fake with invented mail, which can bring new mail on a timer through the arrivals callback[^ffi] |
@@ -81,7 +90,7 @@ sources:
 | Core errors | The adapter turns every error into a sentence (`CoreError`), and nothing traps. A list that cannot be read the first time is said in place of the list; once a list was shown, a failed read leaves it on screen and the caption says why. An action the core refuses comes back on screen (the list is read again), loses its take-back entry, and the toast says "Not done: …". A store that cannot be opened fails every call with the reason. A Rust panic aborts the process (the core is built with panic=abort) and cannot be caught |
 | First run | With no account the core's sync state reads "No account yet"; the list then shows the `doormat account add` command, and the window picks the account up at the next pass (at most a minute) or at once when the panel is opened |
 | Passes asked for | Each time the panel is shown, after `NSWorkspace.didWakeNotification`, and from Check for Mail Now, the model asks the core for a pass on its worker queue (`checkNow`); a pass also reconnects the core's push streams, which a wake on the same network may not otherwise trigger |
-| Build | A SwiftPM package (`DoormatKit`, `CoreBridge`, the `Doormat` executable, two test targets) depending on the generated local package `Generated/DoormatCore`; `build-app.sh` runs `build-core.sh` first, then wraps the release executable into `build/Doormat.app` with an `Info.plist`, strips it and signs it ad hoc. `build-app.sh --test` makes `build/DoormatTest.app` (bundle `local.doormat.test`) instead, which never uses the system's notification centre or login item, the owner's hotkey or the default store; `measure.sh` and `test-flow.sh` run it. No Xcode project |
+| Build | A SwiftPM package (`DoormatKit`, `CoreBridge`, the `Doormat` executable, two test targets) depending on the generated local package `Generated/DoormatCore`; `build-core.sh` builds the core as a static library alone (`cargo rustc --crate-type staticlib`) so the release profile's fat LTO applies, with the bundled SQLite trimmed by `.cargo/config.toml`; `build-app.sh` runs `build-core.sh` first, then wraps the release executable into `build/Doormat.app` with an `Info.plist`, strips it and signs it ad hoc. `build-app.sh --test` makes `build/DoormatTest.app` (bundle `local.doormat.test`) instead, which never uses the system's notification centre or login item, the owner's hotkey or the default store; `measure.sh` and `test-flow.sh` run it. No Xcode project |
 
 ## Why
 
@@ -110,9 +119,14 @@ sources:
   and 1.5 ms (400 rows), and an open to 3-4 ms.[^measured] A table also
   reuses cells, which is why the board and search results use the same kind
   of table.[^parts]
-- **SwiftUI where it is cheap.** The caption, action bar, toast and empty
-  state change rarely, and each redraws alone; they keep the contents in
-  SwiftUI as the stack decision intends.[^stack]
+- **SwiftUI only where it is cheap.** The toast and the empty state change
+  rarely and each redraws alone, so they stay SwiftUI as the stack decision
+  intends.[^stack] The caption and the action bar were SwiftUI too, until
+  measuring showed they change with every switch of part: Tab to the board
+  and back, w, R, a search starting. There a hosting view rebuilt its
+  `ForEach` of buttons, re-laid out its stacks, re-resolved its text and
+  rebuilt the key-view proxies of its buttons, about 10 ms of main-thread
+  time per Tab (8.5 ms the action bar, 1.5 ms the caption).[^measured3]
 - **TextKit 2 for the letter.** With TextKit 1, opening a letter taller
   than about the list's height made AppKit hold 55-60 MB of graphics memory
   ("owned unmapped (graphics)" in `vmmap`) for a second or two, then settle
@@ -121,7 +135,7 @@ sources:
   no part. TextKit 2 costs about 5 ms more CPU per opened letter.[^measured]
 - **The adapter in its own module.** Both modules name their types alike,
   so the adapter qualifies everything, and keeping it out of `DoormatKit`
-  keeps the model's tests free of the 54 MB static library. It opens the
+  keeps the model's tests free of the core's static library. It opens the
   store on first use, which is the model's first call on its worker queue,
   so opening and a schema migration never run on the main thread.[^code]
 - **Model in its own library, core calls on one serial queue.** The list
@@ -175,65 +189,109 @@ included. `cpu` is main-thread CPU from the handler to the commit; `frame`
 is the refresh after the first one following the commit, the latest the
 change can reach the screen. "Real" is the release test build on the core
 over a copy of the owner's store with 1,961 messages in 5 accounts (one
-JMAP, four Gmail), measured on 2026-11-24; "fake" is the in-memory fake
-core, measured on 2026-11-23.[^bench][^measured2][^measured]
+JMAP, four Gmail), three runs of `measure.sh` on 2026-11-24 (the median of
+the three medians); "fake" is the in-memory fake core, measured on
+2026-11-23 before the changes below.[^bench][^measured3][^measured]
 
 | What | Real core, 1,961 messages | Fake core (14 / 400 rows) |
 |---|---|---|
-| Launch to first list applied | about 150 ms, median of 10 (141.5-166.5 ms after the first; the first after a build 196 ms; one outlier 257 ms) | 128 ms, median of 9 |
-| Hotkey to panel, not key: cpu / window server reports visible (median, p95) | 0.58 ms / 30.4 ms, 38.2 ms | 1.5 ms / 22 ms, 32 ms |
+| Launch to first list applied | 120 ms (medians of 10 launches: 120.1, 118.1, 122.4 ms) | 128 ms, median of 9 |
+| Hotkey to panel, not key: cpu / window server reports visible (median, p95) | 0.56 ms / 31 ms, 38 ms | 1.5 ms / 22 ms, 32 ms |
 | Hotkey to panel with key focus (20 shows): cpu / visible | — | 5.3 ms / 34 ms (p95 40 ms) |
-| j/k cpu, median (p95) | 1.87 ms (5.06) | 1.0 / 1.2 ms (1.9 / 2.7) |
-| ⌫ put away cpu, median (p95) | 1.41 ms (5.94) | 3.7 / 5.0 ms (25 / 13) |
-| Z take back cpu, median | 2.39 ms | — |
-| Enter open/close cpu, median (p95) | 4.83 ms (15.5) | 2.2 / 2.5 ms (5.8 / 8.1) |
-| Key to the frame showing it, median | about 27 ms | 26-33 ms |
-| Search, per keystroke, the core alone through the adapter (65 keystrokes over 9 typed words) | 0.84 ms (2.92), max 6.86 ms; Files mode 0.13 ms (0.98) | — |
-| Search, per keystroke, main-thread work (the keystroke's pass plus the answer's) | 3.34 ms (11.84): keystroke 0.32 ms (8.72), answer 2.99 ms (4.77); keystroke to the frame showing it 27.6 ms (37.1) | — |
-| Board: read by the core / shown by Tab, cpu and frame / back to the mat by Tab, cpu | 0.14 ms / 19.5 ms (22.1), 43 ms / 13.4 ms (14.9) | — |
-| Composer opened: w (new mail) cpu and frame / R (reply under the letter) cpu | 13.2 ms (21.3), 38 ms / 15.6 ms (25.9) | — |
-| Footprint: idle / panel shown / letter open / hidden again | 23.1 / 24.2 / 24.7 / 24.8 MB | 17.1 / 17.6 / 18.1 / 18.2 MB (with notifications) |
-| Hidden 30 s with the sync loop running | 0.0% CPU, 1 idle wakeup, CPU time 0.27 s to 0.28 s | 0.0%, 2 wakeups (with notifications) |
-| Bundle | 10.4 MiB (10,620 KiB on disk; executable 10,865,552 bytes) | same app |
+| j/k cpu, median (p95) | 1.55 ms (4.2-5.0) | 1.0 / 1.2 ms (1.9 / 2.7) |
+| ⌫ put away cpu, median (p95) | 1.36 ms (2.8-3.1) | 3.7 / 5.0 ms (25 / 13) |
+| Z take back cpu, median | 2.09 ms | — |
+| Enter open/close cpu, median (p95) | 3.73 ms (8.3-9.5) | 2.2 / 2.5 ms (5.8 / 8.1) |
+| Key to the frame showing it, median | 26-29 ms | 26-33 ms |
+| Search, per keystroke, the core alone through the adapter (65 keystrokes over 9 typed words) | 0.84 ms (p95 3.8-5.6) | — |
+| Search, per keystroke, main-thread work (the keystroke's pass plus the answer's) | 0.59 ms (p95 4.0-6.0): keystroke 0.44 ms, answer 0.17 ms | — |
+| Board shown by Tab / back to the mat by Tab, cpu | 3.30 ms (p95 3.6-10.1) / 1.36 ms | — |
+| Composer opened: w (new mail) / R (reply under the letter), cpu | 3.56 ms (p95 4.0-13.4) / 5.13 ms (p95 11.5-13.9) | — |
+| Footprint: idle / letter open / hidden again | 18.1 / 19.2 / 19.4 MB (one run 21.0 / 22.2 / 22.3) | 17.1 / 18.1 / 18.2 MB (with notifications) |
+| Hidden 30 s with the sync loop running | 0.0% CPU, 0-2 idle wakeups | 0.0%, 2 wakeups (with notifications) |
+| Bundle | 9.2 MiB (9,396 KiB on disk; executable 9,613,104 bytes) | same app |
 
 About 45 ms of launch is AppKit before `applicationWillFinishLaunching`.
 Opening a real letter costs more than a fake one because it is longer and
-has links, drawn by TextKit 2. The list-only build of the window, before
-the board, search, writing and unsubscribe, was an 8.1 MB bundle.[^measured]
-Details of the search, board and composer numbers are in
-[search and files](/decisions/search-and-files.md),
+has links, drawn by TextKit 2. Details of the search, board and composer
+numbers are in [search and files](/decisions/search-and-files.md),
 [the board](/decisions/board.md) and [sending](/decisions/sending.md).
+
+The spread between runs is wide, and most of it is the machine, not the
+app: profiles put the app's main thread on the efficiency cores for much of
+the time (it is never the frontmost app), where the same work takes two to
+three times as long, so one board show measures 1 ms in a quiet run and
+3.3 ms in a busy one, with single samples near 9 ms.[^measured3]
+
+## Speed and size: what was over and why
+
+On 2026-11-24 showing the board (19.5 ms), opening the composer (13.2 ms
+for w, 15.6 ms for R), the search keystroke's p95 (11.8 ms), launch (about
+150 ms) and the bundle (10.4 MiB) were over or at their budgets.[^measured2] Each cause
+below was found in a Time Profiler trace of the parts bench or the launch,
+and each fix was measured on its own.[^measured3]
+
+| Cause | Fix | Effect |
+|---|---|---|
+| AppKit's AutoFill heuristic ran each time a field took the focus (the search field on the board, To on w, the text on R): it walks the window's key-view loop through every SwiftUI hosting view looking for a login form, and while the system holds a one-time code from Messages or Mail it also builds a suggestion window. It came and went with the owner's codes, which is why earlier numbers swung so much | `NSAutoFillHeuristicsEnabled` registered NO at launch (registration domain only; the owner's own setting still wins)[^autofill] | 1.2 ms per focus without a code waiting, about 3.4-5 ms with one |
+| The action bar was SwiftUI and changes on every switch of part: a new `ForEach` of buttons, stack layout and key-view proxies each time | AppKit `ActionBarView`: one button per distinct action, made once, sized once from its cell, only hidden, shown and moved after | about 8 ms per Tab |
+| The caption was SwiftUI and changes on every switch of part | AppKit `CaptionView`, laid out by hand | about 1.5 ms per Tab |
+| The composer made an `NSButton` (sized to fit) for every From address of every account on each opened draft, in both forms, the hidden one too | Buttons only for the form on screen and only once the picker opens, kept and retitled | 10-20 ms per R or w |
+| Laying out the composer measured its buttons' titles each time (an `NSButton`'s size goes through SwiftUI on macOS 26) | Widths kept per title | 1.3 ms per R |
+| The composer's text view was TextKit 2, which re-estimated the empty text's height on every layout | TextKit 1 for the draft (short text in a scroll view); the letter stays TextKit 2 | 0.7 ms per R |
+| An open letter's height was measured at the column width minus 20 points, but its cell is as wide as the column (488 points), so the text was laid out twice and the row sized for the wrong width | Measured at the column's width | one text layout less per opened letter |
+| Search made a new `NSButton` for every "Only from" chip with every answer | Chips kept and retitled | about 2.5 ms per answer (answer 3.0 to 0.17 ms) |
+| Launch built the two SwiftUI hosting views (the first starts SwiftUI, 11 ms) and both composers (7 ms), and setting the hidden main menu loaded the Writing Tools framework for the Edit menu's text items | Made a second after launch, on idle, with the action bar's buttons; any of them needed sooner is made then | launch 141-150 to 118-122 ms; idle footprint 18 MB |
+| Cargo leaves LTO off for a crate built as both `staticlib` and `lib`, so the release profile's thin LTO never reached the Mac library (64.6 MB `.a`) | `build-core.sh` builds the static library alone (`cargo rustc --crate-type staticlib`), with fat LTO | 18.2 MB `.a`; the app 0.9 MB smaller than with thin LTO, the core as fast (`doormat bench`: search, list, put away and cold start within run-to-run noise)[^size] |
+| The bundled SQLite carried FTS3 and its tokenizers, R*Tree, STAT4, SOUNDEX, JSON, column metadata and loadable extensions, none of which Doormat uses | `LIBSQLITE3_FLAGS` in `.cargo/config.toml` for every build; FTS5 and the dbstat table stay | 0.37 MB[^size] |
+
+What was not changed: the strip setting (`strip -x`; a full strip would
+save another 0.5 MB but leave crash reports without the remaining symbol
+names, and the bundle is inside its budget), `panic = "abort"` and
+`codegen-units = 1` (already set), and the per-crate optimisation level.
+
+R stays over the 4 ms budget: it opens the letter and puts the composer
+under it in one key press. In the same runs a plain open of the same letter
+(Enter) costs 3.1-3.8 ms, so the composer row adds about 1-1.5 ms, most of
+it AppKit inserting two rows: making their row views, recomputing the
+key-view loop of each (which lays out the row's whole subtree, the letter's
+TextKit 2 text and the composer's 17 controls) and attaching the composer's
+views to the window. Opening a letter has its own 10 ms budget, which R is
+far inside; cutting more would mean a cheaper letter view than TextKit 2,
+which the graphics-memory finding above rules out.[^measured3]
 
 ## Budgets
 
 | What | Budget | Holds on the 1,961-message store |
 |---|---|---|
-| Main-thread work per key press except opening a letter | median under 4 ms, p95 under 8.3 ms | yes for the list's keys and the search keystroke's median; **no** for showing the board by Tab (19.5 ms) and back (13.4 ms), opening the composer (13.2 ms for w, 15.6 ms for R) and the search keystroke's p95 (11.84 ms) |
-| Search per keystroke in the core | 20 ms | yes, 0.84 ms (p95 2.92) |
+| Main-thread work per key press except opening a letter | median under 4 ms, p95 under 8.3 ms | yes for the list's keys, the search keystroke, the board (3.3 ms) and back (1.4 ms) and w (3.6 ms), all three runs; **no** for R (5.1 ms, a letter opened with it). The p95 of the board, w and R is over 8.3 ms in some runs, from samples on the efficiency cores |
+| Search per keystroke in the core | 20 ms | yes, 0.84 ms |
 | Opening a letter | median under 10 ms, p95 under 25 ms | yes |
-| Key press to the frame showing it | two refreshes of the display | yes, except the board shown by Tab (43 ms) and new mail opened by w (38 ms) |
+| Key press to the frame showing it | two refreshes of the display | yes |
 | Hotkey to panel on screen (window server) | under 50 ms at p95 | yes |
-| Launch to ready, warm | 150 ms | at the budget, about 150 ms |
-| Footprint, idle and with a letter open | 25 MB and 30 MB | yes, 23.1 MB and 24.7 MB |
+| Launch to ready, warm | 150 ms | yes, 120 ms |
+| Footprint, idle and with a letter open | 25 MB and 30 MB | yes, 18 MB and 19 MB |
 | Hidden and idle, sync loop running | 0% CPU and no timer of the app's own | yes |
-| Bundle with the core | 10 MB | **no**, 10.4 MiB |
+| Bundle with the core | 10 MB | yes, 9.2 MiB (9.6 MB) |
 
 ## What this gives up, and what is open
 
-- Two UI toolkits in one panel: the list's look is AppKit's and the parts
-  around it SwiftUI's, kept consistent by using only system fonts and
-  colours.
+- Two UI toolkits in one panel: the list, caption and action bar are
+  AppKit, the toast and empty state SwiftUI, kept consistent by using only
+  system fonts and colours. The AppKit action bar's buttons are a few
+  points wider than SwiftUI's were.
 - Taking key focus costs about 5 ms of the app's time per show (the window
   server's focus hand-over and the key-state redraw), against 1-1.5 ms to
   show without it; showing is only instant-looking because nothing is built.
 - TextKit 2 makes opening a letter several milliseconds dearer than
   TextKit 1, in exchange for not holding 60 MB of graphics memory.
+- No AutoFill in the panel's fields: no one-time code or contact
+  suggestions in the search field or the composer.[^autofill]
 - Typing into the panel's fields makes Doormat the active app, from the
   first typed key until the panel hides, because a non-activating panel
   has no text input context while its app is not frontmost; see
   [text input in the panel](/decisions/text-input-in-panel.md).[^ghostty][^typing]
-- Showing the board, opening the composer and the bundle size are over
-  their budgets on the owner's store.
+- R (reply under the letter) is over the 4 ms budget for key work.
 
 [^brief]: Owner's brief for the Mac window, 2026-11-23
 [^proto]: The interaction prototype; its list view is the behaviour implemented
@@ -250,5 +308,8 @@ Details of the search, board and composer numbers are in
 [^carbon]: The Carbon hot-key API as declared in the SDK
 [^measured]: Measurements on 2026-11-23 on the owner's Apple M4, macOS 26.7.2, 60 Hz display
 [^measured2]: Measurements on 2026-11-24 on the owner's Apple M4, macOS 26, 60 Hz display, release test build, copy of the owner's store with 1,961 messages
+[^measured3]: Measurements on 2026-11-24 evening, three runs of measure.sh on the same copy, with Time Profiler traces and in-app CPU splits
+[^autofill]: AppKit's AutoFill heuristic and the default that turns it off
+[^size]: What the bundle is made of, and the build changes that cut it
 [^typing]: The panel makes Doormat the active app only when the owner starts typing in a field
 [^parts]: The board, search and files, sending, and junk and unsubscribe
