@@ -462,7 +462,8 @@ pub trait MailObserver: Send + Sync {
     /// could not be (`error`, a sentence). Once per request.
     fn file_ready(&self, attachment_id: i64, path: Option<String>, error: Option<String>);
     /// A queued send or unsubscribe (the id `send` or `unsubscribe`
-    /// returned) was sent, failed for good, or was cancelled.
+    /// returned) was sent or failed for good. A cancelled one is not
+    /// reported: `cancelOutgoing` already said so when it returned true.
     fn outgoing(&self, id: i64, state: OutgoingState);
 }
 

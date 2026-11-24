@@ -4,7 +4,7 @@ title: The local store is one SQLite file with a contentless-delete FTS5 index, 
 description: Headers and readable text of every account live in one SQLite file; search is a contentless-delete FTS5 index with prefix='1 2 3' and a diacritic-folding unicode61 tokenizer, results are ordered by received_at through a narrow (id, received_at) index rather than time-keyed rowids, default pragmas are kept, and queued local actions are re-applied over every sync upsert - each choice measured on a synthetic corpus of up to 250,000 messages.
 tags: [store, search, sqlite, fts5, benchmark, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T11:20:39Z" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T17:40:00+02:00" }
 sources:
   - id: cdel
     resource: https://sqlite.org/fts5.html#contentless_delete_tables
@@ -24,6 +24,12 @@ sources:
   - id: probe
     resource: "Probes run against bundled SQLite 3.54.1 while building crates/doormat-store, 2026-11-23"
     title: Tokenizer and table-option probes
+  - id: schema
+    resource: crates/doormat-store/src/schema.rs (versions 9 and 10)
+    title: Store schema migrations
+  - id: options
+    resource: crates/doormat-store/src/query.rs (SearchOptions, Store::search_with, Store::search_files_with) and crates/doormat-cli/src/main.rs (search --trash --from)
+    title: Search options and the CLI's search flags
 ---
 
 # The local store is one SQLite file with a contentless-delete FTS5 index, 1-3 letter prefix indexes and newest-first by date
@@ -41,7 +47,7 @@ with the accounts interleaved, as a first sync does.
 
 | Part | Choice |
 |---|---|
-| Files | One SQLite file for all accounts, WAL, `synchronous=NORMAL`, `foreign_keys=ON`, versioned by `PRAGMA user_version` |
+| Files | One SQLite file for all accounts, WAL, `synchronous=NORMAL`, `foreign_keys=ON`, versioned by `PRAGMA user_version`, now schema version 10. Version 9 adds each message's until date, junk reason line and unsubscribe link, the spam score and DKIM signatures in its details, and the `outbox` table; version 10 adds the `messages_search` and `message_details_delivered` indexes. Each step only adds[^schema] |
 | List rows | `messages`: only what a row shows (sender, subject, 200-character preview, markers, list role) |
 | Opened message | `message_details`: headers, readable text, HTML only when the caller passes it |
 | Search | `message_fts` over subject, sender, recipients (including delivered-to), text and file names; `attachment_fts` over file name, sender and subject for Files mode, inline images excluded |
@@ -87,7 +93,11 @@ already about 10 ms p95.
 ## Newest first: plain ids, sort by date, narrow index
 
 Lists and search order by `(received_at, id)` and page with keyset
-positions. Search orders its matches through `messages_time(id, received_at)`.
+positions. Search orders its matches through a narrow index:
+`messages_time(id, received_at)` when this was measured, and since schema
+version 10 `messages_search(id, received_at, role, sender_email)`, which
+also answers the Trash and sender filters without reading message
+rows.[^schema]
 At 250,000 messages, ordering through that index took 14.1 ms p50 for a
 common 3-letter prefix; ordering through the full message rows took
 29.6 ms.[^bench]
@@ -158,10 +168,14 @@ random strings never raised an error.[^tests]
 
 ## What search covers
 
-Every account and every mailbox. Trash, Junk and dismissed (archived) mail
-are included, and each row carries its list role so the window can label
-it. A message in several mailboxes takes the first of Trash, Junk, Inbox,
-Drafts, Sent, Archive, Other.
+Every account and every mailbox, Junk and dismissed (archived) mail
+included, except that the window's search leaves Trash out unless
+`include_trash` is set (the CLI's `search --trash`); an optional sender
+address (the CLI's `--from`, the window's "Only from" chips) narrows it
+inside the query, so pages stay full.[^options] Each row carries its list
+role so the window can label it. A message in several mailboxes takes the
+first of Trash, Junk, Inbox, Drafts, Sent, Archive, Other. How the window
+searches is in [search and files](/decisions/search-and-files.md).
 
 ## Queued local actions survive a sync
 
@@ -207,3 +221,5 @@ Search, limit 50, newest first, ms p50 / p95 / p99:[^bench]
 [^bench]: Store benchmark and FTS5 layout experiments
 [^tests]: Store behaviour tests (search folding, hostile queries, actions and sync)
 [^probe]: Tokenizer and table-option probes
+[^schema]: Store schema migrations
+[^options]: Search options and the CLI's search flags

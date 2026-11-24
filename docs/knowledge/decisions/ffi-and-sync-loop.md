@@ -1,10 +1,10 @@
 ---
 type: Decision
 title: The window and the sync each have their own half of the core, the sync loop runs in Rust, and Swift gets it as a local package with an XCFramework
-description: doormat-core is split into Local (the window's half, its own SQLite connection, never the network or the sync lock) and Syncer (its own connection, the tokio runtime and the backends), and a SyncLoop thread in Rust owns the Syncer, syncing at once, on every push event (one account), every 60 s (5 min while every account's push stream is open), after a local action and on request, at 0% CPU between jobs; doormat-ffi exports both to Swift with UniFFI 0.32.2 as a generated local SwiftPM package (a static-library XCFramework plus the bindings target), and through those bindings catchUp(50) takes 0.27 ms, letter 0.05 ms and apply 0.02 ms on the owner's real-sized store.
+description: doormat-core is split into Local (the window's half, its own SQLite connection, never the network or the sync lock) and Syncer (its own connection, the tokio runtime and the backends), and a SyncLoop thread in Rust owns the Syncer, syncing at once, on every push event (one account), every 60 s (5 min while every account's push stream is open), after a local action and on request, and also sending the delayed outbox, fetching files and taking down expired pins, at 0% CPU between jobs; doormat-ffi exports both to Swift with UniFFI 0.32.2 as a generated local SwiftPM package (a static-library XCFramework plus the bindings target), and through those bindings catchUp(50) takes 0.27 ms, letter 0.05 ms and apply 0.02 ms on the owner's real-sized store.
 tags: [ffi, uniffi, swift, threading, sync, sqlite, measurement, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T15:30:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T17:40:00+02:00" }
 sources:
   - id: brief
     resource: "Owner's brief for the bridge to the Mac window, 2026-11-23: UI calls must never wait for the network or a sync pass, the sync loop lives in Rust for reuse by the iPhone app and the relay, measure through the Swift bindings"
@@ -40,6 +40,9 @@ sources:
     title: Longest write lock and slowest window action during a 1,500-message first sync and a full reconvert
   - id: review
     resource: "Independent review of the threading code, 2026-11-23: UI writes behind sync transactions, start-up and stop races, foreign commits, mixed snapshots, swallowed pushes, honest success, shutdown on DNS"
+  - id: loopjobs
+    resource: crates/doormat-core/src/sync_loop.rs (module docs), crates/doormat-core/src/syncer.rs (finished_outgoing, take_down_expired), crates/doormat-core/tests/loop_outbox.rs
+    title: The loop's outbox, file and board work, and how outbox endings are reported
   - id: measured
     resource: "Measurements on 2026-11-23 on an Apple M4: core-check --measure on local/ffi/real.db (a copy of the owner's 948-message store with its account made inert, plus the dev account on the local Stalwart), the CLI's bench on the same copy, and the release build of the sync loop test"
 ---
@@ -56,6 +59,7 @@ sources:
 | When it syncs | A full pass at once (after reconverting stale text), then `interval` (60 s) after each full pass ends, or 5 min while every account's push stream is connected; a pass of one account when its stream connects or reports a change; `sync_now` for a full pass now (it also makes push streams check their connections); after a local action, `flush_soon` sends only the queued actions, with no pull behind them |
 | New mail | After every pass, `arrived` with the arrivals still worth a notification and not acknowledged, newest first, in one call after `changed`, again after each pass until `acknowledgeArrivals(ids:)` (rules in [push and arrivals](/decisions/push-and-arrivals.md)) |
 | How it waits | A condition variable with a deadline. No polling and no timer thread. While another process holds the sync lock, it retries every second and reports busy. Push news sets flags under the same mutex and signals it |
+| Outbox, files and the board | Every pass and every flush sends the outbox entries that are due right after the queued actions; the loop also wakes when the next entry's take-back window ends, and looks again at an entry overdue because its account cannot sync 30 s later, doubling to 5 min. A file asked for with `fetchFile` ends a pull in progress after its page and is downloaded before the next pass, once. After every pass, and five seconds into each new UTC day even without one, pins whose day is over are taken down (`take_down_expired`) and the change is sent (see [sending](/decisions/sending.md), [search and files](/decisions/search-and-files.md), [the board](/decisions/board.md))[^loopjobs] |
 | Errors | Shown in `SyncState.error` as a short caption (see State below), with the full reason on standard error; each account's caption is kept as of its latest pass, full or push-asked. The next timed pass waits the interval doubled per failed full pass in a row, up to 15 min; a wake still runs at once, and a failed push-asked pass is followed by a full pass 2 s later. A reconvert that fails does not stop the pass from pushing. Nothing ends the thread except `stop` |
 | Stopping | `stop` cancels the network wait in progress (a `Cancel` raced against every engine step and checked between reconvert batches) and joins the thread. Dropping a step mid-await is safe because the engine holds no transaction across an await |
 | `changed()` | Called after a job that left a message row visibly different (`TEMP` triggers on the syncing connection keep each touched row's list columns as they were, compared afterwards), after a reconvert that rewrote text, and after another process's commit (`PRAGMA data_version`) when the catch-up list's fingerprint no longer matches what the window last read. Checked after every job, timer passes included. A version is taken as seen only after a fingerprint read after it was sampled has been compared, so a commit after the window's read is never lost[^changes][^review] |
@@ -127,6 +131,24 @@ is still in the inbox, `acknowledgeArrivals(ids:)` ends an arrival's
 delivery, `storeId()` names the store, and `MailRow.code` carries the
 one-time code found at sync.[^ffi]
 
+The window's other parts have their own calls, all synchronous, returning
+at once:[^ffi]
+
+| Call | What it does |
+|---|---|
+| `board(limit:)` | The board's two groups and its counts, from one snapshot; `apply` takes `pin` and `takeDown` |
+| `junk(limit:)` | Every junk message, seen or not ("Junk again") |
+| `search(…)` | A page of results, Trash left out, an optional sender, continued after a position; the first page also carries the top 4 senders of every match |
+| `searchFiles(…)`, `searchFilesPage(…)` | Files mode; the second adds the top 4 senders of every matching file on the first page |
+| `setCacheDirectory(path:)` | The app's caches folder for downloaded files; called after opening, before `start` |
+| `fetchFile(id:)`, `cachedFile(id:)` | Ask the sync thread for a file (answered by `fileReady`); the cached copy's path, if there is one |
+| `replyDraft(id:)`, `senders()` | A reply's From, To and subject; the addresses and domains the owner can send from |
+| `send(draft:delaySeconds:)`, `unsubscribe(id:delaySeconds:)`, `cancelOutgoing(id:)` | Queue a send or a junk message's unsubscribe for after the delay (an outbox id), and take one back while it still waits |
+
+`outgoing(id:state:)` reports only `Sent` and `Failed` with its sentence,
+once per entry; a cancelled entry is never reported, because whoever
+cancelled it already knows from `cancelOutgoing`'s answer.[^loopjobs]
+
 ## Measurements
 
 The measurements were taken on an Apple M4, on a copy of the owner's store
@@ -159,3 +181,18 @@ page round trips as it would with 200-message pages. `catchUp` spends most of it
 because UniFFI serialises every string. The release profile's
 `panic = "abort"` means a Rust panic ends the app rather than becoming a
 Swift error.
+
+[^brief]: Owner's brief for the bridge to the Mac window, 2026-11-23
+[^core]: The two halves and the sync loop, with their module docs
+[^looptest]: Sync loop tests against a fake backend that holds its calls open
+[^changes]: Net list-change tracking on the syncing connection (TEMP triggers)
+[^ffi]: The exported MailCore object and its Swift configuration
+[^build]: The package build and the Swift check program
+[^uniffi]: UniFFI user guide, Swift bindings (Sendable and Swift 6 notes)
+[^uniffibg]: UniFFI user guide, uniffi-bindgen-swift
+[^async6]: uniffi-rs #2448: async Swift code does not conform to Sendable
+[^converter]: The text converter's image_only flag as the "show original" trigger
+[^writelock]: Longest write lock and slowest window action during a 1,500-message first sync and a full reconvert
+[^review]: Independent review of the threading code, 2026-11-23
+[^loopjobs]: The loop's outbox, file and board work, and how outbox endings are reported
+[^measured]: Measurements on 2026-11-23 on an Apple M4

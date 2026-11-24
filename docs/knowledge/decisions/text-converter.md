@@ -5,7 +5,7 @@ description: doormat-text parses HTML with html5gum (a standards-compliant token
 tags: [text, html, reader, rendering, otp, decision]
 status: stable
 stale_after: "2027-05-23T00:00:00Z"
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T16:28:58Z" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T17:40:00+02:00" }
 sources:
   - id: bakeoff
     resource: "Bake-off and harness runs with crates/doormat-text/examples/eval.rs and a scratch comparison binary in local/, on the public corpus fetched by crates/doormat-text/corpus/fetch.sh, 2026-11-23"
@@ -61,6 +61,9 @@ sources:
   - id: webotp
     resource: https://wicg.github.io/WebOTP
     title: WebOTP API and origin-bound one-time code messages (WICG)
+  - id: version
+    resource: crates/doormat-text/src/lib.rs (CONVERTER_VERSION)
+    title: The converter version and what each version changed
 ---
 
 # Mail bodies are converted to text by our own walker on the html5gum tokenizer
@@ -280,8 +283,19 @@ Not handled, by design or for lack of examples:
 The truth sets are small (17 codes), so the 54 synthetic cases in
 `src/code.rs` cover the patterns and false-positive classes. Run
 `eval MAIL.jsonl --codes --misses` again whenever the rule changes.
-`CONVERTER_VERSION` covers this rule too, so stores re-derive codes when it
-changes.
+
+## The converter version
+
+`CONVERTER_VERSION` is 4. It covers everything derived from a message's
+text and headers: the readable text (`readable`), the one-time code
+(`find_code`), the until date (`find_until`, see [the board](/decisions/board.md))
+and the junk reasons and unsubscribe offer (`junk`, see
+[junk and unsubscribe](/decisions/junk-and-unsubscribe.md)). A store records
+the version its text and findings were made with, and what an older version
+made is rebuilt from the stored originals. Version 2 added codes, 3 until
+dates, junk reasons and unsubscribe links, and 4 the stricter unsubscribe
+rule (the passing signature must cover the unsubscribe headers, and the
+host must be a public host name).[^version]
 
 ## Corpus
 
@@ -323,3 +337,4 @@ plain text, and 112 are Cyrillic.
 [^zephbox]: Why your OTP regex keeps breaking
 [^mailextract]: @lacspace/mail-extract, OTP heuristics
 [^webotp]: WebOTP API and origin-bound one-time code messages
+[^version]: The converter version and what each version changed

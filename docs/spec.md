@@ -137,6 +137,26 @@ message was sent to; a new email requires choosing the sender first, with
 any address on the owner's domain typed on the spot. The one useful thing in
 a machine-sent email (code, tracking link, file) is shown on its row.
 
+Built in the Mac window (2026-11-24), all of the concept except the visual
+design:
+
+- the catch-up list, the notification letter and junk at the end of the
+  list;
+- the board, with pins kept until a date read from the mail coming down by
+  themselves (`docs/knowledge/decisions/board.md`);
+- search across everything with the Files switch, "Only from" chips, Quick
+  Look and saving (`docs/knowledge/decisions/search-and-files.md`);
+- a reply in place from the address the mail arrived at, and a new email
+  with the sender chosen first and any address on the domain typed on the
+  spot, each taken back within 10 seconds of sending
+  (`docs/knowledge/decisions/sending.md`);
+- junk reasons on each row and a one-click unsubscribe offered only when it
+  is trustworthy (`docs/knowledge/decisions/junk-and-unsubscribe.md`);
+- the one useful thing on the row: the one-time code on list rows, a link
+  chip on search results, and files as rows of their own in Files mode.
+
+Still under test: the owner has not judged any of it on screen.
+
 ## Visual design (not done yet)
 
 Only the interaction model has been designed. The prototype is a wireframe
@@ -187,20 +207,24 @@ synthetic corpus for scale. Details and method:
    Measured values are the 99th percentile; for search, of the slowest
    kind of query.
 
-3. **Speed budgets for the Mac window** (measured 2026-11-23 on a copy of
-   the owner's store; details in `docs/knowledge/decisions/mac-window.md`).
-   Key work is the app's own CPU time per key press; the display adds up
-   to one frame.
+3. **Speed budgets for the Mac window** (measured 2026-11-24 on a copy of
+   the owner's store, 1,961 messages in 5 accounts; details in
+   `docs/knowledge/decisions/mac-window.md`). Key work is the app's own CPU
+   time per key press; the display adds up to one frame.
 
    | What | Budget | Measured |
    |---|---|---|
-   | Hotkey to panel on screen | 50 ms | 21 ms |
-   | Move the selection, put away | 4 ms | 1 ms, 2 ms |
-   | Open a letter | 10 ms | 7 to 9 ms |
-   | Launch to ready | 150 ms | 119 ms |
-   | Memory, idle / with a letter open | 25 MB / 30 MB | 19 MB / 20 MB |
+   | Hotkey to panel on screen | 50 ms | 30 ms |
+   | Move the selection, put away | 4 ms | 1.9 ms, 1.4 ms |
+   | Open a letter | 10 ms | 4.8 ms |
+   | Search, per keystroke, in the core (through the app) | 20 ms | 0.8 ms |
+   | Search, per keystroke, key work | 4 ms | 3.3 ms; **over** at the 95th percentile (11.8 ms against 8.3 ms) |
+   | Show the board (Tab), key work | 4 ms | **19.5 ms, over** |
+   | Open the composer: new mail (w) / reply (R), key work | 4 ms | **13.2 ms / 15.6 ms, over** |
+   | Launch to ready | 150 ms | about 150 ms, at the budget |
+   | Memory, idle / with a letter open | 25 MB / 30 MB | 23 MB / 25 MB |
    | CPU while hidden | 0% | 0% |
-   | App bundle, core included | 10 MB | 7.6 MB |
+   | App bundle, core included | 10 MB | **10.4 MiB, over** |
 
    Measured values are medians.
 

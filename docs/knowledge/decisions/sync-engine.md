@@ -1,10 +1,10 @@
 ---
 type: Decision
 title: One syncer per database, one page per transaction, and no listed mail or local action ever dropped
-description: Every operation that writes server state (sync, flush, verify, reconvert, account changes) holds an exclusive lock file beside the database, so the app and the CLI never sync at once; a pass sends queued actions (a message's strictly in order), refreshes mailboxes, pulls the change feed one page per SQLite transaction (committed only if the stored cursor and the account's write generation are unchanged), checks every finished full listing against an id-only one at once, then retries unfetched mail; local mail is removed only after the server, asked by id, does not return it.
+description: Every operation that writes server state (sync, flush, verify, reconvert, account changes) holds an exclusive lock file beside the database, so the app and the CLI never sync at once; a pass sends queued actions (a message's strictly in order) and the outbox entries that are due, refreshes mailboxes, pulls the change feed one page per SQLite transaction (committed only if the stored cursor and the account's write generation are unchanged), checks every finished full listing against an id-only one at once, then retries unfetched mail; local mail is removed only after the server, asked by id, does not return it.
 tags: [sync, store, crash-safety, sqlite, tokio, locking, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T22:15:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T17:40:00+02:00" }
 sources:
   - id: spec
     resource: docs/spec.md
@@ -33,7 +33,7 @@ sources:
 | Question | Choice |
 |---|---|
 | Who may sync | One syncer per database file: an exclusive advisory lock on `<db>.sync-lock`, held for the whole of a sync, flush, verify, reconvert or account change, in whichever process runs it. A second caller gets "busy" at once (the CLI and the app's sync loop wait and retry). Reads and local actions never take it.[^facade] |
-| Order of a pass | Send queued actions, refresh mailboxes, pull changes until the server has no more or the pull has run 60 s (`SyncOptions::pull_budget`; the report says `more` and the sync loop and the CLI start the next pass at once), then retry earlier unfetched messages[^owner] |
+| Order of a pass | Send queued actions, then the outbox entries whose take-back window is over (see [sending](/decisions/sending.md)), so the pull reads a server that already has them; refresh mailboxes; pull changes until the server has no more or the pull has run 60 s (`SyncOptions::pull_budget`; the report says `more` and the sync loop and the CLI start the next pass at once); retry earlier unfetched messages; read the account's identities again when a day has passed since the last read[^owner][^engine] |
 | Unit of commit | One store transaction per page of changes: its upserts, its removals and the cursor after it, committed only if the stored cursor and the account's write generation are what they were when the page was pulled[^engine] |
 | Where the store lives | The engine borrows its own SQLite connection for the pass; the window reads and writes through another one on the same file (WAL) |
 | Runtime | One current-thread tokio runtime, started on the first network call |

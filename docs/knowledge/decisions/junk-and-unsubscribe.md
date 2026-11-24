@@ -1,0 +1,232 @@
+---
+type: Decision
+title: Junk rows say why from the receiving server's own verdict, and one-click unsubscribe is offered only for junk whose signed headers prove the link is the sender's own and reaches only a public HTTPS host
+description: Junk reasons come from the provider's verdict headers (Stalwart's X-Spam-Result rules with scores and X-Spam-Score, Gmail's SPF, DKIM and DMARC results, Microsoft's X-Forefront-Antispam-Report) and only the receiving server's own Authentication-Results is believed (Gmail the topmost with authserv-id mx.google.com; JMAP the topmost only, and only when its authserv-id is the host of the session's apiUrl, because Stalwart prepends its own and keeps the sender's, even under its own name); an unsubscribe is offered only for junk with an https RFC 8058 one-click link to an ordinary public host name on port 443, an aligned DKIM pass whose signature covers List-Unsubscribe and List-Unsubscribe-Post, and DMARC not failing; the request goes through the outbox after 10 s with the erase applied at once, and doormat-net sends it only to public addresses, following same-host https redirects, within 10 s and 16 KiB, with no cookies, proxy or referer.
+tags: [junk, spam, unsubscribe, dkim, dmarc, authentication-results, stalwart, gmail, security, decision]
+status: stable
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T17:40:00+02:00" }
+sources:
+  - id: spec
+    resource: docs/spec.md
+    title: Doormat spec, Stated item 6 and "Constraints found in research" (spam reasons per provider; unsubscribing tells the sender the address is live)
+  - id: mapping
+    resource: /research/server-state-mapping.md
+    title: Server state mapping, spam reporting, reasons and unsubscribe
+  - id: stalwartres
+    resource: /research/stalwart-jmap-behaviour.md
+    title: What Stalwart 0.16 does that a JMAP client must handle (spam headers, session URLs from its hostname)
+  - id: junk
+    resource: crates/doormat-text/src/junk.rs
+    title: doormat_text::junk, reasons and unsubscribe, with its tests
+  - id: robust
+    resource: crates/doormat-text/tests/until_junk_robust.rs
+    title: Hostile and random input for find_until and the junk module
+  - id: textcommits
+    resource: "commits ed7938a and a6bcfb5"
+    title: "Text: until dates, junk reasons and a trustworthy one-click unsubscribe; Text: unsubscribe only when the signature that passed covers it, to a public host"
+  - id: gmailar
+    resource: crates/doormat-gmail/src/convert.rs (GOOGLE_AUTHSERV_ID) and crates/doormat-net/src/lib.rs (trusted_authentication_results)
+    title: Gmail keeps the topmost Authentication-Results written by mx.google.com
+  - id: jmapar
+    resource: crates/doormat-jmap/src/convert.rs (receivers_verdict, test only_the_receiving_servers_authentication_results_count)
+    title: JMAP believes only the topmost Authentication-Results, under the server's own name
+  - id: forged
+    resource: crates/doormat-jmap/tests/stalwart.rs (a_senders_forged_authentication_results_are_never_used)
+    title: A forged Authentication-Results delivered to the local Stalwart is never used
+  - id: arcommit
+    resource: "commit b69d3aa"
+    title: "JMAP: believe only the topmost Authentication-Results, under the server's own name"
+  - id: checks
+    resource: "Checks on 2026-11-24 while building the Authentication-Results rule: every stored Authentication-Results of the JMAP account in a copy of the owner's store (951 messages), the local Stalwart 0.16's session and the headers it writes, and a message carrying a forged Authentication-Results delivered to it over SMTP"
+  - id: net
+    resource: crates/doormat-net/src/unsubscribe.rs and crates/doormat-net/tests/unsubscribe.rs
+    title: The one-click request, its limits, and its tests against a local sink
+  - id: netcommit
+    resource: "commit 379f3ec"
+    title: "Net: a one-click unsubscribe that reaches only public HTTPS hosts"
+  - id: compose
+    resource: crates/doormat-core/src/compose.rs and crates/doormat-core/src/local.rs (queue_unsubscribe, cancel_outgoing)
+    title: Queuing an unsubscribe with the erase, and taking it back
+  - id: step
+    resource: crates/doormat-core/src/engine/send.rs (unsubscribe_entry) and crates/doormat-core/tests/outbox.rs, loop_outbox.rs
+    title: The outbox step's unsubscribe and its tests
+  - id: rfc8058
+    resource: https://www.rfc-editor.org/rfc/rfc8058.html
+    title: RFC 8058, Signaling One-Click Functionality for List Email Headers
+  - id: rfc8601
+    resource: https://www.rfc-editor.org/rfc/rfc8601.html
+    title: RFC 8601, Message Header Field for Indicating Message Authentication Status
+  - id: window
+    resource: apps/mac/Sources/DoormatKit/Junk/JunkModel.swift, apps/mac/Sources/DoormatKit/Junk/JunkText.swift, apps/mac/Tests/DoormatKitTests/JunkModelTests.swift
+    title: The junk list's unsubscribe, its wording and tests
+  - id: flow
+    resource: apps/mac/test-flow.sh (with tools/server.py)
+    title: The end-to-end check against the local Stalwart through the real core, 2026-11-24
+---
+
+# Junk rows say why from the receiving server's own verdict, and one-click unsubscribe is offered only when it is provably the sender's own link
+
+Spam is seen all the time without opening it, and for each one the owner
+wants to unsubscribe or to know why it was marked.[^spec] Unsubscribing tells
+the sender the address is live, so it is right only for senders who are who
+they claim to be.[^spec][^mapping]
+
+## Why a message is junk
+
+`doormat_text::junk::reasons` reads only stored headers, at sync and at
+reconvert, into the row's reason line (`messages.junk_why`, "Gmail: SPF
+pass") and the open letter's full list.[^junk]
+
+| Provider | Reasons | Row line |
+|---|---|---|
+| JMAP (Stalwart) | The rules of `X-Spam-Result` with a positive score, highest first, at most 12, "NAME (3.50)", then "score 8.50" from `X-Spam-Score` | Stalwart: the top rule, else the score |
+| Gmail | "Gmail does not say why", then SPF (the `smtp.mailfrom` check when there are several), DKIM (a pass first, with its domain) and DMARC; a method with no result reads "none" | Gmail: the first failing result, else the SPF line |
+| Microsoft | "Category: BULK" and "Verdict: spam (SFV:SPM)" from `X-Forefront-Antispam-Report`, then "SPF pass, DKIM none" | Microsoft: the first of them |
+
+Gmail gives no spam verdict header, only authentication results.[^spec][^junk]
+Every header is parsed defensively (folding, nested comments, quoted
+strings, several results per method, any size): work is capped, nothing
+panics, and anything that does not parse cleanly counts as absent.[^junk][^robust]
+
+## Which Authentication-Results is believed
+
+A sender can put any `Authentication-Results` into its mail, and both the
+reasons and the unsubscribe offer trust what it says, so only the receiving
+server's own counts.[^arcommit][^rfc8601]
+
+- **Gmail:** the topmost one whose authserv-id is `mx.google.com`.[^gmailar]
+- **JMAP:** the topmost one only, and only when its authserv-id is the
+  server's own name as its session gives it, the host of the session's
+  `apiUrl`. Without that name nothing is believed. `Received` lines are not
+  read.[^jmapar]
+
+What the JMAP rule rests on:[^checks][^arcommit]
+
+- On a copy of the owner's store, every stored `Authentication-Results` of
+  the JMAP account (951 messages) has one authserv-id, the server's
+  configured host name.
+- On the local Stalwart 0.16 the session's `apiUrl` host and the authserv-id
+  it writes are the same name; Stalwart builds session URLs from its
+  hostname.[^stalwartres]
+- Stalwart prepends its own `Authentication-Results` on every SMTP delivery
+  and keeps the ones the sender wrote, even under its own name, as a
+  delivered message carrying a forged one showed. So only the topmost is
+  believed.[^forged]
+- The by-host of the topmost `Received` is not used: its `from` clause is the
+  sender's to word.
+- Mail imported with JMAP `Email/import`, the owner's own act, gets no verdict
+  from the server, so its own topmost header is believed when it names the
+  server. The flow test relies on that to make a trustworthy junk mail.
+
+The convert test covers look-alike names, a copy under the server's name
+below the server's own, and a sender's verdict on top; the Stalwart test
+delivers a forged verdict and checks it is never used.[^jmapar][^forged]
+
+## When unsubscribe is offered
+
+`doormat_text::junk::unsubscribe` gives the URL only when all of these
+hold, and the core queues it only for a message in Junk:[^junk][^compose][^textcommits]
+
+- `List-Unsubscribe` has an `https:` URL, the first one used, at most 2048
+  characters. A `mailto:` one is never used and alone never counts; `http:`
+  never.
+- Its host is an ordinary public host name: letters, digits and inner
+  hyphens, at least two labels, no trailing dot; never an IP literal in any
+  spelling (`192.0.2.1`, `127.1`, `0177.0.0.1`, `0x7f.0.0.1`, `2130706433`,
+  brackets); never `localhost` or a name under `.local`, `.internal`,
+  `.lan`, `.localdomain` or `.arpa`; no user part; no port but `:443`.
+- `List-Unsubscribe-Post` is exactly `List-Unsubscribe=One-Click` (RFC
+  8058).[^rfc8058]
+- The believed `Authentication-Results` has `dkim=pass` whose domain is
+  aligned with the `From` domain (the same, or a parent of it: relaxed), and
+  DMARC did not fail.
+- The signature that passed covers both `List-Unsubscribe` and
+  `List-Unsubscribe-Post` in its `h=` list. When the result names one stored
+  signature of its domain uniquely (`header.s`, `header.b` of at least 8
+  characters), that one must; otherwise every stored signature of that
+  domain must; when it names none of them, nothing is offered.
+- Every stored signature is readable, and at most 16 are stored: one that
+  cannot be read might be the one that passed. No signatures, no offer.
+
+The text converter's version covers this rule, so a change to it reworks
+the stored offers (see [the text converter](/decisions/text-converter.md)).
+
+## The request
+
+Unsubscribing goes through the outbox like a send: the message is erased at
+once (queued for the server like any erase) and the one-click request waits
+10 s. Taking it back cancels the entry, then moves the message back to Junk.
+A refusal fails it at once; an unanswered request is tried again with the
+outbox's backoff and given up after a day.[^compose][^step]
+
+`doormat-net` makes the request so that a link in junk can never reach the
+owner's own network or send what the owner did not mean:[^net][^netcommit]
+
+- One HTTPS `POST` with the body `List-Unsubscribe=One-Click`
+  (`application/x-www-form-urlencoded`) and the user agent: no cookies (the
+  HTTP stack has no cookie store), no credentials, no `Referer`, no proxy.
+- The host is resolved first, and if any address it resolves to is not
+  public (loopback, private, link-local, carrier-grade NAT, documentation,
+  multicast, reserved, or an IPv6 form of one), nothing connects. The
+  connection uses exactly the addresses checked.
+- Redirects only to `https:` on the same host, at most 3.
+- 10 s for the whole request, at most 16 KiB of the answer read.
+- A 2xx is done; a 4xx, a redirect elsewhere or a host that is not public is
+  refused; a 5xx, a 429, a timeout or no network is tried again.
+
+The app always uses the strict policy. A test-only policy also allows plain
+`http:` and loopback, never an IP literal, a private or a link-local
+address; the net tests use it to reach a local sink and check that the
+strict policy refuses that sink.[^net]
+
+## The window
+
+`JunkModel`: junk rows show the sender lighter, one reason line and the
+"can unsubscribe" tag; the open junk letter lists every reason; the heading
+reads "Junk · N · look once, then it goes by itself". U on junk without a
+trustworthy unsubscribe only says why it is not offered. Otherwise the
+message leaves the list at once; Z within the delay cancels the request and
+puts it back in Junk, and if the request has already gone, Z still puts it
+back and says so. A request that fails later puts the message back in Junk
+with a toast.[^window]
+
+## Checked end to end
+
+Against the local Stalwart through the real core, on 2026-11-24, from a junk
+mail with a trustworthy one-click link: offered, erased at once and in Trash
+on the server, the request queued; taken back within the delay, back in
+Junk, the entry "taken back, 0 attempts", and still not sent past the
+delay.[^flow] The check stops at the queued request: the core sends a
+one-click request only to an HTTPS host on port 443 with a public address,
+so no local sink can receive it; the core's and the net crate's tests cover
+the request itself against a local sink through the test-only
+policy.[^flow][^net][^step]
+
+## What this gives up
+
+- Junk from honest senders who sign without covering the unsubscribe headers,
+  or link to `http:` or a non-default port, gets no offer.
+- A JMAP server whose session host differs from the name it writes as
+  authserv-id gets no reasons from authentication results and no offers.
+- No backend reads Microsoft mail; the Microsoft rule is exercised only by
+  its tests and `eval --junk`.
+
+[^spec]: Doormat spec, Stated item 6 and "Constraints found in research"
+[^mapping]: Server state mapping, spam reporting, reasons and unsubscribe
+[^stalwartres]: What Stalwart 0.16 does that a JMAP client must handle
+[^junk]: doormat_text::junk, reasons and unsubscribe, with its tests
+[^robust]: Hostile and random input for find_until and the junk module
+[^textcommits]: Text: until dates, junk reasons and a trustworthy one-click unsubscribe; Text: unsubscribe only when the signature that passed covers it, to a public host
+[^gmailar]: Gmail keeps the topmost Authentication-Results written by mx.google.com
+[^jmapar]: JMAP believes only the topmost Authentication-Results, under the server's own name
+[^forged]: A forged Authentication-Results delivered to the local Stalwart is never used
+[^arcommit]: JMAP: believe only the topmost Authentication-Results, under the server's own name
+[^checks]: Checks on 2026-11-24 while building the Authentication-Results rule
+[^net]: The one-click request, its limits, and its tests against a local sink
+[^netcommit]: Net: a one-click unsubscribe that reaches only public HTTPS hosts
+[^compose]: Queuing an unsubscribe with the erase, and taking it back
+[^step]: The outbox step's unsubscribe and its tests
+[^rfc8058]: RFC 8058, Signaling One-Click Functionality for List Email Headers
+[^rfc8601]: RFC 8601, Message Header Field for Indicating Message Authentication Status
+[^window]: The junk list's unsubscribe, its wording and tests
+[^flow]: The end-to-end check against the local Stalwart through the real core, 2026-11-24
