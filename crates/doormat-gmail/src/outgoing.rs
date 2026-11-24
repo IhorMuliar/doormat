@@ -18,12 +18,16 @@
 //!   before any request.
 //! - 100 quota units a send, 5 a search, 1 a send-as listing
 //!   (<https://developers.google.com/workspace/gmail/api/reference/quota>).
-//! - A send is made once ([`Repeat::Once`]): an answer that says it was
-//!   refused (400, 403, another 4xx) is [`BackendError::Refused`];
-//!   whatever leaves it open whether Google took the message (a 5xx, a
-//!   timeout, a connection lost, an answer that cannot be read) is
-//!   [`BackendError::Network`] or [`BackendError::Protocol`], the
-//!   contract's "outcome unknown", and is never retried here.
+//! - A send is made once ([`Repeat::Once`]). A failure before its request
+//!   was written (no access token could be had, the name did not resolve,
+//!   no connection was made) is [`BackendError::NotSent`]; a refused
+//!   sign-in is `Auth` and a rate limit `RateLimited`, which say the same.
+//!   An answer that says it was refused (400, 403, another 4xx) is
+//!   [`BackendError::Refused`]; whatever leaves it open whether Google took
+//!   the message (a 5xx, a timeout, a connection lost after the request
+//!   began, an answer that cannot be read) is [`BackendError::Network`] or
+//!   [`BackendError::Protocol`], the contract's "outcome unknown", and is
+//!   never retried here.
 
 use doormat_model::{Address, BackendError, BackendResult, Identity, Outgoing, RemoteId};
 use reqwest::Method;

@@ -244,10 +244,13 @@ impl Api {
         let mut refreshed = false;
         let mut rate_tries = 0;
         let mut server_tries = 0;
+        // For a call that must not reach Google twice, a failure before its
+        // request was written says so: nothing went.
+        let unwritten = |e: BackendError| -> Failure { if once { not_written(e) } else { e }.into() };
         loop {
-            self.wait_out_block().await?;
+            self.wait_out_block().await.map_err(unwritten)?;
             self.bucket.take(call.cost).await;
-            let token = self.tokens.access().await?;
+            let token = self.tokens.access().await.map_err(unwritten)?;
             let mut request = self.http.request(call.method.clone(), url.clone()).bearer_auth(&token);
             if let Some(t) = call.timeout {
                 request = request.timeout(t);
@@ -266,14 +269,15 @@ impl Api {
                     // A request that must not reach Google twice is sent
                     // again only when no connection was ever made: any
                     // later failure may come after Google acted on it.
-                    let retry = if once { e.is_connect() } else { true };
+                    let unsent = e.is_connect() || e.is_builder();
+                    let retry = if once { unsent } else { true };
                     let mapped = doormat_net::transport_error(e);
                     if retry && matches!(mapped, BackendError::Network(_)) && server_tries < SERVER_RETRIES {
                         server_tries += 1;
                         tokio::time::sleep(self.backoff * server_tries).await;
                         continue;
                     }
-                    return Err(mapped.into());
+                    return Err(if unsent { unwritten(mapped) } else { mapped.into() });
                 }
             };
             let status = response.status();
@@ -366,6 +370,17 @@ impl Api {
         }
         tokio::time::sleep_until(until).await;
         Ok(())
+    }
+}
+
+/// A failure before the request of a [`Repeat::Once`] call was written (the
+/// access token could not be had, the name did not resolve, no connection
+/// was made): [`BackendError::NotSent`]. Kinds that already say nothing
+/// went (a refused sign-in, the account's set-up, a rate limit) stay.
+fn not_written(e: BackendError) -> BackendError {
+    match e {
+        BackendError::Auth(_) | BackendError::Config(_) | BackendError::RateLimited | BackendError::NotSent(_) => e,
+        other => BackendError::NotSent(other.to_string()),
     }
 }
 

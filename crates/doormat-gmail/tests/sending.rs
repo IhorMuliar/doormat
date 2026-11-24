@@ -189,6 +189,36 @@ async fn refusals_say_nothing_was_sent() {
 }
 
 #[tokio::test]
+async fn a_failure_before_the_request_was_written_is_not_sent() {
+    // The access token cannot be refreshed: the token endpoint fails.
+    let f = Fake::start(ME);
+    let b = backend(&f);
+    f.state().scripted.push_back(scripted("/token", 503, json!({"error": "temporarily_unavailable"})));
+    let e = b.send(&outgoing("n1@gmail.com", None)).await.unwrap_err();
+    assert!(matches!(e, BackendError::NotSent(_)), "{e:?}");
+    assert_eq!(f.count(SEND), 0);
+    // A refused sign-in still says so.
+    let f = Fake::start(ME);
+    f.state().refresh_tokens.clear();
+    let e = backend(&f).send(&outgoing("n2@gmail.com", None)).await.unwrap_err();
+    assert!(matches!(e, BackendError::Auth(_)), "{e:?}");
+    // No connection to the API: refused at connect, nothing written.
+    let f = Fake::start(ME);
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let b = builder(&f).api_base(format!("http://{closed}/")).build().unwrap();
+    let e = b.send(&outgoing("n3@gmail.com", None)).await.unwrap_err();
+    assert!(matches!(e, BackendError::NotSent(_)), "{e:?}");
+    // A connection lost after the request went out stays unknown.
+    let f = Fake::start(ME);
+    f.state().lose.push_back(("/messages/send".into(), Lose::Drop));
+    let e = backend(&f).send(&outgoing("n4@gmail.com", None)).await.unwrap_err();
+    assert!(matches!(e, BackendError::Network(_)), "{e:?}");
+}
+
+#[tokio::test]
 async fn answers_that_say_it_was_not_carried_out_are_retried_and_it_goes_once() {
     let f = Fake::start(ME);
     let b = backend(&f);
