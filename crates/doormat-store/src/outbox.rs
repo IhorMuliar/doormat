@@ -5,13 +5,17 @@
 //! `Cancelled`. `Sending` is written (and committed) before the request
 //! leaves, so after a crash, a timeout or any answer that does not say
 //! whether the message went, the entry is still `Sending`: the sender then
-//! asks the server (`Backend::find_sent`) before it may send again.
+//! asks the server (`Backend::find_sent`) and is never sent again.
+//!
+//! A send that failed or was taken back keeps its row (and the core its
+//! files) until the window says it has the draft back
+//! ([`Store::discard_outgoing`]), so a draft is never lost to a failure.
 
 use doormat_model::Timestamp;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use crate::{AccountId, Result, Store, StoreError, actions};
+use crate::{AccountId, MessageId, Result, Store, StoreError, actions};
 
 /// The store's id for an outbox entry. Never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -65,6 +69,11 @@ pub struct OutboxEntry {
     pub created_at: Timestamp,
     /// When it reached `Sent`, `Failed` or `Cancelled`.
     pub finished_at: Option<Timestamp>,
+    /// When the outcome of a send first became unknown; from then on it is
+    /// only looked for, never sent again.
+    pub unsure_since: Option<Timestamp>,
+    /// The window has the draft of this failed or taken-back send back.
+    pub discarded: bool,
 }
 
 /// How an attempt ended (see [`Store::finish_outgoing`]).
@@ -73,8 +82,9 @@ pub enum OutboxOutcome<'a> {
     /// The server has it (for a send, `remote_id` is its copy's id).
     Sent { remote_id: Option<&'a str> },
     /// No answer, or one that does not say whether it went: the entry stays
-    /// `Sending` and is offered again from `retry_at`.
-    Unknown { error: &'a str, retry_at: Timestamp },
+    /// `Sending` and is offered again from `retry_at`. `since` is recorded
+    /// as when it became unsure, unless an earlier time already is.
+    Unknown { error: &'a str, retry_at: Timestamp, since: Timestamp },
     /// The server answered that it did not take it (nothing was sent):
     /// back to `Queued`, offered again from `retry_at`.
     Refused { error: &'a str, retry_at: Timestamp },
@@ -83,11 +93,12 @@ pub enum OutboxOutcome<'a> {
 }
 
 /// Finished entries (sent, failed, cancelled) are kept this long after
-/// they finish, then pruned.
+/// they finish, then pruned; a failed or cancelled send only once the
+/// window has its draft back (`discarded`).
 const KEEP_FINISHED: Timestamp = 7 * 86_400;
 
 const ENTRY_COLUMNS: &str = "id, account_id, kind, payload, message_id, not_before, attempts, state, last_error, \
-     remote_id, created_at, finished_at";
+     remote_id, created_at, finished_at, unsure_since, discarded";
 
 impl OutboxKind {
     fn encode(self) -> &'static str {
@@ -128,12 +139,14 @@ impl OutboxState {
 type EntryRow = (
     (i64, i64, String, String, Option<String>, i64),
     (i64, i64, Option<String>, Option<String>, i64, Option<i64>),
+    (Option<i64>, bool),
 );
 
 fn entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EntryRow> {
     Ok((
         (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?),
         (r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?),
+        (r.get(12)?, r.get(13)?),
     ))
 }
 
@@ -141,6 +154,7 @@ fn entry_from(row: EntryRow) -> Result<OutboxEntry> {
     let (
         (id, account, kind, payload, message_id, not_before),
         (attempts, state, last_error, remote_id, created_at, finished_at),
+        (unsure_since, discarded),
     ) = row;
     Ok(OutboxEntry {
         id: OutboxId(id),
@@ -155,6 +169,8 @@ fn entry_from(row: EntryRow) -> Result<OutboxEntry> {
         remote_id,
         created_at,
         finished_at,
+        unsure_since,
+        discarded,
     })
 }
 
@@ -276,9 +292,12 @@ impl Store {
                      WHERE id = ?1 AND state = 1",
                 )?
                 .execute(params![id.0, remote_id, now])?,
-            OutboxOutcome::Unknown { error, retry_at } => tx
-                .prepare_cached("UPDATE outbox SET not_before = ?2, last_error = ?3 WHERE id = ?1 AND state = 1")?
-                .execute(params![id.0, retry_at, error])?,
+            OutboxOutcome::Unknown { error, retry_at, since } => tx
+                .prepare_cached(
+                    "UPDATE outbox SET not_before = ?2, last_error = ?3, unsure_since = coalesce(unsure_since, ?4)
+                     WHERE id = ?1 AND state = 1",
+                )?
+                .execute(params![id.0, retry_at, error, since])?,
             OutboxOutcome::Refused { error, retry_at } => tx
                 .prepare_cached(
                     "UPDATE outbox SET state = 0, not_before = ?2, last_error = ?3 WHERE id = ?1 AND state = 1",
@@ -290,8 +309,10 @@ impl Store {
                 )?
                 .execute(params![id.0, now, error])?,
         };
-        tx.prepare_cached("DELETE FROM outbox WHERE state >= 2 AND finished_at < ?1")?
-            .execute([now - KEEP_FINISHED])?;
+        tx.prepare_cached(
+            "DELETE FROM outbox WHERE state >= 2 AND finished_at < ?1 AND (state = 2 OR kind <> 'send' OR discarded = 1)",
+        )?
+        .execute([now - KEEP_FINISHED])?;
         tx.commit()?;
         crate::note_write(&self.longest_write, started);
         Ok(())
@@ -305,6 +326,70 @@ impl Store {
             .optional()?
             .map(entry_from)
             .transpose()
+    }
+
+    /// Queues the one-click unsubscribe of junk message `message` and moves
+    /// the message to Trash (queued for the server like any erase), in one
+    /// durable transaction. Refused, with nothing changed, when the message
+    /// is not in Junk any more ([`StoreError::NotInJunk`]) or already has an
+    /// unsubscribe queued or on its way ([`StoreError::AlreadyQueued`]).
+    pub fn queue_unsubscribe(&mut self, message: MessageId, payload: &str, not_before: Timestamp) -> Result<OutboxId> {
+        durably(&mut self.conn, |tx| {
+            let (account, role): (i64, Option<i64>) = tx
+                .prepare_cached("SELECT account_id, role FROM messages WHERE id = ?1")?
+                .query_row([message.0], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+                .ok_or(StoreError::UnknownMessage(message))?;
+            if role != Some(crate::RoleRank::JUNK) {
+                return Err(StoreError::NotInJunk(message));
+            }
+            let queued = tx
+                .prepare_cached(
+                    "SELECT 1 FROM outbox WHERE message_ref = ?1 AND kind = 'unsubscribe' AND state <= 1",
+                )?
+                .exists([message.0])?;
+            if queued {
+                return Err(StoreError::AlreadyQueued(message));
+            }
+            tx.prepare_cached(
+                "INSERT INTO outbox (account_id, kind, payload, not_before, state, created_at, message_ref)
+                 VALUES (?1, 'unsubscribe', ?2, ?3, 0, ?4, ?5)",
+            )?
+            .execute(params![account, payload, not_before, actions::now(), message.0])?;
+            let id = OutboxId(tx.last_insert_rowid());
+            actions::apply_one(tx, message, &doormat_model::Action::Trash)?;
+            Ok(id)
+        })
+    }
+
+    /// The window has the draft of failed or taken-back send `id` back:
+    /// marked discarded, and the entry returned so the caller can remove
+    /// its files. `None`, with nothing changed, for an entry that is not a
+    /// failed or cancelled send (still queued, on its way, sent, unknown).
+    pub fn discard_outgoing(&mut self, id: OutboxId) -> Result<Option<OutboxEntry>> {
+        durably(&mut self.conn, |tx| {
+            let n = tx
+                .prepare_cached("UPDATE outbox SET discarded = 1 WHERE id = ?1 AND kind = 'send' AND state IN (3, 4)")?
+                .execute([id.0])?;
+            if n == 0 {
+                return Ok(None);
+            }
+            tx.prepare_cached(&format!("SELECT {ENTRY_COLUMNS} FROM outbox WHERE id = ?1"))?
+                .query_row([id.0], entry_row)
+                .optional()?
+                .map(entry_from)
+                .transpose()
+        })
+    }
+
+    /// Failed and taken-back sends whose draft the window has not taken
+    /// back yet, oldest first.
+    pub fn unfinished_sends(&self) -> Result<Vec<OutboxEntry>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ENTRY_COLUMNS} FROM outbox WHERE kind = 'send' AND state IN (3, 4) AND discarded = 0 ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([], entry_row)?;
+        rows.map(|r| entry_from(r?)).collect()
     }
 
     /// Every entry kept, oldest first (finished ones are pruned some days

@@ -83,6 +83,12 @@ pub enum StoreError {
     /// the mailboxes were not synced yet.
     #[error("account {account:?} has no {role:?} mailbox")]
     MissingMailbox { account: AccountId, role: Role },
+    /// An unsubscribe was asked for a message no longer in Junk.
+    #[error("message {0:?} is not in Junk")]
+    NotInJunk(MessageId),
+    /// An unsubscribe was asked for a message that already has one queued.
+    #[error("message {0:?} already has an unsubscribe queued")]
+    AlreadyQueued(MessageId),
     /// A stored value could not be decoded. Only a damaged or hand-edited
     /// file produces this.
     #[error("corrupt store: {0}")]

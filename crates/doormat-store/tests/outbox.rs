@@ -93,9 +93,13 @@ fn each_outcome_moves_the_entry_where_it_says() {
 
     // No answer: still Sending (the sender asks the server before trying
     // again), offered again from the retry time.
-    s.finish_outgoing(id, OutboxOutcome::Unknown { error: "timed out", retry_at: 200 }).unwrap();
+    s.finish_outgoing(id, OutboxOutcome::Unknown { error: "timed out", retry_at: 200, since: 150 }).unwrap();
     let e = s.outgoing(id).unwrap().unwrap();
     assert_eq!((e.state, e.not_before, e.last_error.as_deref()), (OutboxState::Sending, 200, Some("timed out")));
+    assert_eq!(e.unsure_since, Some(150));
+    // The first time it became unsure is kept.
+    s.finish_outgoing(id, OutboxOutcome::Unknown { error: "timed out", retry_at: 200, since: 190 }).unwrap();
+    assert_eq!(s.outgoing(id).unwrap().unwrap().unsure_since, Some(150));
     assert!(!s.cancel_outgoing(id).unwrap());
     assert!(s.next_outgoing(a, 199).unwrap().is_none());
     assert_eq!(s.next_outgoing(a, 200).unwrap().unwrap().state, OutboxState::Sending);
@@ -151,8 +155,96 @@ fn finished_entries_are_pruned_after_a_week() {
     let sent = s.queue_outgoing(a, OutboxKind::Send, "{}", None, 0).unwrap();
     s.start_outgoing(sent).unwrap();
     s.finish_outgoing(sent, OutboxOutcome::Sent { remote_id: None }).unwrap();
-    // Only what finished over a week ago goes; a queued entry, however old, stays.
+    // A taken-back send whose draft the window has not taken back stays,
+    // however old; a queued entry stays too.
+    assert_eq!(s.outbox().unwrap().iter().map(|e| e.id).collect::<Vec<_>>(), [old, recent, waiting, sent]);
+    let sent_old = s.queue_outgoing(a, OutboxKind::Send, "{}", None, 0).unwrap();
+    s.start_outgoing(sent_old).unwrap();
+    s.finish_outgoing(sent_old, OutboxOutcome::Sent { remote_id: None }).unwrap();
+    let unsub = s.queue_outgoing(a, OutboxKind::Unsubscribe, "{}", None, 0).unwrap();
+    s.cancel_outgoing(unsub).unwrap();
+    assert!(s.discard_outgoing(old).unwrap().is_some());
+    s.connection()
+        .execute(
+            "UPDATE outbox SET finished_at = ?1 WHERE id IN (?2, ?3, ?4)",
+            rusqlite::params![now - 8 * 86_400, old.0, sent_old.0, unsub.0],
+        )
+        .unwrap();
+    s.finish_outgoing(OutboxId(999), OutboxOutcome::Sent { remote_id: None }).unwrap();
+    // Once discarded, what finished over a week ago goes.
     assert_eq!(s.outbox().unwrap().iter().map(|e| e.id).collect::<Vec<_>>(), [recent, waiting, sent]);
+}
+
+#[test]
+fn only_a_failed_or_cancelled_send_can_be_discarded_and_until_then_it_is_unfinished() {
+    let (mut s, a) = setup();
+    let failed = s.queue_outgoing(a, OutboxKind::Send, "{\"f\":1}", None, 0).unwrap();
+    s.finish_outgoing(failed, OutboxOutcome::GaveUp { error: "It may not have been sent." }).unwrap();
+    let cancelled = s.queue_outgoing(a, OutboxKind::Send, "{}", None, 0).unwrap();
+    s.cancel_outgoing(cancelled).unwrap();
+    let queued = s.queue_outgoing(a, OutboxKind::Send, "{}", None, 0).unwrap();
+    let sending = s.queue_outgoing(a, OutboxKind::Send, "{}", None, 0).unwrap();
+    s.start_outgoing(sending).unwrap();
+    let sent = s.queue_outgoing(a, OutboxKind::Send, "{}", None, 0).unwrap();
+    s.start_outgoing(sent).unwrap();
+    s.finish_outgoing(sent, OutboxOutcome::Sent { remote_id: None }).unwrap();
+    let unsub = s.queue_outgoing(a, OutboxKind::Unsubscribe, "{}", None, 0).unwrap();
+    s.cancel_outgoing(unsub).unwrap();
+
+    let ids = |s: &Store| s.unfinished_sends().unwrap().iter().map(|e| e.id).collect::<Vec<_>>();
+    assert_eq!(ids(&s), [failed, cancelled]);
+    for id in [queued, sending, sent, unsub, OutboxId(999)] {
+        assert!(s.discard_outgoing(id).unwrap().is_none(), "{id:?}");
+    }
+    let e = s.discard_outgoing(failed).unwrap().unwrap();
+    assert_eq!((e.id, e.payload.as_str(), e.discarded), (failed, "{\"f\":1}", true));
+    assert_eq!(ids(&s), [cancelled]);
+    assert_eq!(state(&s, queued), OutboxState::Queued);
+    assert_eq!(state(&s, sending), OutboxState::Sending);
+}
+
+#[test]
+fn an_unsubscribe_is_queued_with_its_erase_only_for_junk_and_only_once() {
+    use doormat_model::{Action, FetchedMessage, Mailbox, Role};
+    let (mut s, a) = setup();
+    let boxes: Vec<Mailbox> = [("in", Role::Inbox), ("junk", Role::Junk), ("trash", Role::Trash)]
+        .into_iter()
+        .map(|(id, role)| Mailbox { remote_id: id.into(), name: id.into(), role })
+        .collect();
+    s.set_mailboxes(a, &boxes).unwrap();
+    let put = |s: &mut Store, id: &str, mailbox: &str| {
+        let m = FetchedMessage { remote_id: id.into(), mailbox_ids: vec![mailbox.into()], received_at: 100, ..Default::default() };
+        let mut batch = s.begin_sync(a).unwrap();
+        let up = batch.upsert(&m, &doormat_store::Body::text("text")).unwrap();
+        batch.commit().unwrap();
+        up.id
+    };
+    let junk = put(&mut s, "j1", "junk");
+    let inbox = put(&mut s, "i1", "in");
+    let ops = s.pending_operations().unwrap().len();
+
+    let id = s.queue_unsubscribe(junk, "{\"url\":\"https://u.example\"}", 50).unwrap();
+    let e = s.outgoing(id).unwrap().unwrap();
+    assert_eq!((e.kind, e.state, e.not_before, e.account), (OutboxKind::Unsubscribe, OutboxState::Queued, 50, a));
+    assert_eq!(s.message(junk).unwrap().unwrap().role, Some(Role::Trash));
+    assert_eq!(s.pending_operations().unwrap().len(), ops + 1);
+
+    // Back in Junk with its unsubscribe still queued: refused, nothing changes.
+    s.apply_action_list(&[junk], &[Action::Junk]).unwrap();
+    let before = (s.outbox().unwrap().len(), s.pending_operations().unwrap().len());
+    assert!(matches!(s.queue_unsubscribe(junk, "{}", 50), Err(StoreError::AlreadyQueued(m)) if m == junk));
+    assert_eq!((s.outbox().unwrap().len(), s.pending_operations().unwrap().len()), before);
+    assert_eq!(s.message(junk).unwrap().unwrap().role, Some(Role::Junk));
+    // Once that one is taken back, a new one may be queued.
+    assert!(s.cancel_outgoing(id).unwrap());
+    assert!(s.queue_unsubscribe(junk, "{}", 50).is_ok());
+
+    // Not in Junk: refused, nothing changes.
+    let before = (s.outbox().unwrap().len(), s.pending_operations().unwrap().len());
+    assert!(matches!(s.queue_unsubscribe(inbox, "{}", 50), Err(StoreError::NotInJunk(m)) if m == inbox));
+    assert_eq!((s.outbox().unwrap().len(), s.pending_operations().unwrap().len()), before);
+    assert_eq!(s.message(inbox).unwrap().unwrap().role, Some(Role::Inbox));
+    assert!(matches!(s.queue_unsubscribe(doormat_store::MessageId(999), "{}", 50), Err(StoreError::UnknownMessage(_))));
 }
 
 #[test]

@@ -35,7 +35,7 @@ pub(crate) const PREFIX: &str = "1 2 3";
 pub(crate) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// The migrations, in order. Never edit one that has shipped; append.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11];
 
 /// Version 1. (Its accounts and message details gained columns in version
 /// 2.)
@@ -427,6 +427,30 @@ CREATE INDEX message_details_delivered ON message_details(delivered_to COLLATE N
     WHERE delivered_to IS NOT NULL;
 "#;
 
+/// Version 11: what the outbox needs so that no send goes twice and no
+/// draft is lost. Only adds.
+///
+/// - `outbox.unsure_since`: when a send's outcome first became unknown
+///   (it was handed over and no clear answer came). From then on it is
+///   never sent again, only looked for, until it is found or given up as
+///   "may not have been sent".
+/// - `outbox.discarded`: the window has the draft of a failed or
+///   taken-back send back (1), so its kept files can go and the entry can
+///   be pruned. Entries finished before this version had their files
+///   removed already, so they count as discarded.
+/// - `outbox.message_ref`: the local message an unsubscribe came from, so
+///   a second one for the same message can be refused in the same
+///   transaction that queues it; filled in for unsubscribes already kept.
+const V11: &str = r#"
+ALTER TABLE outbox ADD COLUMN unsure_since INTEGER;
+ALTER TABLE outbox ADD COLUMN discarded INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE outbox ADD COLUMN message_ref INTEGER;
+UPDATE outbox SET discarded = 1 WHERE state >= 2;
+UPDATE outbox SET message_ref = json_extract(payload, '$.message')
+    WHERE kind = 'unsubscribe' AND json_valid(payload);
+CREATE INDEX outbox_message ON outbox(message_ref) WHERE message_ref IS NOT NULL AND state <= 1;
+"#;
+
 /// Brings the schema up to [`VERSION`].
 ///
 /// Each step runs in an immediate (write-locked) transaction that reads the
@@ -693,5 +717,33 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, VERSION);
+    }
+
+    /// A version-10 outbox keeps every entry; those already finished (whose
+    /// files are gone) count as discarded, live ones do not, and kept
+    /// unsubscribes learn which message they came from.
+    #[test]
+    fn version_eleven_marks_finished_entries_discarded() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for m in &MIGRATIONS[..10] {
+            conn.execute_batch(&m.replace("{TOKENIZE}", TOKENIZE).replace("{PREFIX}", PREFIX)).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 10).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO accounts (kind, address, cursor) VALUES ('jmap', 'a@b', 'c1');
+             INSERT INTO outbox (account_id, kind, payload, not_before, state, created_at) VALUES
+                 (1, 'send', '{}', 5, 0, 1), (1, 'send', '{}', 5, 1, 1), (1, 'send', '{}', 5, 3, 1),
+                 (1, 'unsubscribe', '{"v":1,"url":"https://u.example","message":7}', 5, 0, 1);"#,
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let rows: Vec<(i64, i64, Option<i64>, Option<i64>)> = conn
+            .prepare("SELECT state, discarded, unsure_since, message_ref FROM outbox ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, [(0, 0, None, None), (1, 0, None, None), (3, 1, None, None), (0, 0, None, Some(7))]);
     }
 }

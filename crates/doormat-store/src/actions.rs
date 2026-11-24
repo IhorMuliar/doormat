@@ -178,7 +178,7 @@ pub(crate) fn reapply_pending(
 }
 
 /// [`Store::apply_action`] inside the caller's transaction.
-fn apply_one(tx: &Connection, message: MessageId, action: &Action) -> Result<OperationId> {
+pub(crate) fn apply_one(tx: &Connection, message: MessageId, action: &Action) -> Result<OperationId> {
     let (account, remote_id): (i64, String) = tx
         .prepare_cached("SELECT account_id, remote_id FROM messages WHERE id = ?1")?
         .query_row([message.0], |r| Ok((r.get(0)?, r.get(1)?)))
