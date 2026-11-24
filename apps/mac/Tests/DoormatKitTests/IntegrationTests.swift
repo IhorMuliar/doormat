@@ -505,7 +505,7 @@ struct IntegrationTests {
         #expect(toast == JunkText.failed("Refused at once."))
         #expect(panel.junk.waiting == 0)
         worker.drain()
-        #expect(core.snapshot(of: 10)?.place == .junk, "back in Junk")
+        #expect(!core.applied.contains(.junk), "the core puts it back with the failure, not the window")
     }
 
     @Test func aBannerClickWhileReplyingInPlaceShowsTheLetterAloneAndKeepsTheDraft() {

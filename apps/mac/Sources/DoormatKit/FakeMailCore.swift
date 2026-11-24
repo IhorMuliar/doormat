@@ -82,6 +82,16 @@ public final class FakeMailCore: MailCore {
         var nextOutboxID: Int64 = 1
         /// Drafts sent, in order.
         var sent: [Draft] = []
+        /// The window's saved draft.
+        var saved: SavedDraft?
+        /// The next `discardOutgoing` fails.
+        var failNextDiscard = false
+        /// The next `send` fails after its queue would have been written
+        /// (the store refused it).
+        var refuseNextSend = false
+        /// Entries that fail as soon as they are queued (no callback: the
+        /// test reports it), by id.
+        var failOnQueue: [Int64: String] = [:]
         /// Junk unsubscribed from (the message id), in order.
         var unsubscribed: [Int64] = []
         /// Downloaded files, by attachment id.

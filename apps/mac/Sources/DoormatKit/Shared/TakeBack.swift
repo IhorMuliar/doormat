@@ -5,6 +5,13 @@ import Synchronization
 /// the newest action whichever view took it: a put-away on the list, a pin,
 /// a sent reply, an unsubscribe.
 ///
+/// Entries are ordered by when the owner acted, not by when the core
+/// finished: Z takes back the action the owner took last. An action whose
+/// entry can only be pushed once the core has answered (a banner's button,
+/// which the core carries out only if the mail is still waiting) reserves
+/// its place when the owner acts (`reserve`) and is pushed into it later.
+/// An entry whose take-back was refused goes back to its own place.
+///
 /// The rules every part follows:
 /// - Push an entry when the action is shown as done, with the
 ///   `ActionOutcome` its core call records on the worker.
@@ -42,14 +49,37 @@ public final class TakeBack {
     /// How many actions Z would take back now.
     public var depth: Int { stack.count }
 
+    /// A place on the stack for an action the owner takes now, whose entry
+    /// is pushed later (`push(outcome:at:undo:)`).
+    public struct Place: Sendable {
+        fileprivate let token: Int
+    }
+
+    /// Reserves the place of an action taken now.
+    public func reserve() -> Place {
+        tokens += 1
+        return Place(token: tokens)
+    }
+
     /// Pushes an entry for an action just shown as done. `undo` returns
     /// false when it had nothing to do.
     @discardableResult
     public func push(outcome: ActionOutcome, undo: @escaping @MainActor (Entry) -> Bool) -> Entry {
-        tokens += 1
-        let entry = Entry(token: tokens, outcome: outcome, undo: undo)
-        stack.append(entry)
+        push(outcome: outcome, at: reserve(), undo: undo)
+    }
+
+    /// Pushes an entry into the place reserved when the owner acted: after
+    /// every action taken before it, before every action taken since.
+    @discardableResult
+    public func push(outcome: ActionOutcome, at place: Place, undo: @escaping @MainActor (Entry) -> Bool) -> Entry {
+        let entry = Entry(token: place.token, outcome: outcome, undo: undo)
+        insert(entry)
         return entry
+    }
+
+    private func insert(_ entry: Entry) {
+        let at = stack.lastIndex { $0.token < entry.token }.map { $0 + 1 } ?? 0
+        stack.insert(entry, at: at)
     }
 
     /// An action went through: the stack is cut back to `limit`, oldest
@@ -63,9 +93,11 @@ public final class TakeBack {
         stack.removeAll { $0.token == entry.token }
     }
 
-    /// A take-back that was refused: the entry goes back on top.
+    /// A take-back that was refused: the entry goes back to its own place,
+    /// by when its action was taken.
     public func restore(_ entry: Entry) {
-        stack.append(entry)
+        guard !stack.contains(where: { $0.token == entry.token }) else { return }
+        insert(entry)
     }
 
     /// Z: takes back the newest action. False when there is none.

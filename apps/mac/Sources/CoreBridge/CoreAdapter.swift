@@ -123,8 +123,18 @@ public final class CoreAdapter: DoormatKit.MailCore {
         try call { Convert.senders(try $0.senders()) }
     }
 
-    public func send(_ draft: DoormatKit.Draft, delay: TimeInterval) throws -> Int64 {
-        try call { try $0.send(draft: Convert.draft(draft), delaySeconds: delay) }
+    public func send(_ draft: DoormatKit.Draft, delay: TimeInterval, replacing: Int64?, clearsSavedDraft: Bool) throws -> Int64 {
+        try call {
+            try $0.send(draft: Convert.draft(draft), delaySeconds: delay, replacing: replacing, savedDraft: clearsSavedDraft)
+        }
+    }
+
+    public func saveDraft(_ saved: DoormatKit.SavedDraft?) throws {
+        try call { try $0.saveDraft(saved: saved.map { DoormatCore.SavedDraft(draft: Convert.draft($0.draft), entry: $0.entry) }) }
+    }
+
+    public func savedDraft() throws -> DoormatKit.SavedDraft? {
+        try call { try $0.savedDraft().map { .make(draft: Convert.draft($0.draft), entry: $0.entry) } }
     }
 
     public func unsubscribe(id: Int64, delay: TimeInterval) throws -> Int64 {

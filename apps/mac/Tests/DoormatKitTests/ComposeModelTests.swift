@@ -541,6 +541,210 @@ struct ComposeModelTests {
         #expect(list.undoDepth == depth - 1, "no longer offered by Z")
     }
 
+    // MARK: The draft on screen survives a quit or a crash
+
+    /// The app starting again on the same core: a new window, its list read.
+    private func restart() -> (PanelModel, ManualWorker) {
+        let worker = ManualWorker()
+        let list = CatchUpModel(core: core, worker: worker, toastDuration: .seconds(3600))
+        let panel = PanelModel(list: list)
+        list.start()
+        worker.drain()
+        core.settle()
+        worker.drain()
+        return (panel, worker)
+    }
+
+    @Test func newMailOnScreenIsKeptAtQuitAndOpensWhenThePanelIsNextShown() {
+        panel.handle(.write)
+        compose.choose("me@gmail.example")
+        compose.setTo("friend@example.org")
+        compose.setSubject("Lunch")
+        compose.setText("Friday at noon?")
+        compose.saveForQuit()
+        worker.runWithoutDelivering()
+        #expect(core.saved?.draft.text == "Friday at noon?")
+        let (again, _) = restart()
+        #expect(again.compose.draft == nil, "quiet until the panel is shown")
+        again.panelShown()
+        #expect(again.view == .write)
+        #expect(again.compose.from == "me@gmail.example")
+        #expect(again.compose.to == "friend@example.org")
+        #expect(again.compose.subject == "Lunch")
+        #expect(again.compose.text == "Friday at noon?")
+        #expect(again.list.toast?.text == "Back in your draft.")
+    }
+
+    @Test func theDraftIsWrittenShortlyAfterEachChangeSoACrashKeepsIt() async throws {
+        compose.saveDelay = .milliseconds(20)
+        replyToMeta()
+        compose.setText("Thanks, I")
+        compose.setText("Thanks, I will look.")
+        #expect(core.saved == nil, "not on every key")
+        try await Task.sleep(for: .milliseconds(200))
+        worker.drain()
+        let saved = try #require(core.saved)
+        #expect(saved.draft.replyTo == 4)
+        #expect(saved.draft.text == "Thanks, I will look.")
+        #expect(saved.draft.account == Sample.own, "the account that received it")
+        // No quit: the app is simply gone, and starts again.
+        let (again, _) = restart()
+        again.panelShown()
+        #expect(again.compose.replyingTo == 4, "back under its letter")
+        #expect(again.compose.text == "Thanks, I will look.")
+    }
+
+    @Test func aReopenedDraftWithItsEditsComesBackOnceAfterAQuit() {
+        panel.handle(.write)
+        compose.choose("me@gmail.example")
+        compose.setTo("friend@example.org")
+        compose.setText("Friday?")
+        panel.handle(.send)
+        worker.drain()
+        core.failOutgoing(1, "Offline.")
+        worker.drain()
+        #expect(compose.text == "Friday?")
+        compose.setText("Friday, or Monday?")
+        compose.saveForQuit()
+        worker.runWithoutDelivering()
+        #expect(core.saved?.entry == 1)
+        let (again, againWorker) = restart()
+        #expect(again.compose.leftOverCount == 1, "the kept copy of entry 1 is the same draft, older")
+        again.panelShown()
+        #expect(again.compose.text == "Friday, or Monday?")
+        // Sent: the kept copy is let go with it, and nothing else comes.
+        again.handle(.send)
+        againWorker.drain()
+        #expect(core.isDiscarded(1))
+        #expect(core.saved == nil)
+        #expect(again.compose.draft == nil)
+    }
+
+    @Test func aQueueThatFailsJustBeforeQuitStillLeavesTheDraftToComeBack() {
+        panel.handle(.write)
+        compose.choose("me@gmail.example")
+        compose.setTo("friend@example.org")
+        compose.setText("Last words.")
+        core.refuseNextSend()
+        panel.handle(.send)
+        #expect(compose.draft == nil)
+        // Quit now: the send runs and fails, its answer never reaches the
+        // main thread, and the quit's own save has no draft on screen.
+        compose.saveForQuit()
+        worker.runWithoutDelivering()
+        #expect(core.outboxIDs.isEmpty)
+        let (again, _) = restart()
+        again.panelShown()
+        #expect(again.compose.text == "Last words.")
+        #expect(again.compose.to == "friend@example.org")
+    }
+
+    @Test func aQueuedSendTakesTheSavedDraftWithIt() {
+        panel.handle(.write)
+        compose.choose("me@gmail.example")
+        compose.setTo("friend@example.org")
+        compose.setText("Sent.")
+        compose.saveForQuit()
+        worker.drain()
+        #expect(core.saved != nil)
+        panel.handle(.send)
+        worker.drain()
+        #expect(core.saved == nil)
+        let (again, _) = restart()
+        again.panelShown()
+        #expect(again.compose.draft == nil)
+    }
+
+    @Test func aClosedDraftIsKeptUntilItsTakeBackWindowHasPassed() async throws {
+        let core = FakeMailCore(sample: .desk, now: now)
+        let worker = ManualWorker()
+        let list = CatchUpModel(core: core, worker: worker, toastDuration: .milliseconds(100))
+        let panel = PanelModel(list: list)
+        list.start()
+        worker.drain()
+        panel.handle(.write)
+        panel.compose.setTo("friend@example.org")
+        panel.compose.setText("Maybe.")
+        panel.handle(.escape)
+        worker.drain()
+        #expect(core.saved?.draft.text == "Maybe.", "a quit within the window keeps it")
+        #expect(panel.handle(.takeBack))
+        #expect(panel.compose.text == "Maybe.")
+        try await Task.sleep(for: .milliseconds(250))
+        worker.drain()
+        #expect(core.saved?.draft.text == "Maybe.", "taken back: its window no longer lets it go")
+        panel.handle(.escape)
+        worker.drain()
+        try await Task.sleep(for: .milliseconds(300))
+        worker.drain()
+        #expect(core.saved == nil, "closed past its take-back")
+        // An empty draft closed keeps nothing.
+        panel.handle(.write)
+        panel.compose.saveForQuit()
+        worker.drain()
+        #expect(core.saved != nil)
+        panel.handle(.escape)
+        worker.drain()
+        #expect(core.saved == nil)
+    }
+
+    // MARK: Sending a kept draft again
+
+    @Test func aDiscardTheCoreRefusesIsSaidAndTheDraftIsNotLost() async throws {
+        let core = FakeMailCore(sample: .desk, now: now)
+        let worker = ManualWorker()
+        let list = CatchUpModel(core: core, worker: worker, toastDuration: .milliseconds(100))
+        let panel = PanelModel(list: list)
+        list.start()
+        worker.drain()
+        _ = try core.send(Draft(replyTo: nil, from: "me@gmail.example", fromIsArrival: false,
+                                to: ["a@example.org"], subject: "Kept", text: "x", files: []), delay: 3600)
+        core.failOutgoing(1, "Offline.")
+        worker.drain()
+        #expect(panel.compose.subject == "Kept")
+        panel.handle(.escape)
+        core.failNextDiscard()
+        try await Task.sleep(for: .milliseconds(300))
+        worker.drain()
+        #expect(list.toast?.text == "The closed draft could not be let go: The store refused the change.")
+        #expect(!core.isDiscarded(1), "still kept: it comes back next time")
+    }
+
+    @Test func aDraftSentAgainLetsItsKeptCopyGoInTheSameStep() {
+        panel.handle(.write)
+        compose.choose("me@gmail.example")
+        compose.setTo("friend@example.org")
+        compose.setText("Again.")
+        panel.handle(.send)
+        worker.drain()
+        core.failOutgoing(1, "Offline.")
+        worker.drain()
+        panel.handle(.send)
+        // The queue and the discard are one call into the core: there is
+        // no moment with two copies, nor a discard whose failure is lost.
+        worker.step()
+        #expect(core.isDiscarded(1))
+        #expect(core.outboxIDs.count == 2)
+    }
+
+    @Test func anEarlyFailureReopensTheDraftOnceWhateverTheOrder() {
+        panel.handle(.write)
+        compose.choose("me@gmail.example")
+        compose.setTo("friend@example.org")
+        compose.setText("Once.")
+        panel.handle(.send)
+        // The send runs and the core reports its failure before the send's
+        // own answer reaches the main thread.
+        core.failOutgoingWhenQueued(1, "Refused at once.")
+        list.feed.outgoing(1, .failed("Refused at once."))
+        worker.drain()
+        #expect(compose.text == "Once.")
+        #expect(toast == "Not sent: Refused at once.")
+        panel.handle(.escape)
+        #expect(compose.draft == nil, "it came back once, not twice")
+        #expect(list.undoDepth == 1, "only the closed draft can be taken back")
+    }
+
     // MARK: Which account sends a reply
 
     @Test func aReplyMovesToTheAccountThatCanSendItsFromAndSaysSo() throws {
@@ -560,6 +764,24 @@ struct ComposeModelTests {
         worker.drain()
         core.releaseOutgoing()
         #expect(core.sentDrafts.first?.account == Sample.own)
+    }
+
+    @Test func aSendBeforeTheNewFromsAccountIsKnownGoesThroughTheRightOne() {
+        replyToMeta()
+        compose.togglePicker()
+        compose.choose("me@work.example")
+        worker.drain()
+        #expect(compose.account == "me@work.example")
+        // Back to an address the receiving account sends, and sent at once,
+        // before the window has heard which account that is.
+        compose.togglePicker()
+        compose.choose("facebook@mydomain.example")
+        compose.setText("Hi.")
+        panel.handle(.send)
+        worker.drain()
+        core.releaseOutgoing()
+        #expect(core.sentDrafts.first?.from == "facebook@mydomain.example")
+        #expect(core.sentDrafts.first?.account == Sample.own, "never the earlier From's account")
     }
 
     // MARK: Esc

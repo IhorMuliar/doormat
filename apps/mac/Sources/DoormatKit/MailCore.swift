@@ -76,6 +76,9 @@ public struct Draft: Equatable, Sendable {
 // A send that did not go out (failed, may not have been sent, taken back) whose draft the window has not taken back:
 // the draft as queued (its files are copies kept in the outbox), and why (nil when taken back).
 public struct UnfinishedDraft: Equatable, Sendable { public var id: Int64; public var draft: Draft; public var reason: String? }
+// The draft on screen, kept by the core so a quit or a crash never loses it: as typed (a reply's account is the
+// account that received it), and the unfinished send it came back from, if any.
+public struct SavedDraft: Equatable, Sendable { public var draft: Draft; public var entry: Int64? }
 public enum SenderKind: Equatable, Sendable { case account, identity, arrival }
 public struct SenderAddress: Equatable, Sendable { public var address: String; public var account: String; public var kind: SenderKind }
 public struct SenderChoices: Equatable, Sendable { public var addresses: [SenderAddress]; public var domains: [String] }  // any name @ a domain
@@ -101,9 +104,14 @@ public protocol MailCore: AnyObject, Sendable {
   func cachedFile(id: Int64) throws -> URL?
   func replyDraft(id: Int64) throws -> Draft
   func senders() throws -> SenderChoices
-  func send(_ draft: Draft, delay: TimeInterval) throws -> Int64   // queued for after `delay`; the outbox id
+  // Queued for after `delay`; the outbox id. The core picks the account from From and the receiving account.
+  // replacing: the unfinished send this draft came back from, let go in the same transaction (refused when it is
+  // itself on its way); clearsSavedDraft: the saved draft goes in the same transaction.
+  func send(_ draft: Draft, delay: TimeInterval, replacing: Int64?, clearsSavedDraft: Bool) throws -> Int64
+  func saveDraft(_ saved: SavedDraft?) throws   // the draft on screen (nil: none), in place of the one kept before
+  func savedDraft() throws -> SavedDraft?
   func unsubscribe(id: Int64, delay: TimeInterval) throws -> Int64  // erases the junk now, unsubscribes after `delay`
-  func cancelOutgoing(id: Int64) throws -> Bool   // false: already on its way or done; a send's draft is kept until discardOutgoing
+  func cancelOutgoing(id: Int64) throws -> Bool   // false: already on its way or done; a send's draft is kept until discardOutgoing; an unsubscribe's message is back in Junk
   func unfinishedDrafts() throws -> [UnfinishedDraft]   // oldest first; reads the outbox folder
   func discardOutgoing(id: Int64) throws -> Bool   // the unfinished draft is back on screen and was sent again or closed: its kept files go
   func sendingAccount(from: String, preferring: String?) throws -> String?   // the account that sends `from`: `preferring` when it can
@@ -120,6 +128,11 @@ public protocol MailCore: AnyObject, Sendable {
 }
 
 extension MailCore {
+  /// Queues a draft that replaces nothing (tests, tools).
+  public func send(_ draft: Draft, delay: TimeInterval) throws -> Int64 {
+    try send(draft, delay: delay, replacing: nil, clearsSavedDraft: false)
+  }
+
   /// Starts the sync without listening for arrivals (tests, tools).
   public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void) {
     start(onChange: onChange, onState: onState, onArrival: { _ in })

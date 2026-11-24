@@ -10,9 +10,12 @@ import Synchronization
 /// one-click unsubscribe only gets a toast saying why it is not offered.
 /// Otherwise the message leaves the list at once and the core erases it and
 /// queues the request for after `delay`; Z within that time cancels the
-/// request and puts the message back in Junk. If the request has already
-/// gone, Z still puts the message back and says so. A request that fails
-/// later puts the message back in Junk and says why.
+/// request, and the core puts the message back in Junk in the same
+/// transaction. If the request has already gone, Z still puts the message
+/// back and says so. A request that fails later, or is cancelled, is put
+/// back in Junk by the core itself, in the transaction that ends it, so it
+/// never stays in Trash for want of a window (one quit meanwhile); this
+/// model only reads the list again and says why, when it is there to.
 @MainActor
 @Observable
 public final class JunkModel {
@@ -147,8 +150,11 @@ public final class JunkModel {
                     progress.cancelled = answer
                     cancelled = answer
                 }
+                // Cancelled, the core put it back in Junk itself; gone
+                // already, it is moved back here.
+                if cancelled == true { return .cancelled }
                 try core.apply(.junk, to: ids)
-                return cancelled == true ? .cancelled : .alreadySent
+                return .alreadySent
             } catch {
                 return .failed(CatchUpModel.describe(error))
             }
@@ -172,25 +178,19 @@ public final class JunkModel {
         return true
     }
 
-    /// The core says how a queued request ended. Only ours count.
+    /// The core says how a queued request ended. Only ours count. A failed
+    /// one is back in Junk already (the core moved it with the failure):
+    /// the list is read, and the toast says why.
     private func ended(_ id: Int64, _ state: OutgoingState) {
         guard let request = queued.removeValue(forKey: id) else { return }
         guard case .failed(let why) = state else { return }
         if !request.backInJunk {
             request.backInJunk = true
-            // Nothing left to take back: the message goes back to Junk now.
+            // Nothing left to take back.
             if let entry = request.entry { list.takeBack.remove(entry) }
-            let core = self.core
-            let ids = request.row.ids
-            worker.submit({ Result { try core.apply(.junk, to: ids) } }) { [weak self] result in
-                guard let self else { return }
-                if case .failure(let error) = result {
-                    self.list.say("Not done: \(CatchUpModel.describe(error))", canTakeBack: false)
-                }
-                // Read, not put back by hand: a reload keeps the selection
-                // where the owner left it, ten seconds or more ago.
-                self.list.reload()
-            }
+            // Read, not put back by hand: a reload keeps the selection
+            // where the owner left it, ten seconds or more ago.
+            list.reload()
         }
         list.say(JunkText.failed(why), canTakeBack: false)
     }

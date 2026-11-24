@@ -171,6 +171,76 @@ struct SearchModelTests {
         #expect(s.items.map(\.id) == [2])
     }
 
+    @Test func aSyncRefreshWhilePagingNeitherDropsNorDuplicatesRows() {
+        let bulk = FakeMailCore(sample: .bulk(120), now: now)
+        let bulkList = CatchUpModel(core: bulk, worker: worker)
+        let s = PanelModel(list: bulkList).search
+        s.setQuery("order")
+        worker.drain()
+        let fiftieth = s.items[49].id
+        // New mail that matches arrives, and the core says so, while a
+        // page is on its way (asked after the old fiftieth row) and before
+        // it (the refresh asked first).
+        for pageFirst in [true, false] {
+            _ = bulk.deliver(Sample.Template(account: Sample.own, to: Sample.own, name: "Shop", email: "s@shop.example",
+                                             subject: "order 99\(pageFirst ? 1 : 2)", text: "x"),
+                             receivedAt: now.addingTimeInterval(pageFirst ? 60 : 120))
+            if pageFirst {
+                s.reached(49)
+                bulkList.feed.changed()
+            } else {
+                bulkList.feed.changed()
+                s.reached(49)
+            }
+            worker.drain()
+        }
+        // Paging goes on to the end, every row once, none missing.
+        for _ in 0..<5 {
+            s.reached(s.items.count - 1)
+            worker.drain()
+        }
+        let ids = s.items.map(\.id)
+        #expect(ids.count == 122)
+        #expect(Set(ids).count == ids.count, "no row twice")
+        #expect(ids.contains(fiftieth), "no row dropped")
+        #expect(!s.hasMore)
+        let dates = s.items.map(\.row.receivedAt)
+        #expect(dates == dates.sorted(by: >))
+    }
+
+    @Test func aStalePageStillEndsItsLoading() {
+        let bulk = FakeMailCore(sample: .bulk(120), now: now)
+        let bulkList = CatchUpModel(core: bulk, worker: worker)
+        let s = PanelModel(list: bulkList).search
+        s.setQuery("order")
+        worker.drain()
+        s.reached(49)
+        bulkList.feed.changed()
+        worker.drain()
+        #expect(s.items.count == 50, "the stale page was dropped")
+        s.reached(49)
+        worker.drain()
+        #expect(s.items.count == 100, "and paging was not stopped by it")
+    }
+
+    @Test func enterWaitsWhenARefreshMovedTheSelectionOntoAnUnseenLetter() throws {
+        type("pen")
+        search.handle(.next)
+        #expect(search.selectedID == 19)
+        core.vanish(19)
+        list.feed.changed()
+        settle()
+        #expect(search.selectedID == 9)
+        let nine = try #require(search.selected)
+        #expect(nine.row.place == .inbox && !nine.row.seen)
+        #expect(!search.handle(.open), "it would mark it seen, unlooked at")
+        #expect(!search.handle(.openMessage))
+        #expect(core.snapshot(of: 9)?.seen == false)
+        search.handle(.next)
+        search.handle(.previous)
+        #expect(search.handle(.open), "the owner moved: it opens")
+    }
+
     // MARK: Chips
 
     @Test func chipsShowForTwoOrMoreSendersAndFilter() {

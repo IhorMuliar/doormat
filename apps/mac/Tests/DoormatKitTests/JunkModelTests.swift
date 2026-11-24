@@ -228,17 +228,28 @@ struct JunkModelTests {
 
     @Test func aRefusedTakeBackCanBeTriedAgainWithoutAskingTwice() throws {
         let id = try #require(unsubscribe(10))
+        // On its way already: Z moves it back itself, and the store refuses.
+        core.state.withLock { $0.outbox[id]?.state = .sent }
         #expect(panel.handle(.takeBack))
         core.refuseNext = true
         worker.drain()
         #expect(list.toast?.text == "Not taken back: The store refused the change.")
         #expect(list.undoDepth == 1)
-        #expect(core.outgoingState(id) == .cancelled)
         #expect(!ids.contains(10), "read again: it is still erased")
         #expect(panel.handle(.takeBack))
         worker.drain()
         #expect(core.snapshot(of: 10)?.place == .junk)
-        #expect(list.toast?.text == "Taken back.", "the cancel had worked: not \"already sent\"")
+        #expect(list.toast?.text == "Back in Junk. The unsubscribe was already sent.", "what the cancel answered is kept")
+        #expect(ids.contains(10))
+    }
+
+    @Test func aCancelledUnsubscribeIsBackInJunkByTheCoreItself() throws {
+        let id = try #require(unsubscribe(10))
+        #expect(panel.handle(.takeBack))
+        worker.drain()
+        #expect(core.outgoingState(id) == .cancelled)
+        #expect(core.snapshot(of: 10)?.place == .junk)
+        #expect(!core.applied.contains(.junk), "the cancel moved it, in the same transaction")
         #expect(ids.contains(10))
     }
 
@@ -259,19 +270,30 @@ struct JunkModelTests {
         #expect(junk.waiting == 0)
     }
 
-    @Test func aFailedRequestSaysSoAndPutsTheMessageBackInJunk() throws {
+    @Test func aFailedRequestSaysSoAndTheCoreHasPutTheMessageBackInJunk() throws {
         let id = try #require(unsubscribe(10))
         select(12)
-        list.feed.outgoing(id, .failed("The server answered 500."))
+        core.failOutgoing(id, "The server answered 500.")
+        #expect(core.snapshot(of: 10)?.place == .junk, "the core moved it with the failure")
+        worker.drain()
         #expect(list.toast?.text == "Unsubscribe failed: The server answered 500.")
         #expect(list.toast?.canTakeBack == false)
         #expect(list.undoDepth == 0, "nothing left to take back")
         #expect(junk.waiting == 0)
-        worker.drain()
-        #expect(core.snapshot(of: 10)?.place == .junk)
+        #expect(!core.applied.contains(.junk), "the window moves nothing")
         #expect(ids.contains(10))
         #expect(list.selectedID == 12, "the selection stays where the owner left it")
         #expect(!panel.handle(.takeBack))
+    }
+
+    @Test func aFailureWithNoWindowToHearItStillLeavesTheMessageInJunk() throws {
+        // Queued before a restart: this window never queued it.
+        let id = try core.unsubscribe(id: 10, delay: 3600)
+        worker.drain()
+        core.failOutgoing(id, "The server answered 500.")
+        worker.drain()
+        #expect(core.snapshot(of: 10)?.place == .junk)
+        #expect(list.toast?.text != JunkText.failed("The server answered 500."), "not this window's to say")
     }
 
     @Test func aFailureAfterATakeBackDoesNotMoveItAgain() throws {

@@ -64,7 +64,11 @@ extension FakeMailCore {
 
     public func discardOutgoing(id: Int64) throws -> Bool {
         noteMainThread("discardOutgoing")
-        return state.withLock { s in
+        return try state.withLock { s in
+            if s.failNextDiscard {
+                s.failNextDiscard = false
+                throw FakeError.refused
+            }
             guard let e = s.outbox[id], case .send = e.kind, !e.discarded else { return false }
             switch e.state {
             case .failed, .cancelled:
@@ -80,28 +84,64 @@ extension FakeMailCore {
     }
 
     /// Queues the draft; it goes after `delay` (at once for 0). Refused
-    /// like the core refuses it: no sender, or nobody to send it to.
-    public func send(_ draft: Draft, delay: TimeInterval) throws -> Int64 {
+    /// like the core refuses it: no sender, or nobody to send it to, or a
+    /// draft it replaces that is itself on its way. As the core, it picks
+    /// the account itself: a reply's receiving account when that sends
+    /// From, else the one that does (recorded as the sent draft's
+    /// `account`). The entry it replaces is let go, and the saved draft
+    /// cleared, at once with it.
+    public func send(_ draft: Draft, delay: TimeInterval, replacing: Int64?, clearsSavedDraft: Bool) throws -> Int64 {
         noteMainThread("send")
         guard let from = draft.from, from.contains("@") else { throw FakeError.invalid("Choose who this is from first.") }
         guard !draft.to.isEmpty, draft.to.allSatisfy({ $0.contains("@") }) else { throw FakeError.invalid("Add who it is to.") }
-        return queueOutgoing(.send(draft), delay: delay)
+        var sending = draft
+        try state.withLock { s in
+            if s.refuseNextSend {
+                s.refuseNextSend = false
+                throw FakeError.refused
+            }
+            if let old = replacing, let e = s.outbox[old] {
+                switch e.state {
+                case .failed?, .cancelled?: s.outbox[old]?.discarded = true
+                default: throw FakeError.invalid("This draft is already on its way; it was not sent again.")
+                }
+            }
+            if clearsSavedDraft { s.saved = nil }
+            let receiving = draft.replyTo.flatMap { s.messages[$0]?.row.account }
+            sending.account = Self.account(sending: from, preferring: receiving)
+        }
+        return queueOutgoing(.send(sending), delay: delay)
     }
 
+    public func saveDraft(_ saved: SavedDraft?) throws {
+        state.withLock { $0.saved = saved }
+    }
+
+    public func savedDraft() throws -> SavedDraft? {
+        state.withLock { $0.saved }
+    }
+
+    /// An unsubscribe taken back puts its message back in Junk, as the
+    /// core does in the same transaction.
     public func cancelOutgoing(id: Int64) throws -> Bool {
         state.withLock { s in
             guard let entry = s.outbox[id], entry.state == nil else { return false }
             s.outbox[id]?.state = .cancelled
+            if case .unsubscribe(let m) = entry.kind, s.messages[m]?.row.place == .trash { s.messages[m]?.row.place = .junk }
             return true
         }
     }
 
     func queueOutgoing(_ kind: Outgoing.Kind, delay: TimeInterval) -> Int64 {
-        let id = state.withLock { s in
+        let (id, failed) = state.withLock { s in
             defer { s.nextOutboxID += 1 }
-            s.outbox[s.nextOutboxID] = Outgoing(kind: kind, due: Date().addingTimeInterval(max(0, delay)), state: nil)
-            return s.nextOutboxID
+            let id = s.nextOutboxID
+            let failed = s.failOnQueue.removeValue(forKey: id)
+            s.outbox[id] = Outgoing(kind: kind, due: Date().addingTimeInterval(max(0, delay)),
+                                    state: failed.map { .failed($0) })
+            return (id, failed != nil)
         }
+        if failed { return id }
         queue.asyncAfter(deadline: .now() + max(0, delay)) { [weak self] in self?.deliverOutgoing(id) }
         return id
     }
@@ -135,15 +175,29 @@ extension FakeMailCore {
     /// How an outbox entry stands: nil while it waits.
     func outgoingState(_ id: Int64) -> OutgoingState? { state.withLock { $0.outbox[id]?.state } }
 
-    /// A waiting send fails for good, as the core would report it.
+    /// A waiting send fails for good, as the core would report it; an
+    /// unsubscribe's message goes back to Junk with it, as in the core.
     func failOutgoing(_ id: Int64, _ why: String) {
         let onOutgoing = state.withLock { s -> (@Sendable (Int64, OutgoingState) -> Void)? in
-            guard s.outbox[id]?.state == nil else { return nil }
+            guard let entry = s.outbox[id], entry.state == nil else { return nil }
             s.outbox[id]?.state = .failed(why)
+            if case .unsubscribe(let m) = entry.kind, s.messages[m]?.row.place == .trash { s.messages[m]?.row.place = .junk }
             return s.onOutgoing
         }
         onOutgoing?(id, .failed(why))
     }
+
+    /// The draft the window saved.
+    var saved: SavedDraft? { state.withLock { $0.saved } }
+
+    /// The next `discardOutgoing` fails.
+    func failNextDiscard() { state.withLock { $0.failNextDiscard = true } }
+
+    /// Entry `id` fails as soon as it is queued; the test reports it.
+    func failOutgoingWhenQueued(_ id: Int64, _ why: String) { state.withLock { $0.failOnQueue[id] = why } }
+
+    /// The next `send` is refused by the store.
+    func refuseNextSend() { state.withLock { $0.refuseNextSend = true } }
 
     /// Whether the draft of outbox entry `id` was discarded.
     func isDiscarded(_ id: Int64) -> Bool { state.withLock { $0.outbox[id]?.discarded ?? false } }

@@ -47,6 +47,80 @@ struct PanelModelTests {
         #expect(!panel.handle(.escape), "the panel hides")
     }
 
+    // MARK: Second review
+
+    /// Selects 3, then a sync removes it: the selection moves to 4 without
+    /// the owner choosing it.
+    private func syncMovesTheSelectionOntoFour() {
+        while list.selectedID != 3, list.handle(.next) {}
+        core.vanish(3)
+        list.reload()
+        worker.drain()
+        #expect(list.selectedID == 4)
+        #expect(list.destructiveKeysHeld)
+    }
+
+    @Test func pIsHeldLikeDeleteAfterASyncMovedTheSelection() {
+        syncMovesTheSelectionOntoFour()
+        #expect(!panel.handle(.pin))
+        worker.drain()
+        #expect(core.snapshot(of: 4)?.place == .inbox, "not pinned blind")
+        #expect(list.row(id: 4) != nil)
+        list.selectionShown(4)
+        #expect(!panel.handle(.pin), "still the moment after it was shown")
+        #expect(panel.handle(.next) && panel.handle(.previous), "the owner moves: the wait ends")
+        #expect(panel.handle(.pin))
+        worker.drain()
+        #expect(core.snapshot(of: 4)?.place != .inbox, "pinned")
+    }
+
+    @Test func everyKeyThatChangesTheMovedSelectionIsHeld() throws {
+        syncMovesTheSelectionOntoFour()
+        let four = try #require(list.row(id: 4))
+        #expect(!four.seen)
+        for command in [PanelCommand.putAway, .erase, .pin, .open] {
+            #expect(!panel.handle(command), "\(command)")
+        }
+        worker.drain()
+        #expect(core.snapshot(of: 4)?.seen == false, "Enter would have marked it seen")
+        #expect(core.snapshot(of: 4)?.place == .inbox)
+        #expect(list.openID == nil)
+        // Keys that change nothing still work.
+        #expect(panel.handle(.reply))
+        #expect(panel.compose.replyingTo == 4)
+    }
+
+    @Test func returnInTheEmptySearchFieldOverTheListOpensNothing() {
+        panel.focusSearch()
+        #expect(panel.view == .list)
+        #expect(panel.wantsSearchFocus)
+        #expect(!panel.handle(.open), "the prototype opens nothing here")
+        #expect(list.openID == nil)
+        #expect(panel.handle(.next), "the arrows still move the list")
+        #expect(list.selectedID == 2)
+        panel.leaveSearchField()
+        #expect(panel.handle(.open))
+        #expect(list.openID == 2)
+    }
+
+    @Test func zTakesBackTheOwnersLastActionNotTheOneTheCoreFinishedLast() {
+        // A banner's Put away, then ⌫ on the list before the core answered
+        // the banner: Z takes back the ⌫ first.
+        list.putAwayFromNotification(5, copying: false)
+        #expect(list.selectedID == 1)
+        #expect(panel.handle(.putAway))
+        worker.drain()
+        #expect(core.snapshot(of: 5)?.place == .archive)
+        #expect(core.snapshot(of: 1)?.place == .archive)
+        #expect(panel.handle(.takeBack))
+        worker.drain()
+        #expect(core.snapshot(of: 1)?.place == .inbox, "the newest of the owner's actions")
+        #expect(core.snapshot(of: 5)?.place == .archive)
+        #expect(panel.handle(.takeBack))
+        worker.drain()
+        #expect(core.snapshot(of: 5)?.place == .inbox)
+    }
+
     @Test func listKeysStillGoToTheList() {
         #expect(panel.handle(.next))
         #expect(list.selectedID == 2)
@@ -351,5 +425,29 @@ struct ListHookTests {
         #expect(!list.show(4), "not while a letter is alone")
         list.finishSingleLetter()
         #expect(list.single == nil && finished == 1)
+    }
+}
+
+/// The take-back stack's order.
+@MainActor
+struct TakeBackOrderTests {
+    @Test func entriesKeepTheOrderTheOwnerActedInAndARefusedOneGoesBackToItsPlace() {
+        let stack = TakeBack()
+        var undone: [String] = []
+        let refuse = ActionOutcome()
+        func entry(_ name: String) -> @MainActor (TakeBack.Entry) -> Bool { { _ in undone.append(name); return true } }
+        stack.push(outcome: ActionOutcome(), undo: entry("a"))
+        let banner = stack.reserve()
+        stack.push(outcome: ActionOutcome(), undo: entry("b"))
+        // The banner's action was taken before b; its entry comes later.
+        stack.push(outcome: ActionOutcome(), at: banner, undo: entry("banner"))
+        var refused: TakeBack.Entry?
+        refused = stack.push(outcome: refuse) { e in undone.append("c"); refused = e; return true }
+        #expect(stack.takeBackLast())
+        // c's inverse is refused after d was done: c goes back under d.
+        stack.push(outcome: ActionOutcome(), undo: entry("d"))
+        if let refused { stack.restore(refused) }
+        while stack.takeBackLast() {}
+        #expect(undone == ["c", "d", "c", "b", "banner", "a"])
     }
 }

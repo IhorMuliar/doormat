@@ -16,8 +16,10 @@ import Synchronization
 /// Selection is held by message id, never by position, so a background reload
 /// that inserts new mail above keeps the same letter under the next key press.
 /// When a reload does change which letter is selected (the selected one was
-/// removed by a sync), destructive keys are held for a moment and until the
-/// list has shown the new selection: every delete is a look at that row.
+/// removed by a sync), every key that would change that letter is held for
+/// a moment and until the list has shown the new selection (⌫, ⇧⌫, i, C on
+/// the mat, P, U, and Enter on an unseen letter, which marks it seen): every
+/// change is a look at that row.
 ///
 /// A notification opens one letter on its own (`single`, the prototype's
 /// `fromNotif`): the panel shows just that letter with the keys of an opened
@@ -60,7 +62,8 @@ public final class CatchUpModel {
 
     /// How many actions Z can take back, oldest dropped first.
     public static let undoLimit = TakeBack.limit
-    /// How long ⌫, ⇧⌫ and i are held after a reload moved the selection.
+    /// How long the keys that change the selected letter are held after a
+    /// reload moved the selection.
     public static let selectionGrace: TimeInterval = 0.4
 
     // MARK: State the views draw
@@ -135,7 +138,8 @@ public final class CatchUpModel {
     public let core: any MailCore
     public let worker: any CoreWorker
     private let limit: Int
-    private let now: @Sendable () -> TimeInterval
+    /// The model's monotonic clock, which other parts' holds share.
+    let now: @Sendable () -> TimeInterval
     private let copyText: @MainActor (String) -> Void
     /// True once a list has come from the core.
     @ObservationIgnored private var listedOnce = false
@@ -188,7 +192,9 @@ public final class CatchUpModel {
     public var selectedRow: MailRow? { selectedID.flatMap(row(id:)) }
     /// How many actions Z would take back now (any part's).
     public var undoDepth: Int { takeBack.depth }
-    /// ⌫, ⇧⌫ and i do nothing now: a reload just moved the selection.
+    /// The keys that change the selected letter do nothing now (⌫, ⇧⌫, i,
+    /// C on the mat, P, U, Enter on an unseen letter): a reload just moved
+    /// the selection. Other parts acting on the selection ask this too.
     public var destructiveKeysHeld: Bool { selectionAwaitingDisplay != nil || now() < heldUntil }
 
     /// The list has shown `id` as the selection (called by the table after
@@ -440,9 +446,16 @@ public final class CatchUpModel {
         selectionAwaitingDisplay = nil
     }
 
+    /// Enter. Opening an unseen mat letter marks it seen, so it waits out
+    /// the hold like the other keys that change the letter.
     private func toggleOpen() -> Bool {
         guard let id = selectedID else { return false }
-        if openID == id { close() } else { open(id) }
+        if openID == id {
+            close()
+            return true
+        }
+        if let row = row(id: id), row.place != .junk, !row.seen, destructiveKeysHeld { return false }
+        open(id)
         return true
     }
 
@@ -784,8 +797,12 @@ public final class CatchUpModel {
     /// again. If it was the selected row of the open list, the keys that act
     /// on the selection wait as after a sync, since the owner did not choose
     /// the next row.
+    ///
+    /// Its take-back entry takes the place of when the button was pressed,
+    /// not of when the core answered: a key pressed meanwhile is newer.
     public func putAwayFromNotification(_ id: Int64, copying: Bool) {
         let core = self.core
+        let place = takeBack.reserve()
         worker.submit({ Result { try core.putAwayIfWaiting(id: id) } }) { [weak self] result in
             guard let self else { return }
             switch result {
@@ -795,7 +812,7 @@ public final class CatchUpModel {
                 let shown = self.row(id: id) ?? self.single.flatMap { $0.id == id ? $0 : nil } ?? row
                 self.remove(shown, byOwner: false)
                 self.counts.inbox = max(0, self.counts.inbox - 1)
-                self.recordDone(.putAway, row: shown)
+                self.recordDone(.putAway, row: shown, at: place)
                 self.showToast(code.map { "Copied \($0) and put away." } ?? "Put away. Search finds it.", canTakeBack: true)
                 self.statusChanged()
                 self.mailChanged()
@@ -898,10 +915,10 @@ public final class CatchUpModel {
     /// core refuses it, its entry is dropped, the list is read again (which
     /// puts the row back where it really is) and the toast says why.
     /// A take-back entry for an action the core has already carried out.
-    private func recordDone(_ kind: UndoKind, row: MailRow) {
+    private func recordDone(_ kind: UndoKind, row: MailRow, at place: TakeBack.Place) {
         let outcome = ActionOutcome()
         outcome.record(true)
-        takeBack.push(outcome: outcome) { [weak self] entry in self?.undo(kind, row, entry) ?? false }
+        takeBack.push(outcome: outcome, at: place) { [weak self] entry in self?.undo(kind, row, entry) ?? false }
         takeBack.trim()
     }
 

@@ -138,7 +138,10 @@ struct FakeFeatureTests {
         #expect(try !core.cancelOutgoing(id: cancelled))
         core.releaseOutgoing()
         core.releaseOutgoing()
-        #expect(core.sentDrafts == [draft])
+        // Sent through the account the core picked for its From.
+        var went = draft
+        went.account = "me@mydomain.example"
+        #expect(core.sentDrafts == [went])
         #expect(heard.withLock { $0.map(\.0) } == [kept])
         #expect(try !core.cancelOutgoing(id: kept), "already sent")
         #expect(core.outgoingState(cancelled) == .cancelled)

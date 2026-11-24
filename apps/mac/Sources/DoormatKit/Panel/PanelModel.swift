@@ -267,11 +267,17 @@ public final class PanelModel {
             guard let row = list.selectedRow, row.place != .junk else { return false }
             return compose.reply(to: row)
         case .pin:
-            guard let row = list.selectedRow, row.place == .inbox else { return false }
+            // It takes the selected letter off the mat: held like ⌫ after a
+            // sync moved the selection.
+            guard let row = list.selectedRow, row.place == .inbox, !list.destructiveKeysHeld else { return false }
             return board.pin(row)
         case .unsubscribe:
             guard let row = list.selectedRow, row.place == .junk else { return false }
             return junk.unsubscribe(row)
+        case .open where search.fieldWanted:
+            // Return in the search field over the list, nothing typed: the
+            // prototype opens nothing (only results and the board open).
+            return false
         default:
             guard let mapped = Self.listCommand(command) else { return false }
             return list.handle(mapped)

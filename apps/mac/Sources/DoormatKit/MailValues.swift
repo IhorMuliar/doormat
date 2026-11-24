@@ -133,6 +133,12 @@ extension UnfinishedDraft {
     }
 }
 
+extension SavedDraft {
+    public static func make(draft: Draft, entry: Int64?) -> SavedDraft {
+        SavedDraft(draft: draft, entry: entry)
+    }
+}
+
 extension SenderAddress {
     public static func make(address: String, account: String, kind: SenderKind) -> SenderAddress {
         SenderAddress(address: address, account: account, kind: kind)

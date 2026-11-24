@@ -40,7 +40,11 @@ public final class UnavailableCore: MailCore {
     public func cachedFile(id: Int64) throws -> URL? { throw Unavailable(reason: reason) }
     public func replyDraft(id: Int64) throws -> Draft { throw Unavailable(reason: reason) }
     public func senders() throws -> SenderChoices { throw Unavailable(reason: reason) }
-    public func send(_ draft: Draft, delay: TimeInterval) throws -> Int64 { throw Unavailable(reason: reason) }
+    public func send(_ draft: Draft, delay: TimeInterval, replacing: Int64?, clearsSavedDraft: Bool) throws -> Int64 {
+        throw Unavailable(reason: reason)
+    }
+    public func saveDraft(_ saved: SavedDraft?) throws { throw Unavailable(reason: reason) }
+    public func savedDraft() throws -> SavedDraft? { throw Unavailable(reason: reason) }
     public func unsubscribe(id: Int64, delay: TimeInterval) throws -> Int64 { throw Unavailable(reason: reason) }
     public func cancelOutgoing(id: Int64) throws -> Bool { throw Unavailable(reason: reason) }
     public func unfinishedDrafts() throws -> [UnfinishedDraft] { throw Unavailable(reason: reason) }

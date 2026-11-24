@@ -15,6 +15,17 @@ import Synchronization
 /// what the table draws (`SearchItem`, marks as UTF-16 ranges) on the
 /// worker too, so the main thread only assigns it.
 ///
+/// A further page belongs to the question whose first page is on screen
+/// (its query, Files mode, sender filter and serial) and to the last row
+/// of that page it was asked after: an answer to anything else, a refresh
+/// after a sync among them, is dropped (it would leave a gap or a row
+/// twice), and every answer, stale or not, ends its own loading, so paging
+/// never stops for good.
+///
+/// When a refresh moves the selection (the selected result left the
+/// results), Enter and ⌘O, which mark an unseen mat letter seen as they
+/// show it, wait as the list's keys do (`CatchUpModel.selectionGrace`).
+///
 /// Enter on a result, as the prototype's `openFound`: a letter on the mat
 /// or in Junk is shown in the list (search cleared); a pin opens as the
 /// board opens it (its actions are the board's); anything else opens on
@@ -84,7 +95,13 @@ public final class SearchModel: PanelPart {
     /// questions already overtaken.
     @ObservationIgnored private let newest = Newest()
     @ObservationIgnored private var serial = 0
-    @ObservationIgnored private var loadingMore = false
+    /// The serial whose first page is on screen.
+    @ObservationIgnored private var shownSerial = 0
+    /// The page request on its way, if any (its own number).
+    @ObservationIgnored private var loadingPage: Int?
+    @ObservationIgnored private var pageNumber = 0
+    /// Enter and ⌘O wait until then (a refresh moved the selection).
+    @ObservationIgnored private var heldUntil: TimeInterval = 0
     @ObservationIgnored private var letterSerial = 0
     /// What to do with a file once the core has fetched it.
     @ObservationIgnored private var wanted: [Int64: Set<FileIntent>] = [:]
@@ -199,10 +216,13 @@ public final class SearchModel: PanelPart {
         case .previous: return move(by: -1)
         case .open:
             guard let item = selected else { return false }
-            if item.isFile { showFile(item) } else { open(item.row) }
+            if item.isFile { showFile(item) } else {
+                guard !held(item.row) else { return false }
+                open(item.row)
+            }
             return true
         case .openMessage:
-            guard let item = selected else { return false }
+            guard let item = selected, !held(item.row) else { return false }
             open(item.row)
             return true
         case .save:
@@ -221,8 +241,15 @@ public final class SearchModel: PanelPart {
     /// A click on a result: selected and opened, as Enter does.
     public func click(_ id: Int64) {
         guard items.contains(where: { $0.id == id }) else { return }
+        heldUntil = 0
         select(id)
         _ = handle(.open)
+    }
+
+    /// Opening `row` would mark an unseen mat letter seen, and a refresh
+    /// has just moved the selection onto it.
+    private func held(_ row: MailRow) -> Bool {
+        row.place == .inbox && !row.seen && list.now() < heldUntil
     }
 
     /// The table shows the row at `index`: near the end, more are asked for.
@@ -270,7 +297,7 @@ public final class SearchModel: PanelPart {
     /// A new question: the first page of what is typed now.
     private func restart() {
         preview = nil
-        loadingMore = false
+        loadingPage = nil
         guard isActive else {
             serial += 1
             newest.set(serial)
@@ -311,6 +338,8 @@ public final class SearchModel: PanelPart {
         serial += 1
         let mine = serial
         newest.set(mine)
+        // A page on its way belongs to the first page being replaced.
+        loadingPage = nil
         let job = question(after: nil, limit: limit, mine: mine)
         worker.submit(job) { [weak self] reply in
             guard let self, self.serial == mine else { return }
@@ -330,22 +359,34 @@ public final class SearchModel: PanelPart {
                 if let senders = answer.senders, self.senders != senders { self.senders = senders }
                 self.hasMore = answer.full
                 self.answered = true
+                self.shownSerial = mine
                 let keepID = keep.flatMap { id in answer.items.contains { $0.id == id } ? id : nil }
-                self.selectedID = keepID ?? answer.items.first?.id
+                let chosen = keepID ?? answer.items.first?.id
+                if keep != nil, keepID == nil, chosen != nil, chosen != self.selectedID {
+                    // A refresh moved the selection, not the owner.
+                    self.heldUntil = self.list.now() + CatchUpModel.selectionGrace
+                }
+                self.selectedID = chosen
                 if let preview = self.preview, !answer.items.contains(where: { $0.id == preview.id }) { self.preview = nil }
             }
         }
     }
 
-    /// The next page, after the last result.
+    /// The next page, after the last result of the first page on screen
+    /// (only once the newest question's first page is there).
     private func loadMore() {
-        guard hasMore, !loadingMore, answered, let last = items.last else { return }
-        loadingMore = true
+        guard hasMore, loadingPage == nil, answered, shownSerial == serial, let last = items.last else { return }
+        pageNumber += 1
+        let page = pageNumber
+        loadingPage = page
         let mine = serial
         let job = question(after: last.after, limit: Self.pageSize, mine: mine)
         worker.submit(job) { [weak self] reply in
-            guard let self, self.serial == mine else { return }
-            self.loadingMore = false
+            guard let self else { return }
+            // Every answer ends its own loading, stale or not.
+            if self.loadingPage == page { self.loadingPage = nil }
+            // Only for the question and the rows it was asked after.
+            guard self.serial == mine, self.shownSerial == mine, self.items.last?.id == last.id else { return }
             guard case .answer(let answer) = reply else {
                 self.hasMore = false
                 return
@@ -389,6 +430,7 @@ public final class SearchModel: PanelPart {
 
     private func move(by step: Int) -> Bool {
         guard !items.isEmpty else { return false }
+        heldUntil = 0
         preview = nil
         let current = selectedID.flatMap { id in items.firstIndex { $0.id == id } }
         let target = current.map { min(max($0 + step, 0), items.count - 1) } ?? 0

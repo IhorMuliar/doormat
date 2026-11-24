@@ -24,9 +24,19 @@ import Synchronization
 /// back at once; drafts left from before the app started wait quietly and
 /// the newest opens when the owner next opens the panel.
 ///
-/// A reply goes through the account that received the letter. When the
-/// owner picks or types a From that account cannot send as, the reply moves
-/// to the account that can, and the toast says so.
+/// The draft on screen is kept by the core too (`saveDraft`), written on the
+/// worker shortly after each change and at quit (`saveForQuit`), so a quit
+/// or a crash never loses it: the next time the app starts, it opens when
+/// the panel is first shown. It goes from the core when its send is queued
+/// (in the same transaction) or when it is closed and its take-back window
+/// has passed. One draft is kept: the one on screen (or the one just
+/// closed, or just sent and not yet queued).
+///
+/// A reply goes through the account that received the letter. The core
+/// decides that when the send is queued, from the From and the receiving
+/// account, so it can never be an account worked out for an earlier From.
+/// When the owner picks or types a From that account cannot send as, the
+/// toast says which account the reply moves to.
 ///
 /// A reply is written in place while its letter is on screen (the list's
 /// open row, the letter a notification opened, a letter the board or
@@ -38,6 +48,9 @@ import Synchronization
 public final class ComposeModel: PanelPart {
     /// How long a send waits in the outbox, so it can be taken back.
     public nonisolated static let sendDelay: TimeInterval = 10
+    /// How long after the last change the draft on screen is written to the
+    /// core (tests set their own).
+    @ObservationIgnored public var saveDelay: Duration = .milliseconds(500)
     /// The most a draft's files may add up to (the core's `MAX_ATTACHMENTS`).
     public nonisolated static let fileLimit: Int64 = 25 * 1024 * 1024
 
@@ -100,6 +113,8 @@ public final class ComposeModel: PanelPart {
         var receiving: String? = nil
         /// Why it came back, said when it opens from the queue.
         var reason: String? = nil
+        /// It is the draft the core kept as saved (restored at start).
+        var fromSlot = false
     }
 
     /// A send in the outbox: its take-back entry and the draft it was.
@@ -122,6 +137,16 @@ public final class ComposeModel: PanelPart {
     /// Drafts left from before the app started, newest first, until the
     /// panel is next shown.
     @ObservationIgnored private var leftOver: [Kept] = []
+    /// Outbox entries whose failure was heard before the call that queued
+    /// them came back: the draft to reopen if the core no longer has it.
+    @ObservationIgnored private var heardEarly: [Int64: Kept] = [:]
+    /// Each draft opened gets its own number; the saved draft in the core
+    /// is (an earlier version of) the draft with `slotHolder`'s number.
+    @ObservationIgnored private var draftNumber = 0
+    @ObservationIgnored private var slotHolder: Int?
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+    /// The draft whose saving failed was said so once.
+    @ObservationIgnored private var saveFailureSaid: Int?
 
     public init(core: any MailCore, worker: any CoreWorker, list: CatchUpModel) {
         self.core = core
@@ -241,6 +266,7 @@ public final class ComposeModel: PanelPart {
                 self.base = b
                 self.subject = made.subject
                 self.arrival = made.fromIsArrival ? made.from : nil
+                self.changed()
                 if made.from == nil {
                     self.picking = true
                     self.requestFocus(self.domains.isEmpty ? .text : .alias)
@@ -263,10 +289,10 @@ public final class ComposeModel: PanelPart {
 
     // MARK: Typing and choosing
 
-    public func setTo(_ value: String) { to = value }
-    public func setSubject(_ value: String) { subject = value }
-    public func setText(_ value: String) { text = value }
-    public func setAlias(_ value: String) { alias = value }
+    public func setTo(_ value: String) { to = value; changed() }
+    public func setSubject(_ value: String) { subject = value; changed() }
+    public func setText(_ value: String) { text = value; changed() }
+    public func setAlias(_ value: String) { alias = value; changed() }
 
     /// The From button: the picker opens (focus on the name) or closes.
     public func togglePicker() {
@@ -284,6 +310,7 @@ public final class ComposeModel: PanelPart {
         picking = false
         requestFocus(afterFrom)
         resolveAccount(address)
+        changed()
     }
 
     /// "Use" (or Enter in the name field): any name at one of the owner's
@@ -303,12 +330,15 @@ public final class ComposeModel: PanelPart {
         picking = false
         requestFocus(afterFrom)
         resolveAccount("\(name)@\(domain)")
+        changed()
     }
 
     /// A reply's From changed: the account that received the letter sends
     /// it when it can; otherwise it moves to the account that can, and the
-    /// toast says so, so it never moves silently. New mail goes through
-    /// whichever account sends its From.
+    /// toast says so, so it never moves silently. Only what is shown: the
+    /// core decides the account again when the send is queued, so a send
+    /// made before this answer never goes through an earlier From's
+    /// account.
     private func resolveAccount(_ address: String) {
         guard isReply, let receiving else { return }
         let core = self.core
@@ -337,6 +367,7 @@ public final class ComposeModel: PanelPart {
         b.files += new
         base = b
         requestFocus(.text)
+        changed()
     }
 
     // MARK: PanelPart
@@ -381,7 +412,16 @@ public final class ComposeModel: PanelPart {
         out.to = recipients
         out.subject = isNew ? subject : base.subject
         out.text = text
+        // The core decides the account from From and the receiving one.
+        out.account = isNew ? nil : receiving ?? base.account
         let kept = keep()
+        // What the core keeps as saved until the send is queued: the
+        // final text, so a failure the window never hears of (a quit
+        // first) still leaves the draft to come back.
+        saveTask?.cancel()
+        saveTask = nil
+        let saved = savedForm()
+        let holder = draftNumber
         // The kept draft this was reopened from: let go once this send is queued.
         let previous = kept.entry
         var queuedKept = kept
@@ -396,6 +436,7 @@ public final class ComposeModel: PanelPart {
         let putsAway = shown?.place == .inbox
         let wasSingle = id != nil && list.single?.id == id
         shut()
+        slotHolder = holder
         var back: MailRow?
         if let id {
             if putsAway { back = list.takeOff(id) ?? shown } else { closeLetter(id) }
@@ -413,15 +454,16 @@ public final class ComposeModel: PanelPart {
         worker.submit({ () -> SendResult in
             let outboxID: Int64
             do {
-                outboxID = try core.send(sending, delay: Self.sendDelay)
+                if let saved { try core.saveDraft(saved) }
+                // Sent again, the draft it came back from is let go, and
+                // the saved draft goes, in the transaction that queues it.
+                outboxID = try core.send(sending, delay: Self.sendDelay, replacing: previous, clearsSavedDraft: true)
             } catch {
                 outcome.record(false)
                 return .refused(CatchUpModel.describe(error))
             }
             record.id = outboxID
             outcome.record(true)
-            // Sent again: the draft it came back as is let go.
-            if let previous { _ = try? core.discardOutgoing(id: previous) }
             guard putsAway else { return .queued(outboxID, nil) }
             do {
                 try core.apply(.putAway, to: ids)
@@ -436,12 +478,24 @@ public final class ComposeModel: PanelPart {
             switch result {
             case .queued(let outboxID, let problem):
                 if let previous { self.known.remove(previous) }
-                self.queued[outboxID] = Queued(entry: entry, kept: queuedKept)
-                self.list.takeBack.trim()
+                if self.slotHolder == holder { self.slotHolder = nil }
                 if let problem {
                     self.say("Not done: \(problem)")
                     self.list.reload()
                 }
+                if self.known.contains(outboxID) {
+                    // Its failure was heard before this answer, and its draft
+                    // is coming back that way: once, not twice.
+                    self.list.takeBack.remove(entry)
+                    if self.heardEarly[outboxID] == nil {
+                        var back = queuedKept
+                        back.entry = outboxID
+                        self.heardEarly[outboxID] = back
+                    }
+                    return
+                }
+                self.queued[outboxID] = Queued(entry: entry, kept: queuedKept)
+                self.list.takeBack.trim()
                 // Ended before this answer came back: heard now.
                 if let state = self.list.feed.ended(outboxID) { self.outgoing(outboxID, state) }
             case .refused(let why):
@@ -526,13 +580,21 @@ public final class ComposeModel: PanelPart {
             if !kept.base.files.isEmpty { useKeptFiles(of: id) }
             return
         }
-        guard case .failed = state, !known.contains(id) else { return }
+        guard case .failed(let why) = state, !known.contains(id) else { return }
         known.insert(id)
         let core = self.core
         worker.submit({ (try? core.unfinishedDrafts())?.first { $0.id == id } }) { [weak self] found in
             guard let self else { return }
+            let early = self.heardEarly.removeValue(forKey: id)
             guard let found else {
-                self.known.remove(id)
+                // Not kept by the core (any more): the draft as this part
+                // queued it, if it did; else it is not this part's.
+                if let early {
+                    self.reopen(early)
+                    self.say("Not sent: \(why)")
+                } else {
+                    self.known.remove(id)
+                }
                 return
             }
             self.reopen(Self.kept(found))
@@ -556,10 +618,20 @@ public final class ComposeModel: PanelPart {
 
     /// Drafts of sends that did not go out before the app started: kept
     /// quietly, newest first, until the panel is next shown.
+    ///
+    /// The draft saved in the core (on screen when the app last stopped)
+    /// is the newest; the kept copy of the send it came back from, if any,
+    /// is the same draft before its edits, and does not come back twice.
     private func loadUnfinished() {
         let core = self.core
-        worker.submit({ (try? core.unfinishedDrafts()) ?? [] }) { [weak self] drafts in
+        worker.submit({ () -> (SavedDraft?, [UnfinishedDraft]) in
+            ((try? core.savedDraft()) ?? nil, (try? core.unfinishedDrafts()) ?? [])
+        }) { [weak self] saved, drafts in
             guard let self else { return }
+            if let saved {
+                if let entry = saved.entry { self.known.insert(entry) }
+                self.leftOver.append(Self.kept(saved))
+            }
             for d in drafts.reversed() where !self.known.contains(d.id) {
                 self.known.insert(d.id)
                 self.leftOver.append(Self.kept(d))
@@ -591,8 +663,20 @@ public final class ComposeModel: PanelPart {
                     receiving: d.replyTo == nil ? nil : d.account, reason: u.reason ?? "")
     }
 
+    /// The draft the core kept as saved, ready to open.
+    private static func kept(_ saved: SavedDraft) -> Kept {
+        let d = saved.draft
+        return Kept(base: d, to: d.replyTo == nil ? d.to.joined(separator: ", ") : "", subject: d.subject, text: d.text,
+                    alias: "", arrival: d.fromIsArrival ? d.from : nil, picking: d.from == nil, entry: saved.entry,
+                    receiving: d.replyTo == nil ? nil : d.account, reason: nil, fromSlot: true)
+    }
+
     /// Why a kept draft is back, when it opens from the queue.
     private func sayWhyBack(_ kept: Kept) {
+        if kept.fromSlot {
+            say("Back in your draft.")
+            return
+        }
         guard let reason = kept.reason else { return }
         say(reason.isEmpty ? "Back in your draft. Nothing was sent." : "Not sent: \(reason)")
     }
@@ -603,10 +687,16 @@ public final class ComposeModel: PanelPart {
     private func cancel() -> Bool {
         guard base != nil else { return false }
         let kept = keep()
-        shut()
+        let holder = draftNumber
         let wrote = !kept.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || (kept.base.replyTo == nil && !kept.to.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             || kept.entry != nil
+        // Closed with something written: the core keeps it as it is now
+        // until its take-back window has passed. Nothing written: nothing
+        // to keep.
+        if wrote { saveNow() } else { saveTask?.cancel(); saveTask = nil }
+        shut()
+        if !wrote { clearSlot(ifHeldBy: holder) }
         if wrote {
             let outcome = ActionOutcome()
             outcome.record(true)
@@ -620,25 +710,117 @@ public final class ComposeModel: PanelPart {
             }
             list.takeBack.trim()
             say("Draft closed.", canTakeBack: true)
-            if let id = kept.entry { discardWhenClosed(id, pushed, closed) }
+            letGoWhenClosed(kept.entry, holder, pushed, closed)
         }
         openWaiting()
         return true
     }
 
-    /// A kept draft closed by the owner: once its take-back window has
-    /// passed without Z, it can no longer come back, and the core lets its
-    /// files go.
-    private func discardWhenClosed(_ id: Int64, _ pushed: TakeBack.Entry, _ closed: ClosedDraft) {
+    /// A draft closed by the owner: once its take-back window has passed
+    /// without Z, it can no longer come back, so the core lets it go: the
+    /// saved draft first (if it is still this one), then the kept copy of
+    /// the send it came back from, with its files. A crash between the two
+    /// leaves the kept copy, which comes back; it is never lost. A discard
+    /// the core refuses is said, and the draft comes back next time.
+    private func letGoWhenClosed(_ id: Int64?, _ holder: Int, _ pushed: TakeBack.Entry, _ closed: ClosedDraft) {
         let window = list.toaster.duration
         let core = self.core
         Task { [weak self] in
             try? await Task.sleep(for: window)
             guard let self, !closed.takenBack else { return }
             self.list.takeBack.remove(pushed)
-            self.known.remove(id)
-            self.worker.submit({ _ = try? core.discardOutgoing(id: id) }) { _ in }
+            let clears = self.slotHolder == holder
+            if clears { self.slotHolder = nil }
+            guard clears || id != nil else { return }
+            self.worker.submit({ () -> String? in
+                do {
+                    if clears { try core.saveDraft(nil) }
+                    if let id { _ = try core.discardOutgoing(id: id) }
+                    return nil
+                } catch {
+                    return CatchUpModel.describe(error)
+                }
+            }) { [weak self] problem in
+                guard let self else { return }
+                if let problem {
+                    // Still kept by the core: it comes back when the app
+                    // next starts; this session does not offer it again.
+                    self.say("The closed draft could not be let go: \(problem)")
+                } else if let id {
+                    self.known.remove(id)
+                }
+            }
         }
+    }
+
+    // MARK: Keeping the draft on screen
+
+    /// The draft on screen changed: written to the core shortly, off the
+    /// main thread.
+    private func changed() {
+        guard base != nil else { return }
+        saveTask?.cancel()
+        let delay = saveDelay
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.saveTask = nil
+            self.saveNow()
+        }
+    }
+
+    /// The app is quitting: the draft on screen is written now (on the
+    /// worker, which quitting waits for), whatever the debounce had left.
+    public func saveForQuit() {
+        saveTask?.cancel()
+        saveTask = nil
+        if base != nil { saveNow() }
+    }
+
+    /// Writes the draft on screen to the core (queued on the worker, in
+    /// order with every other core call).
+    private func saveNow() {
+        saveTask?.cancel()
+        saveTask = nil
+        guard let saved = savedForm() else { return }
+        let number = draftNumber
+        slotHolder = number
+        let core = self.core
+        worker.submit({ () -> String? in
+            do {
+                try core.saveDraft(saved)
+                return nil
+            } catch {
+                return CatchUpModel.describe(error)
+            }
+        }) { [weak self] problem in
+            guard let self, let problem, self.saveFailureSaid != number else { return }
+            self.saveFailureSaid = number
+            self.say("Your draft could not be kept: \(problem)")
+        }
+    }
+
+    /// The saved draft goes from the core, if it is still this draft.
+    private func clearSlot(ifHeldBy holder: Int) {
+        guard slotHolder == holder else { return }
+        slotHolder = nil
+        let core = self.core
+        worker.submit({ () -> String? in
+            do {
+                try core.saveDraft(nil)
+                return nil
+            } catch {
+                return CatchUpModel.describe(error)
+            }
+        }) { _ in }
+    }
+
+    /// The draft on screen as the core keeps it: as typed, a reply with the
+    /// account that received it.
+    private func savedForm() -> SavedDraft? {
+        guard var d = draft else { return nil }
+        if d.replyTo != nil, let receiving { d.account = receiving }
+        return SavedDraft(draft: d, entry: entry)
     }
 
     // MARK: Helpers
@@ -650,6 +832,9 @@ public final class ComposeModel: PanelPart {
 
     private func open(_ kept: Kept) {
         serial += 1
+        draftNumber += 1
+        // The core's saved draft is this one (restored at start).
+        if kept.fromSlot { slotHolder = draftNumber }
         base = kept.base
         to = kept.to
         subject = kept.subject
@@ -663,11 +848,14 @@ public final class ComposeModel: PanelPart {
         loading = false
         opened += 1
         loadChoices()
+        changed()
     }
 
     /// No draft open.
     private func shut() {
         serial += 1
+        saveTask?.cancel()
+        saveTask = nil
         base = nil
         loading = false
         picking = false
