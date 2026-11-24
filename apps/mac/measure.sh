@@ -2,7 +2,8 @@
 # Measures the test build and prints the numbers. Build first: ./build-app.sh --test
 #
 #   ./measure.sh                 on the fake core: launch, memory, idle CPU,
-#                                speed (14 and 400 rows), bundle size
+#                                speed (14 and 400 rows), search per keystroke,
+#                                the board shown, the composer opened, bundle size
 #   ./measure.sh --store PATH    on the real core, on a copy of the store at
 #                                PATH (a fresh copy per run, deleted after);
 #                                needs DOORMAT_KEYCHAIN (a keychain file, never
@@ -123,6 +124,16 @@ else
         grep -E '^bench (hotkey|putaway|takeback|move|open|display)' "$log" | sed 's/^bench /  /'
     done
 fi
+
+echo "== search per keystroke, the board shown, the composer opened (panel shown without key focus); milliseconds"
+echo "   (core: the adapter's search on a thread of its own; main-thread cpu: the keystroke's pass plus the answer's)"
+fresh
+if [ -n "$store" ]; then
+    run 300 --bench=parts
+else
+    DOORMAT_FAKE_ROWS=400 run 180 --bench=parts
+fi
+grep -E '^bench (search|board|composer|parts)' "$log" | sed 's/^bench /  /'
 
 if [ "$notify" = 1 ]; then
     echo "== notifications (fake core, in-memory centre); milliseconds"

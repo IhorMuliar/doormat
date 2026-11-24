@@ -25,6 +25,10 @@ import QuartzCore
 ///   the list, an open letter with links, a junk row, the letter a
 ///   notification opened, the caption while notifications are off, the toast
 ///   and the empty state.
+/// - `parts`: search typed a letter at a time (the core's answer on its own
+///   thread, then the main thread's work for the keystroke and for showing
+///   the answer, and the frame that shows it), the board shown by Tab, and
+///   the composer opened by `w` (new mail) and R (a reply); nothing is sent.
 /// - `notify` (fake core, in-memory notification centre): new mail by
 ///   `syncNow` to the request handed to the centre; a banner button handled
 ///   with the panel hidden (main-thread CPU, and whether the app came
@@ -42,7 +46,7 @@ import QuartzCore
 /// synthesis and so a permission).
 @MainActor
 final class Bench {
-    enum Mode: String { case speed, memory, launch, showKey = "show-key", snapshot, flow, notify }
+    enum Mode: String { case speed, memory, launch, showKey = "show-key", snapshot, flow, notify, parts }
 
     var launchReadyMs: Double?
 
@@ -95,6 +99,9 @@ final class Bench {
             NSApp.terminate(nil)
         case .notify:
             await notify()
+            NSApp.terminate(nil)
+        case .parts:
+            await parts()
             NSApp.terminate(nil)
         }
     }
@@ -199,6 +206,155 @@ final class Bench {
         guard !v.isEmpty else { return emit("bench \(label) n=0") }
         let p95 = v[min(v.count - 1, Int((Double(v.count) * 0.95).rounded(.up)) - 1)]
         emit("bench \(label) n=\(v.count) median=\(f(v[v.count / 2]))ms p95=\(f(p95))ms max=\(f(v.last!))ms")
+    }
+
+    // MARK: Search, the board and the composer
+
+    /// Words typed a letter at a time; ordinary words of mail in English
+    /// and Ukrainian, so the measurement does not depend on the store.
+    private static let typedWords = ["order", "invoice", "payment", "meeting", "password", "delivery", "github",
+                                     "рахунок", "замовлення"]
+
+    private func parts() async {
+        let router = panel.router
+        let core = model.core
+        _ = await show()
+        await pause(300)
+
+        // 1. The core alone, through the adapter, on a thread of its own:
+        // every prefix of every word, as one keystroke asks it.
+        var coreMs: [Double] = [], filesMs: [Double] = []
+        let page = SearchModel.pageSize
+        for word in Self.typedWords.prefix(reps(9)) {
+            for end in 1...word.count {
+                let q = String(word.prefix(end))
+                coreMs.append(await timed { _ = try? core.search(q, sender: nil, after: nil, limit: page) })
+                filesMs.append(await timed { _ = try? core.searchFilesPage(q, sender: nil, after: nil, limit: page) })
+            }
+        }
+        summarizeValues("search-core-keystroke", coreMs)
+        summarizeValues("search-core-keystroke-files", filesMs)
+
+        // 2. The window: each keystroke's main-thread work (the query set,
+        // to the commit of that pass), the answer's (from its arrival to
+        // the commit that shows it), and keystroke to the frame showing
+        // the answer. One keystroke at a time, each after the last answer.
+        var keyCPU: [Double] = [], answerCPU: [Double] = [], totalCPU: [Double] = [], shown: [Double] = []
+        var answered: [Double] = [], results: [Int] = []
+        for word in Self.typedWords.prefix(reps(9)) {
+            for end in 1...word.count {
+                let q = String(word.prefix(end))
+                guard let one = await keystroke(q, router) else { continue }
+                keyCPU.append(one.keyCPU)
+                answerCPU.append(one.answerCPU)
+                totalCPU.append(one.keyCPU + one.answerCPU)
+                shown.append(one.frame)
+                answered.append(one.answer)
+                results.append(router.search.items.count)
+            }
+            router.search.clear()
+            await pause(100)
+        }
+        summarizeValues("search-key-main-thread-cpu", keyCPU)
+        summarizeValues("search-answer-main-thread-cpu", answerCPU)
+        summarizeValues("search-keystroke-main-thread-cpu", totalCPU)
+        summarizeValues("search-keystroke-to-answer", answered)
+        summarizeValues("search-keystroke-to-frame", shown)
+        emit("bench search results-per-answer median=\(results.sorted().dropFirst(results.count / 2).first ?? 0) max=\(results.max() ?? 0)")
+        router.showList()
+        await pause(200)
+
+        // 3. The board shown by Tab, and back; its rows read on the worker.
+        var boardCore: [Double] = []
+        for _ in 0..<reps(20) { boardCore.append(await timed { _ = try? core.board(limit: 200) }) }
+        summarizeValues("board-core", boardCore)
+        var toBoard: [Measure.Sample] = [], toMat: [Measure.Sample] = []
+        let names = ["entered", "handled", "cpu", "committed", "vsync", "frame"]
+        for _ in 0..<reps(20) {
+            toBoard += await keys(1, keyCode: kVK_Tab, chars: "\t")
+            await pause(150)
+            toMat += await keys(1, keyCode: kVK_Tab, chars: "\t")
+            await pause(100)
+        }
+        summarize("board-shown-tab", toBoard, names)
+        summarize("board-back-tab", toMat, names)
+        emit("bench board rows=\(router.board.rows.count) view-after=\(router.view)")
+        router.showList()
+
+        // 4. The composer: w opens new mail, Esc closes it (nothing typed,
+        // so nothing to take back); R opens a reply under a mat letter.
+        var write: [Measure.Sample] = [], reply: [Measure.Sample] = []
+        for _ in 0..<reps(20) {
+            write += await keys(1, keyCode: kVK_ANSI_W, chars: "w")
+            await pause(150)
+            _ = router.handle(.escape)
+            await pause(100)
+        }
+        summarize("composer-new-w", write, names)
+        if let row = model.rows.first(where: { $0.place == .inbox }) {
+            model.click(row.id)
+            model.click(row.id)
+            for _ in 0..<reps(20) {
+                reply += await keys(1, keyCode: kVK_ANSI_R, chars: "r")
+                _ = await wait(seconds: 2, until: { !router.compose.loading })
+                await pause(150)
+                _ = router.handle(.escape)
+                await pause(100)
+                if model.openID != nil { model.handle(.toggleOpen) }
+                await pause(50)
+            }
+            summarize("composer-reply-r", reply, names)
+        } else {
+            emit("bench composer-reply-r n=0 (nothing on the mat)")
+        }
+        emit("bench parts app-active=\(TypingActivation.isFrontmost) writing-left=\(router.isWriting)")
+        await hide()
+    }
+
+    private struct Keystroke {
+        var keyCPU: Double, answerCPU: Double, answer: Double, frame: Double
+    }
+
+    /// What one keystroke's measurement has heard so far.
+    @MainActor private final class Heard {
+        var key: Measure.Sample?
+        var answer: Measure.Sample?
+        var answerAt: CFTimeInterval?
+    }
+
+    /// One keystroke in the search field, as the field reports it
+    /// (`setQuery`), with its answer. The answer's arrival is told by a
+    /// marker job queued on the model's serial worker right behind the
+    /// search: its delivery on the main queue runs right after the
+    /// answer's, before the run-loop pass applies it to the table (an
+    /// observed value is not reported when the answer equals the last one).
+    private func keystroke(_ q: String, _ router: PanelModel) async -> Keystroke? {
+        let search = router.search
+        let t0 = CACurrentMediaTime()
+        let c0 = Measure.threadCPU()
+        let heard = Heard()
+        let measure = self.measure
+        search.setQuery(q)
+        measure.frame("search-key", since: t0, entered: t0, cpuAtEntry: c0) { heard.key = $0 }
+        model.worker.submit({ () -> Int in 0 }) { _ in
+            heard.answerAt = CACurrentMediaTime()
+            measure.frame("search-answer", since: t0, cpuAtEntry: Measure.threadCPU()) { heard.answer = $0 }
+        }
+        guard await wait(seconds: 3, until: { heard.key != nil && heard.answer != nil }),
+              let key = heard.key?.value("cpu"), let answer = heard.answer, let at = heard.answerAt else { return nil }
+        return Keystroke(keyCPU: key, answerCPU: answer.value("cpu") ?? 0, answer: (at - t0) * 1000,
+                         frame: answer.value("frame") ?? answer.value("committed") ?? 0)
+    }
+
+    /// Milliseconds `body` takes on a thread of its own.
+    private func timed(_ body: @escaping @Sendable () -> Void) async -> Double {
+        await withCheckedContinuation { (done: CheckedContinuation<Double, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let t0 = CACurrentMediaTime()
+                body()
+                done.resume(returning: (CACurrentMediaTime() - t0) * 1000)
+            }
+        }
     }
 
     // MARK: Modes
@@ -393,7 +549,10 @@ final class Bench {
             _ = await next("no-junk-row")
         }
 
-        // 6. The server goes away: the caption says so, keys stay instant.
+        // 6 to 11: the board, search and files, writing, unsubscribing.
+        await flowParts(next)
+
+        // 12. The server goes away: the caption says so, keys stay instant.
         _ = await next("waiting-server-down")
         syncNow()
         let down = await wait(seconds: 60, until: { self.model.syncProblem != nil })
@@ -408,6 +567,171 @@ final class Bench {
         let recovered = await wait(seconds: 60, until: { self.model.syncProblem == nil })
         _ = await next("server-back recovered=\(recovered) after=\(f(CACurrentMediaTime() - asked))s caption=\(caption())")
         await hide()
+        emit("flow activations=\(activations) app-active-at-end=\(NSApp.isActive && TypingActivation.isFrontmost)")
+    }
+
+    /// How often the app became the active one during the flow (the panel
+    /// never asks to; only typing into a field would).
+    private var activations = 0
+
+    /// The flow's steps for the board, search and files, writing and
+    /// unsubscribing. Each acts through the panel's router, as the keys
+    /// would after `KeyMap` (no key events: with the search field or a
+    /// composer field focused, a typed key would make the app active), and
+    /// reports what the window shows; the script checks the server.
+    private func flowParts(_ next: (String) async -> String) async {
+        let router = panel.router
+        var ended: [(id: Int64, state: OutgoingState)] = []
+        router.feed.onOutgoing { id, state in ended.append((id, state)) }
+        let me = ProcessInfo.processInfo.processIdentifier
+        let observer = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification,
+                                                              object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if NSWorkspace.shared.frontmostApplication?.processIdentifier == me { self?.activations += 1 }
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        func toast() -> String { model.toast?.text ?? "none" }
+        func row(_ subject: String) -> MailRow? { model.rows.first { $0.subject == subject } }
+        /// Waits for mail the script put on the server, asking for passes.
+        func arrives(_ subject: String, _ check: @escaping (MailRow) -> Bool = { _ in true }) async -> MailRow? {
+            for _ in 0..<12 {
+                syncNow()
+                if await wait(seconds: 5, until: { row(subject).map(check) == true }) { return row(subject) }
+            }
+            return nil
+        }
+        /// Selects a row of the list as a click does (the letter stays closed).
+        func select(_ id: Int64) {
+            model.click(id)
+            model.click(id)
+        }
+
+        // 6. Pin a letter from the mat: on the board at once, flagged and
+        // out of the inbox on the server. It brings a word and a file for
+        // the search steps.
+        let given = await next("waiting-pin-mail").split(separator: "|").map(String.init)
+        guard given.count == 3 else { return emit("flow failed: pin mail not given") }
+        let (pinSubject, word, fileName) = (given[0], given[1], given[2])
+        guard let pinRow = await arrives(pinSubject) else { return emit("flow failed: the pin mail never arrived") }
+        router.showList()
+        select(pinRow.id)
+        let pinned = router.handle(.pin)
+        router.board.reload()
+        let onBoard = await wait(seconds: 5, until: { router.board.row(id: pinRow.id) != nil })
+        _ = await next("pinned subject=\(pinSubject) handled=\(pinned) off-mat=\(model.row(id: pinRow.id) == nil) on-board=\(onBoard) toast=\(toast())")
+
+        // 7. Take it down from the board: off the board, put away.
+        router.showBoard()
+        _ = await wait(seconds: 3, until: { router.board.row(id: pinRow.id) != nil })
+        if let pin = router.board.row(id: pinRow.id) { router.board.open(pin) }
+        _ = await wait(seconds: 3, until: { router.board.openLetter != nil })
+        let down = router.handle(.putAway)
+        let gone = await wait(seconds: 5, until: { router.board.row(id: pinRow.id) == nil })
+        _ = await next("taken-down subject=\(pinSubject) handled=\(down) off-board=\(gone) toast=\(toast())")
+        router.showList()
+
+        // 8. Search finds the word by its start, and the file by its name.
+        let wordPrefix = String(word.prefix(max(3, word.count - 3))).lowercased()
+        router.search.setQuery(wordPrefix)
+        let foundWord = await wait(seconds: 5, until: { router.search.items.contains { $0.id == pinRow.id } })
+        let hit = router.search.items.first { $0.id == pinRow.id }
+        _ = router.handle(.toggleFiles)
+        let filePrefix = String(fileName.prefix(fileName.count / 2))
+        router.search.setQuery(filePrefix)
+        let foundFile = await wait(seconds: 5, until: { router.search.items.contains { $0.file?.name == fileName } })
+        _ = await next("search typed=\(wordPrefix) found=\(foundWord) place=\(hit?.place ?? "none") marked=\(hit.map { !$0.hit.marks.isEmpty } ?? false) files-typed=\(filePrefix) file-found=\(foundFile) caption=\(router.search.caption?.title ?? "none")")
+
+        // 9. Fetch the file: Quick Look shows the cached copy, ⌘S saves one.
+        let flowDir = ProcessInfo.processInfo.environment["DOORMAT_FLOW_DIR"] ?? NSTemporaryDirectory()
+        let downloads = URL(fileURLWithPath: flowDir).appendingPathComponent("downloads", isDirectory: true)
+        try? FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
+        router.search.downloadsFolder = downloads
+        var previewed = "none", saved = "none"
+        if let item = router.search.items.first(where: { $0.file?.name == fileName }) {
+            router.search.click(item.id)
+            if await wait(seconds: 60, until: { router.search.preview != nil || router.search.fileStates[item.id] != nil && router.search.fileStates[item.id] != .fetching }),
+               let preview = router.search.preview {
+                previewed = preview.url.path
+            }
+            _ = router.handle(.escape)
+            _ = router.handle(.save)
+            if await wait(seconds: 30, until: { self.model.toast?.text.hasPrefix("Saved to Downloads as ") == true }),
+               let name = model.toast?.text.dropFirst("Saved to Downloads as ".count).dropLast() {
+                saved = downloads.appendingPathComponent(String(name)).path
+            }
+        }
+        _ = await next("file previewed=\(previewed) saved=\(saved) state=\(router.search.fileStates.values.first.map { "\($0)" } ?? "none") toast=\(toast())")
+        router.showList()
+
+        // 10. A reply, from the address the mail was sent to.
+        let replyGiven = await next("waiting-reply-mail")
+        guard let letter = await arrives(replyGiven) else { return emit("flow failed: the mail to reply to never arrived") }
+        select(letter.id)
+        let replying = router.handle(.reply)
+        _ = await wait(seconds: 5, until: { router.compose.isReplying && !router.compose.loading })
+        let replyFrom = router.compose.from ?? "none"
+        let arrival = router.compose.fromIsArrival
+        router.compose.setText("Thank you, it arrived.\nThe window's flow test.")
+        let sentBefore = ended.count
+        let sending = router.handle(.send)
+        let sentToast = toast()
+        let replySent = await wait(seconds: 60, until: { ended.count > sentBefore })
+        _ = await next("reply subject=Re: \(replyGiven) handled=\(replying) from=\(replyFrom) from-arrival=\(arrival) sent=\(sending) outcome=\(replySent ? "\(ended.last!.state)" : "none") letter-put-away=\(model.row(id: letter.id) == nil) toast=\(sentToast)")
+
+        // 11a. A new email sent and taken back within the delay: nothing goes.
+        let to = await next("waiting-correspondent")
+        let backSubject = "Window flow taken back \(Int.random(in: 10_000...99_999))"
+        _ = router.handle(.write)
+        _ = await wait(seconds: 5, until: { router.compose.choices != nil })
+        router.compose.choose("alice@doormat.test")
+        router.compose.setTo(to)
+        router.compose.setSubject(backSubject)
+        router.compose.setText("This one is taken back before it goes.")
+        let queuedBefore = ended.count
+        _ = router.handle(.send)
+        await pause(300)
+        let queuedToast = toast()
+        _ = router.handle(.takeBack)
+        _ = await wait(seconds: 3, until: { self.model.toast?.text != queuedToast })
+        let backToast = toast()
+        let draftBack = router.compose.isWritingNew && router.compose.draft?.subject == backSubject
+        _ = router.handle(.escape)
+        await pause(15_000)
+        _ = await next("send-takeback subject=\(backSubject) sent-toast=\(queuedToast) back-toast=\(backToast) draft-back=\(draftBack) outbox-ended=\(ended.count - queuedBefore)")
+
+        // 11b. A new email from a name typed at the owner's domain.
+        let alias = "flow\(Int.random(in: 10_000...99_999))"
+        let aliasSubject = "Window flow from \(alias)"
+        _ = router.handle(.write)
+        _ = await wait(seconds: 5, until: { router.compose.choices != nil })
+        let domain = router.compose.domains.first ?? "none"
+        router.compose.setAlias(alias)
+        router.compose.useAlias(domain: domain)
+        let aliasFrom = router.compose.from ?? "none"
+        router.compose.setTo(to)
+        router.compose.setSubject(aliasSubject)
+        router.compose.setText("Sent from a name typed in the picker.")
+        let aliasBefore = ended.count
+        _ = router.handle(.send)
+        let aliasSent = await wait(seconds: 60, until: { ended.count > aliasBefore })
+        _ = await next("new-from-alias subject=\(aliasSubject) from=\(aliasFrom) domains=\(router.compose.domains.joined(separator: ",")) outcome=\(aliasSent ? "\(ended.last!.state)" : "none")")
+
+        // 11c. Unsubscribe from junk with a trustworthy one-click link:
+        // erased at once and queued; taken back within the delay.
+        let junkSubject = await next("waiting-unsubscribe-mail")
+        guard let junk = await arrives(junkSubject, { $0.place == .junk }) else {
+            return emit("flow failed: the junk to unsubscribe from never arrived")
+        }
+        router.showList()
+        select(junk.id)
+        let unsubscribing = router.handle(.unsubscribe)
+        _ = await next("unsubscribe subject=\(junkSubject) can-unsubscribe=\(junk.canUnsubscribe) why=\(junk.junkWhy ?? "none") handled=\(unsubscribing) gone-at-once=\(model.row(id: junk.id) == nil) toast=\(toast())")
+        _ = router.handle(.takeBack)
+        let back = await wait(seconds: 5, until: { self.model.row(id: junk.id)?.place == .junk })
+        _ = await next("unsubscribe-takeback subject=\(junkSubject) in-junk=\(back) toast=\(toast())")
+        if let field = panel.panel.firstResponder as? NSTextView, field.isEditable { panel.panel.makeFirstResponder(nil) }
+        router.showList()
     }
 
     private func snapshots() async {
@@ -518,6 +842,9 @@ final class Bench {
             with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: CACurrentMediaTime(),
             windowNumber: panel.panel.windowNumber, context: nil, characters: chars,
             charactersIgnoringModifiers: chars, isARepeat: false, keyCode: UInt16(keyCode)) else { return }
+        // Never into a text field: a typed key there makes the app active
+        // (TypingActivation), which a test must never do.
+        if let field = panel.panel.firstResponder as? NSTextView, field.isEditable { panel.panel.makeFirstResponder(nil) }
         // Not postEvent: an event posted from the main thread waits in
         // AppKit's queue until something else wakes the run loop (up to a
         // refresh later), which real keyboard input never does.
