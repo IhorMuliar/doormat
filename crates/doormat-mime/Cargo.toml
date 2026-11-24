@@ -10,3 +10,8 @@ description = "Turns a draft into the RFC 5322 bytes of a message: pure, no I/O"
 [dependencies]
 doormat-model.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+# Only the round-trip tests: an independent parser (Stalwart's) reads back
+# what the builder writes. The library itself stays std-only.
+mail-parser = { version = "0.11.9", default-features = false }
