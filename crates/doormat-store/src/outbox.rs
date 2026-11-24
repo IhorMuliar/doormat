@@ -195,6 +195,32 @@ fn durably<R>(conn: &mut Connection, f: impl FnOnce(&Connection) -> Result<R>) -
     Ok(r)
 }
 
+/// An unsubscribe that will not be made (taken back, or given up on):
+/// its message, erased when it was queued, goes back to Junk, unless it has
+/// left Trash since (the owner moved it). Run inside the transaction that
+/// ends the entry, so a restart in between can never leave it in Trash.
+fn unsubscribe_ended(tx: &Connection, id: OutboxId) -> Result<()> {
+    let message: Option<i64> = tx
+        .prepare_cached("SELECT message_ref FROM outbox WHERE id = ?1 AND kind = 'unsubscribe'")?
+        .query_row([id.0], |r| r.get(0))
+        .optional()?
+        .flatten();
+    let Some(message) = message else { return Ok(()) };
+    let role: Option<Option<i64>> = tx
+        .prepare_cached("SELECT role FROM messages WHERE id = ?1")?
+        .query_row([message], |r| r.get(0))
+        .optional()?;
+    if role != Some(Some(crate::RoleRank::TRASH)) {
+        return Ok(());
+    }
+    match actions::apply_one(tx, MessageId(message), &doormat_model::Action::Junk) {
+        // No Junk mailbox any more: it stays in Trash rather than the
+        // outbox never finishing.
+        Ok(_) | Err(StoreError::MissingMailbox { .. }) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 impl Store {
     /// Queues an entry for `account`, to be carried out from `not_before`
     /// (now plus the take-back window). Returns its id. Committed durably
@@ -229,11 +255,17 @@ impl Store {
     /// lock, as in [`start_outgoing`](Store::start_outgoing): of a cancel
     /// and a start racing on one entry (from two connections or two
     /// processes) exactly one wins.
+    ///
+    /// An unsubscribe taken back puts its message back in Junk in the same
+    /// transaction (see [`unsubscribe_ended`]).
     pub fn cancel_outgoing(&mut self, id: OutboxId) -> Result<bool> {
         durably(&mut self.conn, |tx| {
             let n = tx
                 .prepare_cached("UPDATE outbox SET state = 4, finished_at = ?2 WHERE id = ?1 AND state = 0")?
                 .execute(params![id.0, actions::now()])?;
+            if n == 1 {
+                unsubscribe_ended(tx, id)?;
+            }
             Ok(n == 1)
         })
     }
@@ -280,12 +312,13 @@ impl Store {
     /// with an attempt started (`Sending`) changes, except that `GaveUp`
     /// also ends one still `Queued`; an unknown id, or one already
     /// finished or cancelled, is left alone. Also prunes entries finished more
-    /// than seven days ago.
+    /// than seven days ago. An unsubscribe given up on puts its message back
+    /// in Junk in the same transaction (see [`unsubscribe_ended`]).
     pub fn finish_outgoing(&mut self, id: OutboxId, outcome: OutboxOutcome<'_>) -> Result<()> {
         let now = actions::now();
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let started = std::time::Instant::now();
-        match outcome {
+        let changed = match outcome {
             OutboxOutcome::Sent { remote_id } => tx
                 .prepare_cached(
                     "UPDATE outbox SET state = 2, remote_id = ?2, finished_at = ?3, last_error = NULL
@@ -309,6 +342,9 @@ impl Store {
                 )?
                 .execute(params![id.0, now, error])?,
         };
+        if changed == 1 && matches!(outcome, OutboxOutcome::GaveUp { .. }) {
+            unsubscribe_ended(&tx, id)?;
+        }
         tx.prepare_cached(
             "DELETE FROM outbox WHERE state >= 2 AND finished_at < ?1 AND (state = 2 OR kind <> 'send' OR discarded = 1)",
         )?
@@ -359,6 +395,66 @@ impl Store {
             let id = OutboxId(tx.last_insert_rowid());
             actions::apply_one(tx, message, &doormat_model::Action::Trash)?;
             Ok(id)
+        })
+    }
+
+    /// Queues a send that replaces the kept draft of failed or taken-back
+    /// send `replaces` (the window sent that draft again), in one durable
+    /// transaction: the new entry is queued and the old one marked discarded
+    /// together, so there is never a moment with two copies that could go.
+    /// With `clear_saved_draft`, the window's saved draft (which this send
+    /// is) goes in the same transaction. Returns the new id and the entry
+    /// replaced, whose files the caller removes. Refused, with nothing
+    /// changed, when `replaces` is queued, on its way or sent
+    /// ([`StoreError::NotReplaceable`]); an id no longer kept (pruned
+    /// after it was discarded) replaces nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn queue_send_replacing(
+        &mut self,
+        account: AccountId,
+        payload: &str,
+        message_id: Option<&str>,
+        not_before: Timestamp,
+        replaces: Option<OutboxId>,
+        clear_saved_draft: bool,
+    ) -> Result<(OutboxId, Option<OutboxEntry>)> {
+        durably(&mut self.conn, |tx| {
+            let known = tx.prepare_cached("SELECT 1 FROM accounts WHERE id = ?1")?.exists([account.0])?;
+            if !known {
+                return Err(StoreError::UnknownAccount(account));
+            }
+            let replaced = match replaces {
+                None => None,
+                Some(old) => {
+                    let entry = tx
+                        .prepare_cached(&format!("SELECT {ENTRY_COLUMNS} FROM outbox WHERE id = ?1"))?
+                        .query_row([old.0], entry_row)
+                        .optional()?
+                        .map(entry_from)
+                        .transpose()?;
+                    match entry {
+                        None => None,
+                        Some(e)
+                            if e.kind == OutboxKind::Send
+                                && matches!(e.state, OutboxState::Failed | OutboxState::Cancelled) =>
+                        {
+                            tx.prepare_cached("UPDATE outbox SET discarded = 1 WHERE id = ?1")?.execute([old.0])?;
+                            Some(e)
+                        }
+                        Some(_) => return Err(StoreError::NotReplaceable(old.0)),
+                    }
+                }
+            };
+            tx.prepare_cached(
+                "INSERT INTO outbox (account_id, kind, payload, message_id, not_before, state, created_at)
+                 VALUES (?1, 'send', ?2, ?3, ?4, 0, ?5)",
+            )?
+            .execute(params![account.0, payload, message_id, not_before, actions::now()])?;
+            let id = OutboxId(tx.last_insert_rowid());
+            if clear_saved_draft {
+                tx.prepare_cached("DELETE FROM settings WHERE key = ?1")?.execute([crate::SAVED_DRAFT])?;
+            }
+            Ok((id, replaced))
         })
     }
 

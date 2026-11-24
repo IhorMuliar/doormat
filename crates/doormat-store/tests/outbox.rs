@@ -300,3 +300,79 @@ fn cancel_and_start_racing_on_two_connections_never_both_win() {
         assert_eq!(state(&s, *id), want);
     }
 }
+
+#[test]
+fn a_send_replacing_a_kept_draft_queues_and_lets_the_old_one_go_together() {
+    let (mut s, a) = setup();
+    let failed = s.queue_outgoing(a, OutboxKind::Send, "{}", Some("old@me"), 0).unwrap();
+    assert!(s.start_outgoing(failed).unwrap());
+    s.finish_outgoing(failed, OutboxOutcome::GaveUp { error: "no" }).unwrap();
+    s.set_saved_draft(Some("{\"text\":\"hi\"}")).unwrap();
+
+    let (new, replaced) = s.queue_send_replacing(a, "{\"n\":1}", Some("new@me"), 0, Some(failed), true).unwrap();
+    assert_eq!(replaced.map(|e| e.id), Some(failed));
+    assert!(s.outgoing(failed).unwrap().unwrap().discarded);
+    assert!(s.unfinished_sends().unwrap().is_empty(), "only one copy that can go: the new one");
+    assert_eq!(state(&s, new), OutboxState::Queued);
+    assert_eq!(s.saved_draft().unwrap(), None, "the saved draft went with it");
+
+    // An entry that may still go cannot be replaced: nothing changes.
+    s.set_saved_draft(Some("{}")).unwrap();
+    let before = s.outbox().unwrap();
+    let refused = s.queue_send_replacing(a, "{}", Some("x@me"), 0, Some(new), true);
+    assert!(matches!(refused, Err(StoreError::NotReplaceable(id)) if id == new.0), "{refused:?}");
+    assert_eq!(s.outbox().unwrap(), before);
+    assert_eq!(s.saved_draft().unwrap().as_deref(), Some("{}"));
+    // One no longer kept replaces nothing; the saved draft stays unless asked.
+    let (_, none) = s.queue_send_replacing(a, "{}", Some("y@me"), 0, Some(OutboxId(999)), false).unwrap();
+    assert!(none.is_none());
+    assert_eq!(s.saved_draft().unwrap().as_deref(), Some("{}"));
+}
+
+#[test]
+fn an_unsubscribe_that_ends_undone_puts_its_message_back_in_junk_in_the_same_write() {
+    use doormat_model::{FetchedMessage, Mailbox, Role};
+    let (mut s, a) = setup();
+    let boxes: Vec<Mailbox> = [("in", Role::Inbox), ("junk", Role::Junk), ("trash", Role::Trash)]
+        .into_iter()
+        .map(|(id, role)| Mailbox { remote_id: id.into(), name: id.into(), role })
+        .collect();
+    s.set_mailboxes(a, &boxes).unwrap();
+    let put = |s: &mut Store, id: &str| {
+        let m = FetchedMessage { remote_id: id.into(), mailbox_ids: vec!["junk".into()], received_at: 100, ..Default::default() };
+        let mut batch = s.begin_sync(a).unwrap();
+        let up = batch.upsert(&m, &doormat_store::Body::text("text")).unwrap();
+        batch.commit().unwrap();
+        up.id
+    };
+    let role = |s: &Store, m| s.message(m).unwrap().unwrap().role;
+
+    // Taken back: in Junk again as the cancel returns.
+    let taken = put(&mut s, "j1");
+    let id = s.queue_unsubscribe(taken, "{}", 50).unwrap();
+    assert_eq!(role(&s, taken), Some(Role::Trash));
+    assert!(s.cancel_outgoing(id).unwrap());
+    assert_eq!(role(&s, taken), Some(Role::Junk));
+
+    // Given up on: in Junk again with the failure.
+    let failed = put(&mut s, "j2");
+    let id = s.queue_unsubscribe(failed, "{}", 0).unwrap();
+    assert!(s.start_outgoing(id).unwrap());
+    s.finish_outgoing(id, OutboxOutcome::GaveUp { error: "404" }).unwrap();
+    assert_eq!(role(&s, failed), Some(Role::Junk));
+
+    // Moved elsewhere meanwhile: left where the owner put it.
+    let moved = put(&mut s, "j3");
+    let id = s.queue_unsubscribe(moved, "{}", 0).unwrap();
+    s.apply_action_list(&[moved], &[doormat_model::Action::Restore]).unwrap();
+    assert!(s.start_outgoing(id).unwrap());
+    s.finish_outgoing(id, OutboxOutcome::GaveUp { error: "404" }).unwrap();
+    assert_eq!(role(&s, moved), Some(Role::Inbox));
+
+    // Done: it stays erased.
+    let done = put(&mut s, "j4");
+    let id = s.queue_unsubscribe(done, "{}", 0).unwrap();
+    assert!(s.start_outgoing(id).unwrap());
+    s.finish_outgoing(id, OutboxOutcome::Sent { remote_id: None }).unwrap();
+    assert_eq!(role(&s, done), Some(Role::Trash));
+}

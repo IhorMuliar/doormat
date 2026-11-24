@@ -35,7 +35,7 @@ pub(crate) const PREFIX: &str = "1 2 3";
 pub(crate) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// The migrations, in order. Never edit one that has shipped; append.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12];
 
 /// Version 1. (Its accounts and message details gained columns in version
 /// 2.)
@@ -451,6 +451,20 @@ UPDATE outbox SET message_ref = json_extract(payload, '$.message')
 CREATE INDEX outbox_message ON outbox(message_ref) WHERE message_ref IS NOT NULL AND state <= 1;
 "#;
 
+/// Version 12: every stored one-click unsubscribe offer is forgotten, and
+/// nothing else changes.
+///
+/// The offers were decided by older rules: one that dropped an empty
+/// second `List-Unsubscribe` (or `-Post`) before counting, and before it
+/// ones that kept only the first instance or believed a sender's own
+/// `Authentication-Results`. The headers those rules stored cannot tell
+/// what was dropped, so no stored offer can be trusted, and none may be
+/// queued. A message gets its offer back, by the current rule, when it is
+/// fetched again.
+const V12: &str = r#"
+UPDATE messages SET unsubscribe = NULL WHERE unsubscribe IS NOT NULL;
+"#;
+
 /// Brings the schema up to [`VERSION`].
 ///
 /// Each step runs in an immediate (write-locked) transaction that reads the
@@ -717,6 +731,87 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, VERSION);
+    }
+
+    /// A version-11 store forgets every stored unsubscribe offer, so none
+    /// decided by an older rule can be queued, and changes nothing else:
+    /// every other column of every table is as it was.
+    #[test]
+    fn version_twelve_forgets_unsubscribe_offers_and_nothing_else() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for m in &MIGRATIONS[..11] {
+            conn.execute_batch(&m.replace("{TOKENIZE}", TOKENIZE).replace("{PREFIX}", PREFIX)).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 11).unwrap();
+        conn.execute_batch(
+            r#"INSERT INTO accounts (kind, address, cursor) VALUES ('jmap', 'a@b', 'c1');
+             INSERT INTO mailboxes (account_id, remote_id, name, role) VALUES (1, 'jk', 'Junk', 1);
+             INSERT INTO messages (account_id, remote_id, received_at, role, seen, flagged, has_attachments,
+                                   sender_email, subject, preview, fts_hash, junk_why, unsubscribe, code)
+                 VALUES (1, 'r1', 100, 1, 0, 0, 0, 'x@shop.example', 'Sale', 'p', 7, 'Stalwart: X (5.00)',
+                         'https://shop.example/u', NULL),
+                        (1, 'r2', 200, 2, 1, 1, 0, 'y@else.example', 'Ticket', 'q', 8, NULL, NULL, '4821');
+             INSERT INTO message_details (message_id, size, in_reply_to, refs, from_addrs, to_addrs, cc_addrs,
+                                          reply_to_addrs, body_text, list_unsubscribe, list_unsubscribe_post)
+                 VALUES (1, 10, '[]', '[]', '[]', '[]', '[]', '[]', 'text', '<https://shop.example/u>',
+                         'List-Unsubscribe=One-Click');
+             INSERT INTO message_mailboxes (message_id, mailbox_id) VALUES (1, 1);
+             INSERT INTO pending_ops (account_id, remote_id, action, class, created_at) VALUES (1, 'r1', 'junk', 0, 1);
+             INSERT INTO outbox (account_id, kind, payload, not_before, created_at, message_ref)
+                 VALUES (1, 'unsubscribe', '{"v":1,"url":"https://shop.example/u","message":1}', 5, 1, 1);
+             INSERT INTO settings (key, value) VALUES ('converter_version', '4'), ('store_id', 'x');"#,
+        )
+        .unwrap();
+        let dump = |conn: &Connection| -> Vec<String> {
+            let tables: Vec<String> = conn
+                .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE '%fts%' ORDER BY name")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let mut out = Vec::new();
+            for t in tables {
+                let mut stmt = conn.prepare(&format!("SELECT * FROM \"{t}\"")).unwrap();
+                let names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
+                let rows = stmt
+                    .query_map([], |r| {
+                        let mut cells = Vec::new();
+                        for (i, n) in names.iter().enumerate() {
+                            let v: rusqlite::types::Value = r.get(i)?;
+                            cells.push(format!("{n}={v:?}"));
+                        }
+                        Ok(cells.join(","))
+                    })
+                    .unwrap()
+                    .map(|r| r.unwrap());
+                out.extend(rows.map(|row| format!("{t}: {row}")));
+            }
+            let schema: Vec<String> = conn
+                .prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            out.sort();
+            out.extend(schema);
+            out
+        };
+        let before = dump(&conn);
+        migrate(&mut conn).unwrap();
+        let after = dump(&conn);
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, VERSION);
+        let offers: i64 = conn.query_row("SELECT count(*) FROM messages WHERE unsubscribe IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(offers, 0, "no stored offer survives");
+        // Exactly one cell differs: the offer of message 1.
+        let changed: Vec<(&String, &String)> = before.iter().zip(&after).filter(|(b, a)| b != a).collect();
+        assert_eq!(before.len(), after.len());
+        assert_eq!(changed.len(), 1, "{changed:#?}");
+        let (b, a) = changed[0];
+        assert!(b.starts_with("messages: id=Integer(1)"), "{b}");
+        assert_eq!(b.replace(r#"unsubscribe=Text("https://shop.example/u")"#, "unsubscribe=Null"), *a);
     }
 
     /// A version-10 outbox keeps every entry; those already finished (whose

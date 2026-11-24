@@ -60,6 +60,9 @@ pub use query::{
 };
 pub use sync::{Body, SyncBatch, Upserted};
 
+/// The setting holding the window's saved draft (see [`Store::saved_draft`]).
+pub(crate) const SAVED_DRAFT: &str = "saved_draft";
+
 /// What can go wrong in the store.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -89,6 +92,10 @@ pub enum StoreError {
     /// An unsubscribe was asked for a message that already has one queued.
     #[error("message {0:?} already has an unsubscribe queued")]
     AlreadyQueued(MessageId),
+    /// A send was to replace the kept draft of an outbox entry that is not
+    /// a failed or taken-back send (it is queued, on its way or sent).
+    #[error("outbox entry {0} is not a draft that can be replaced")]
+    NotReplaceable(i64),
     /// A stored value could not be decoded. Only a damaged or hand-edited
     /// file produces this.
     #[error("corrupt store: {0}")]
@@ -820,6 +827,24 @@ impl Store {
         }
     }
 
+    /// The window's saved draft (the core's JSON), if one is kept: the
+    /// draft on screen, so it survives a quit or a crash.
+    pub fn saved_draft(&self) -> Result<Option<String>> {
+        self.setting(SAVED_DRAFT)
+    }
+
+    /// Keeps (or with `None` removes) the window's saved draft. One short
+    /// write.
+    pub fn set_saved_draft(&mut self, value: Option<&str>) -> Result<()> {
+        match value {
+            Some(v) => self.set_setting(SAVED_DRAFT, v),
+            None => {
+                self.conn.execute("DELETE FROM settings WHERE key = ?1", [SAVED_DRAFT])?;
+                Ok(())
+            }
+        }
+    }
+
     fn setting(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -1006,6 +1031,7 @@ pub(crate) fn note_write(longest: &Cell<Duration>, started: Instant) {
 pub(crate) struct RoleRank;
 
 impl RoleRank {
+    pub(crate) const TRASH: i64 = 0;
     pub(crate) const JUNK: i64 = 1;
     pub(crate) const INBOX: i64 = 2;
 
