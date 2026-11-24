@@ -1,13 +1,18 @@
 ---
 type: Decision
 title: Junk rows say why from the receiving server's own verdict, and one-click unsubscribe is offered only for junk the server received itself whose single, signed headers prove the link is the sender's own and reaches only a public HTTPS host
-description: Junk reasons come from the provider's verdict headers (Stalwart's X-Spam-Result rules with scores and X-Spam-Score, Gmail's SPF, DKIM and DMARC results, Microsoft's X-Forefront-Antispam-Report) and only the receiving server's own Authentication-Results is believed (Gmail the topmost with authserv-id exactly mx.google.com; JMAP the topmost only, only when its authserv-id is the host of the session's apiUrl, and only with a Received line by that host above it, so mail imported rather than received gets no verdict); an unsubscribe is offered only for junk with exactly one List-Unsubscribe and one List-Unsubscribe-Post, an https RFC 8058 one-click link to an ordinary public host name on port 443, an aligned DKIM pass whose signature covers both, and DMARC not failing; queueing it and moving the message to Trash are one transaction, refused unless the message is still in Junk with no unsubscribe queued; doormat-net sends it only to public addresses, follows no redirect, and counts only a 2xx as done.
+description: Junk reasons come from the provider's verdict headers (Stalwart's X-Spam-Result rules with scores and X-Spam-Score, Gmail's SPF, DKIM and DMARC results, Microsoft's X-Forefront-Antispam-Report) and only the receiving server's own Authentication-Results is believed (Gmail the topmost with authserv-id exactly mx.google.com; JMAP the topmost only, only when its authserv-id is the host of the session's apiUrl, and only with a Received line by that host above it, so mail imported rather than received gets no verdict); an unsubscribe is offered only for junk with exactly one List-Unsubscribe and one List-Unsubscribe-Post (an empty extra instance counts as one), an https RFC 8058 one-click link to an ordinary public host name on port 443, an aligned DKIM pass whose signature covers both, and DMARC not failing, and schema version 12 forgot every offer stored under older rules; queueing it and moving the message to Trash are one transaction, refused unless the message is still in Junk with no unsubscribe queued, and taking it back or giving it up moves the message back to Junk in the transaction that ends it; doormat-net sends it only to public addresses, follows no redirect, and counts only a 2xx as done.
 tags: [junk, spam, unsubscribe, dkim, dmarc, authentication-results, stalwart, gmail, security, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T18:56:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T23:30:00+02:00" }
 sources:
   - id: review
     resource: "Review of the sending, files and unsubscribe code, 2026-11-24: a repeated List-Unsubscribe header kept only the first, imported JMAP mail could carry its own trusted verdict, the unsubscribe and its erase were two transactions, and the request followed redirects"
+  - id: review2
+    resource: "Second review, 2026-11-24: an empty second List-Unsubscribe was dropped before counting, offers decided by older rules stayed queueable, and an unsubscribe that failed or was cancelled after a restart left its message in Trash"
+  - id: migration
+    resource: crates/doormat-store/src/schema.rs (version 12 and its test version_twelve_forgets_unsubscribe_offers_and_nothing_else)
+    title: Schema version 12 forgets every stored unsubscribe offer
   - id: rulescommit
     resource: "commit fce6c67"
     title: "Junk: no unsubscribe when either List-Unsubscribe header appears twice, nor for mail the server did not receive itself"
@@ -140,8 +145,10 @@ hold, and the core queues it only for a message in Junk:[^junk][^compose][^textc
 
 - `List-Unsubscribe` and `List-Unsubscribe-Post` each appear exactly once
   in the message. Both converters store every instance, unfolded, one per
-  line, and a value holding more than one gets no offer: which one a page
-  would act on is not certain.[^rulescommit][^review]
+  line, an empty instance as an empty line (`doormat_net::header_instances`),
+  and a value holding more than one gets no offer: which one a page would
+  act on is not certain. Nothing is trimmed before counting, so an empty
+  first or last instance is a second header too.[^rulescommit][^review][^review2]
 - `List-Unsubscribe` has an `https:` URL, the first one used, at most 2048
   characters. A `mailto:` one is never used and alone never counts; `http:`
   never.
@@ -165,6 +172,10 @@ hold, and the core queues it only for a message in Junk:[^junk][^compose][^textc
 
 The text converter's version covers this rule, so a change to it reworks
 the stored offers (see [the text converter](/decisions/text-converter.md)).
+Schema version 12 set every stored offer to none and changed nothing else:
+the headers older rules stored cannot tell what they dropped, so no offer
+they decided may be queued; a message gets its offer back when it is
+fetched again.[^migration][^review2]
 
 ## The request
 
@@ -173,9 +184,16 @@ once (queued for the server like any erase) and the one-click request waits
 10 s. Queueing the request and the erase are one durable transaction
 (`Store::queue_unsubscribe`), refused when the message is no longer in Junk
 or already has an unsubscribe queued or on its way (`outbox.message_ref`,
-schema version 11). Taking it back cancels the entry, then moves the
-message back to Junk. A refusal fails it at once; an unanswered request is
-tried again with the outbox's backoff and given up after a day.[^compose][^step][^review]
+schema version 11). Taking it back cancels the entry and moves the
+message back to Junk in the same transaction. A refusal fails it at once;
+an unanswered request is tried again with the outbox's backoff and given
+up after a day; giving up moves the message back to Junk in the
+transaction that ends the entry, and the same outbox step sends that move
+to the server (a take-back's move goes with the flush `cancelOutgoing`
+asks for). So the core itself puts it back, whether
+or not a window is there to hear (a quit and a restart in between), and
+leaves it where it is if the owner has moved it out of Trash
+since.[^compose][^step][^review][^review2]
 
 `doormat-net` makes the request so that a link in junk can never reach the
 owner's own network or send what the owner did not mean:[^net][^netcommit]
@@ -208,8 +226,9 @@ reads "Junk · N · look once, then it goes by itself". U on junk without a
 trustworthy unsubscribe only says why it is not offered. Otherwise the
 message leaves the list at once; Z within the delay cancels the request and
 puts it back in Junk, and if the request has already gone, Z still puts it
-back and says so. A request that fails later puts the message back in Junk
-with a toast.[^window]
+back and says so. A request that fails later is back in Junk already (the
+core moved it); the window that queued it reads the list again and says
+why.[^window]
 
 ## Checked end to end
 
@@ -230,15 +249,18 @@ policy.[^flow][^net][^step]
 
 - Junk from honest senders who sign without covering the unsubscribe headers,
   repeat a header, or link to `http:` or a non-default port, gets no offer.
-- Offers stored before this rule stay until the message is fetched again:
-  a reconvert reads only stored headers, and the `Received` lines and the
-  extra header instances were not stored.
+- Junk stored before schema version 12 has no offer until it is fetched
+  again. A later change of the text converter would reconvert offers from
+  the headers stored for it, which older converters may have stored
+  without their extra instances or the `Received` lines.
 - A JMAP server whose session host differs from the name it writes as
   authserv-id gets no reasons from authentication results and no offers.
 - No backend reads Microsoft mail; the Microsoft rule is exercised only by
   its tests and `eval --junk`.
 
 [^review]: Review of the sending, files and unsubscribe code, 2026-11-24
+[^review2]: Second review, 2026-11-24
+[^migration]: Schema version 12 forgets every stored unsubscribe offer
 [^rulescommit]: Junk: no unsubscribe when either List-Unsubscribe header appears twice, nor for mail the server did not receive itself
 [^spec]: Doormat spec, Stated item 6 and "Constraints found in research"
 [^mapping]: Server state mapping, spam reporting, reasons and unsubscribe

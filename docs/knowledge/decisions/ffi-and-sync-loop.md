@@ -4,7 +4,7 @@ title: The window and the sync each have their own half of the core, the sync lo
 description: doormat-core is split into Local (the window's half, its own SQLite connection, never the network or the sync lock) and Syncer (its own connection, the tokio runtime and the backends), and a SyncLoop thread in Rust owns the Syncer, syncing at once, on every push event (one account), every 60 s (5 min while every account's push stream is open), after a local action and on request, and also sending the delayed outbox, fetching files and taking down expired pins, at 0% CPU between jobs; doormat-ffi exports both to Swift with UniFFI 0.32.2 as a generated local SwiftPM package (a static-library XCFramework plus the bindings target), and through those bindings catchUp(50) takes 0.27 ms, letter 0.05 ms and apply 0.02 ms on the owner's real-sized store.
 tags: [ffi, uniffi, swift, threading, sync, sqlite, measurement, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T18:56:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T23:30:00+02:00" }
 sources:
   - id: brief
     resource: "Owner's brief for the bridge to the Mac window, 2026-11-23: UI calls must never wait for the network or a sync pass, the sync loop lives in Rust for reuse by the iPhone app and the relay, measure through the Swift bindings"
@@ -143,7 +143,8 @@ at once:[^ffi]
 | `setCacheDirectory(path:)` | The app's caches folder for downloaded files; called after opening, before `start` |
 | `fetchFile(id:)`, `cachedFile(id:)` | Ask the sync thread for a file (answered by `fileReady`); the cached copy's path, if there is one |
 | `replyDraft(id:)`, `senders()` | A reply's From, To and subject; the addresses and domains the owner can send from |
-| `send(draft:delaySeconds:)`, `unsubscribe(id:delaySeconds:)`, `cancelOutgoing(id:)` | Queue a send or a junk message's unsubscribe for after the delay (an outbox id), and take one back while it still waits |
+| `send(draft:delaySeconds:replacing:savedDraft:)`, `unsubscribe(id:delaySeconds:)`, `cancelOutgoing(id:)` | Queue a send (letting go, in the same transaction, of the kept draft it replaces and of the saved draft) or a junk message's unsubscribe for after the delay (an outbox id), and take one back while it still waits (an unsubscribe's message back in Junk with it) |
+| `saveDraft(saved:)`, `savedDraft()` | The draft on the window's screen, kept so a quit or a crash never loses it |
 | `unfinishedDrafts()`, `discardOutgoing(id:)`, `sendingAccount(from:preferred:)` | The drafts of sends that did not go out (failed, may not have been sent, taken back), kept until the window lets one go; the account that sends a From, a reply's own when it can (see [sending](/decisions/sending.md)) |
 
 `outgoing(id:state:)` reports only `Sent` and `Failed` with its sentence,

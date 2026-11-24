@@ -4,8 +4,10 @@ title: The window's search leaves Trash out, filters by sender inside the query,
 description: Each keystroke asks the core for one page of 50 results with no debounce, Trash left out and the "Only from" sender filter in the SQL so every page but the last is full, paged by keyset position, with the top 4 senders of every match on the first page (for messages and for Files); hit lines and highlights are computed in Rust from a fold table generated from the bundled SQLite and checked against it for every code point; a row's link chip is its only web link left after unsubscribe, settings, social and footer labels; schema version 10 adds a narrow messages_search index and a delivered-to index; a keystroke costs 0.84 ms in the core and 3.34 ms of main-thread work on a 1,961-message store; files are fetched on the sync thread into <caches>/files/<store id>/<attachment id>/<name> with the quarantine attribute, pruned past 30 days or 1 GB, shown with a QLPreviewView inside the panel and saved to Downloads without overwriting.
 tags: [search, files, attachments, fts5, tokenizer, quick-look, cache, mac, measurement, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T18:56:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T23:30:00+02:00" }
 sources:
+  - id: review2
+    resource: "Second review, 2026-11-24: a page answer to an older question left paging stopped for good, and a page asked after a first page that a sync refresh then replaced could drop or repeat rows"
   - id: spec
     resource: docs/spec.md
     title: Doormat spec, Stated items 5 and 10 and "Search, writing and files"
@@ -75,12 +77,12 @@ extension.[^spec] The index, tokenizer and typed-input rules are in
 |---|---|
 | What is searched | Every account and mailbox except Trash, unless `include_trash` is set (the CLI's `search --trash`). Junk, pins and put-away mail are included and carry their place[^query] |
 | Sender filter | `SearchOptions.sender`, compared without case, inside the SQL query, so every page but the last is full[^query] |
-| Paging | Keyset positions, newest first; the window asks for 50 at a time and for more when the selection or the scroll comes within 10 rows of the end[^query][^window] |
+| Paging | Keyset positions, newest first; the window asks for 50 at a time and for more when the selection or the scroll comes within 10 rows of the end. A further page belongs to the question whose first page is on screen (query, Files mode, sender filter, serial) and to the last row it was asked after: one asked before a refresh (a sync) replaced that first page, or answered after, is dropped, and no page is asked while a newer first page is on its way, so no row is dropped or shown twice. Every page answer, stale or not, ends its own loading[^query][^window][^review2] |
 | "Only from" chips | The first page (and only it) carries the 4 senders with the most matches across every match, not one page, most first, ties by the newest match; addresses grouped without ASCII case. The first page's walk counts them in the same pass. Files mode has its own (`searchFilesPage`). The chips show when two or more senders match[^local][^query][^ffi][^window] |
 | Hit line | The first line of the readable text that matches a typed word, else the first line; whitespace collapsed, at most 200 characters with 30 kept before the first match, `…` where cut. Subjects, senders and file names get their own marks[^query] |
 | Link chip | The message's one useful link: the only `http(s)` link left once links whose URL holds "unsubscribe" or whose label names unsubscribe, privacy, terms, preferences, view in browser, a social network, help, support, contact or an app store are set aside. Its label is the text it covers, or the host when that text is a URL or longer than 40 characters. None when not exactly one is left. The chip opens in the browser and leaves the letter where it is[^local][^maccommit] |
 | Asking | Every keystroke asks the core on the worker with no debounce. A question overtaken by a newer one is skipped before it reaches the core, an answer to anything but the newest is dropped, and the results on screen stay until the answer comes. The answer is turned into what the table draws on the worker, so the main thread only assigns it[^window] |
-| Enter on a result | A mat or junk letter is shown in the list; a pin opens as the board opens it; anything else opens on its own with Reply, Pin and Back on the mat, each with a take-back. Esc goes back to the results[^window][^proto] |
+| Enter on a result | A mat or junk letter is shown in the list; a pin opens as the board opens it; anything else opens on its own with Reply, Pin and Back on the mat, each with a take-back. Esc goes back to the results. When a refresh moved the selection (the selected result left), Enter and ⌘O on an unseen mat letter, which they would mark seen, wait 0.4 s or until the owner moves, as the list's keys do[^window][^proto] |
 
 ## Highlights follow the index's own tokenizer
 
@@ -166,6 +168,7 @@ quarantined.[^flow]
 - A message with two useful-looking links gets no chip.
 - Main-thread work per keystroke is over the p95 budget on this store.
 
+[^review2]: Second review, 2026-11-24
 [^spec]: Doormat spec, Stated items 5 and 10 and "Search, writing and files"
 [^proto]: The interaction prototype
 [^query]: The store's search options, sender counts, hit lines, marks and links
