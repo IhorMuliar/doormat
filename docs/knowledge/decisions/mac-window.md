@@ -4,7 +4,7 @@ title: The Mac window is a non-activating panel with a Carbon hotkey, an AppKit 
 description: Doormat's window is one NSPanel created at launch with .nonactivatingPanel in its init style mask and shown with makeKeyAndOrderFront without activating the app, toggled by a Carbon RegisterEventHotKey shortcut (default ⌃⌥M, no permission needed) and an NSStatusItem; the list is a view-based NSTableView driven straight from an @Observable model, the caption and action bar are AppKit views laid out by hand because they change with every switch of part, and only the toast and empty state are SwiftUI hosting views, made after launch; the open letter is a TextKit 2 NSTextView, because TextKit 1 held about 60 MB of graphics memory after opening a tall letter; AppKit's AutoFill heuristic is turned off for the process; the Rust core is reached through a CoreBridge adapter that opens the store on the worker queue and turns every error into a sentence, a notification opens the same panel on one letter alone, which hides again after its action; typing into its fields activates the app only when the owner starts typing; on a copy of the owner's 1,961-message store the app launches in 120 ms, idles at 18 MB and 0% CPU with the sync loop running, shows the board in 3.3 ms and opens new mail in 3.6 ms of key work, and is a 9.2 MiB ad-hoc-signed bundle; only R (5.1 ms, a letter opened with a composer under it) is over the 4 ms budget for key work.
 tags: [mac, appkit, swiftui, nspanel, hotkey, carbon, nstableview, swiftpm, measurement, decision]
 status: stable
-generated: { by: claude-code/opus, at: "2026-11-24T20:40:00+02:00" }
+generated: { by: claude-code/opus-5.5, at: "2026-11-24T22:30:00+02:00" }
 sources:
   - id: brief
     resource: "Owner's brief for the Mac window, 2026-11-23: menu-bar panel, global hotkey, the prototype's catch-up list, instant actions, measure everything; and the owner's note during testing that test runs must not take key focus or swallow their keys"
@@ -27,8 +27,11 @@ sources:
     resource: apps/mac/measure.sh and apps/mac/Sources/Doormat/Bench.swift (including --bench=parts), Measure.swift
     title: The in-app measurements and the script that runs them
   - id: tests
-    resource: apps/mac/Tests/DoormatKitTests and apps/mac/Tests/CoreBridgeTests
-    title: "`swift test` runs DoormatKitTests (the list, notification, board, search, composer, junk and panel models and their integration, against the fake core with a step-by-step worker and a hand-moved clock) and CoreBridgeTests (the adapter's mapping and error paths on a real throwaway store)"
+    resource: apps/mac/Tests/DoormatKitTests, apps/mac/Tests/CoreBridgeTests and apps/mac/Tests/DoormatTests
+    title: "`swift test` runs DoormatKitTests (the list, notification, board, search, composer, junk and panel models and their integration, against the fake core with a step-by-step worker and a hand-moved clock), CoreBridgeTests (the adapter's mapping and error paths on a real throwaway store) and DoormatTests (the panel's layout, every part, offscreen)"
+  - id: layout
+    resource: "The release build of 2026-11-24 evening on the owner's Mac: the list 28 points high under the caption, the action bar under it and the panel empty below; reproduced offscreen by apps/mac/Tests/DoormatTests/PanelLayoutTests.swift with the stack's distribution left at its default, and Files with four sender chips widening the panel to 544 points"
+    title: The collapsed panel body and the widening results header
   - id: review2
     resource: "Second review, 2026-11-24: P ignored the hold after a sync moved the selection, take-back entries were ordered by when the core finished, a refused take-back went back on top, and Return in the empty search field over the list opened the selected letter"
   - id: notify
@@ -82,7 +85,7 @@ sources:
 | Status item | `NSStatusItem` titled "Mail 3 + 2 junk"; a sync problem adds a warning symbol and a tooltip. Its title follows the model 30 ms later, coalesced, off the key press's path. Right-click: Check for Mail Now, Open at Login (the login item's live state), Quit |
 | List | A view-based `NSTableView` (inset style, native selection, reused cells laid out by hand) driven straight from the model: each change is applied as the smallest table change (select one, remove one, insert the letter row) in the same run-loop pass, through `withObservationTracking` and a run-loop block |
 | Open letter | A row under the selected one holding a read-only TextKit 2 `NSTextView` (system selection and copy, links that open http, https and mailto only, text checking off). Opening an unseen mat letter marks it seen; junk is marked seen only by ⌫ |
-| SwiftUI and AppKit parts | The toast and the empty state are SwiftUI, each its own `NSHostingView` that reads only what it draws; they and the two composers are made a second after launch (or when first needed, if sooner). The caption (`CaptionView`) and the action bar (`ActionBarView`, one kept button per distinct action, made then too) are AppKit laid out by hand, because they change with every switch of part. An AppKit container lays the parts out with Auto Layout |
+| SwiftUI and AppKit parts | The toast and the empty state are SwiftUI, each its own `NSHostingView` that reads only what it draws; they and the two composers are made a second after launch (or when first needed, if sooner). The caption (`CaptionView`) and the action bar (`ActionBarView`, one kept button per distinct action, made then too) are AppKit laid out by hand, because they change with every switch of part. An AppKit container lays the parts out with Auto Layout: a vertical `NSStackView` with `.fill` distribution, so the body takes exactly what the bars leave; no part in the body may ask for more width than the panel (the results header drops the sender chips that do not fit) |
 | Text fields | AppKit's AutoFill heuristic is off for the process (`NSAutoFillHeuristicsEnabled` = NO in the in-memory registration domain, at launch): no field in the panel is a login form or a code field[^autofill] |
 | Model | `CatchUpModel` in the `DoormatKit` library (no AppKit): rows, selection by message id, open row, counts, and the panel's shared toast (`Toaster`) and take-back stack of 10 (`TakeBack`), which every part of the panel pushes to, ordered by when the owner acted (a banner's button reserves its place when pressed, its entry pushed once the core answers) and a refused take-back put back in its own place; `PanelModel` routes keys between the list and the other parts. Every action changes the screen first, then queues the core call on one serial user-initiated queue; a reload reads rows and counts as one snapshot (`catchUpSnapshot`), and one read before a later local change is discarded and asked again. Take back reverses every action, including a junk rescue and a junk erase (the core's `junk` action), puts the row back with its seen state, and its core call runs only if the action it undoes went through; a refused take-back goes back on the stack, and a new action pushes the oldest entry out only once it has gone through |
 | Selection moved by a sync | When a reload changes which letter is selected (the selected one was removed, or mail arrived in an empty list), every key that would change that letter does nothing for 400 ms and until the table has shown the new selection: ⌫, ⇧⌫, i, C on a mat letter, P, U, and Enter on an unseen letter (opening marks it seen); moving or clicking ends the wait at once. R, which changes nothing until the reply is sent under the letter, is not held. Search results hold Enter and ⌘O the same way after a refresh moved their selection. Every change is a deliberate look at that row[^review2] |
@@ -92,7 +95,7 @@ sources:
 | Core errors | The adapter turns every error into a sentence (`CoreError`), and nothing traps. A list that cannot be read the first time is said in place of the list; once a list was shown, a failed read leaves it on screen and the caption says why. An action the core refuses comes back on screen (the list is read again), loses its take-back entry, and the toast says "Not done: …". A store that cannot be opened fails every call with the reason. A Rust panic aborts the process (the core is built with panic=abort) and cannot be caught |
 | First run | With no account the core's sync state reads "No account yet"; the list then shows the `doormat account add` command, and the window picks the account up at the next pass (at most a minute) or at once when the panel is opened |
 | Passes asked for | Each time the panel is shown, after `NSWorkspace.didWakeNotification`, and from Check for Mail Now, the model asks the core for a pass on its worker queue (`checkNow`); a pass also reconnects the core's push streams, which a wake on the same network may not otherwise trigger |
-| Build | A SwiftPM package (`DoormatKit`, `CoreBridge`, the `Doormat` executable, two test targets) depending on the generated local package `Generated/DoormatCore`; `build-core.sh` builds the core as a static library alone (`cargo rustc --crate-type staticlib`) so the release profile's fat LTO applies, with the bundled SQLite trimmed by `.cargo/config.toml`; `build-app.sh` runs `build-core.sh` first, then wraps the release executable into `build/Doormat.app` with an `Info.plist`, strips it and signs it ad hoc. `build-app.sh --test` makes `build/DoormatTest.app` (bundle `local.doormat.test`) instead, which never uses the system's notification centre or login item, the owner's hotkey or the default store; `measure.sh` and `test-flow.sh` run it. No Xcode project |
+| Build | A SwiftPM package (`DoormatKit`, `CoreBridge`, the `Doormat` executable, three test targets) depending on the generated local package `Generated/DoormatCore`; `build-core.sh` builds the core as a static library alone (`cargo rustc --crate-type staticlib`) so the release profile's fat LTO applies, with the bundled SQLite trimmed by `.cargo/config.toml`; `build-app.sh` runs `build-core.sh` first, then wraps the release executable into `build/Doormat.app` with an `Info.plist`, strips it and signs it ad hoc. `DoormatTests` builds the real panel offscreen (never ordered in) at its size for every part, in both orders of first show and the views made after launch, and checks the frames and that nothing is ambiguous; `DOORMAT_LAYOUT_PNG_DIR` also draws each part to a PNG. `build-app.sh --test` makes `build/DoormatTest.app` (bundle `local.doormat.test`) instead, which never uses the system's notification centre or login item, the owner's hotkey or the default store; `measure.sh` and `test-flow.sh` run it. No Xcode project |
 
 ## Why
 
@@ -155,6 +158,18 @@ sources:
   limit.[^tests][^proto]
   The serial queue guarantees an action reaches the core before any later
   reload reads the list.
+- **The panel's stack fills edge to edge.** With `NSStackView`'s default
+  distribution (gravity areas) the stack may leave space after its last
+  view instead of stretching one, and the body, whose parts have no height
+  of their own, shrank to its smallest: the results header's 28 points,
+  with the action bar under it and the rest of the panel empty. It shipped
+  in the release build the day the caption and the action bar became
+  AppKit views and the router's parts joined the body, each change having
+  passed alone, so the layout of every part is now a test, not a glance at
+  the running app.[^layout][^tests] For the
+  same reason anything that would need more width than the panel gives way
+  inside it: a required minimum wider than 520 points made the window grow
+  (Files with four sender chips, 544 points).[^layout]
 - **SwiftPM, not an Xcode project.** Agents and scripts build it with
   `swift build`, `swift test` and one script; the generated core package
   joins with one `.package(path:)` line.[^ffi]
@@ -303,7 +318,8 @@ which the graphics-memory finding above rules out.[^measured3]
 [^ffi]: The core's Swift package and its differences from the window's protocol
 [^code]: The window's code and its doc comments
 [^bench]: The in-app measurements and the script that runs them
-[^tests]: `swift test` runs DoormatKitTests and CoreBridgeTests
+[^tests]: `swift test` runs DoormatKitTests, CoreBridgeTests and DoormatTests
+[^layout]: The collapsed panel body and the widening results header
 [^notify]: Banners, their buttons, withdrawal, the single letter and the login item
 [^flow]: The end-to-end check against the local Stalwart through the real core
 [^philz]: The curious case of NSPanel's nonactivating style mask flag

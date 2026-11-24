@@ -42,6 +42,7 @@ final class PanelContentView: NSView {
     /// The part on screen last time the model was applied.
     private var shownView: PanelModel.View?
     private let body = NSView()
+    private let rule = NSBox()
     /// Made after launch (`prepareForFirstUse`), or when first needed if
     /// that is sooner: the two SwiftUI parts (the first hosting view starts
     /// SwiftUI, about 11 ms) and the two composers (about 7 ms), which were
@@ -62,7 +63,7 @@ final class PanelContentView: NSView {
         let actions = self.actions
         let board = BoardView(router: router)
         let find = FindView(router: router)
-        let rule = NSBox()
+        let rule = self.rule
         rule.boxType = .separator
         list.click = { [weak router] id in
             guard let router, router.view == .list || router.view == .single, !router.compose.isReplying else { return }
@@ -76,6 +77,12 @@ final class PanelContentView: NSView {
         let stack = NSStackView(views: [searchBar, caption, rule, body, actions])
         stack.orientation = .vertical
         stack.alignment = .leading
+        // Edge to edge, the body taking what the bars leave. With the
+        // default (gravity areas) the stack may leave a gap at its bottom
+        // instead of stretching a view, and the body, whose parts have no
+        // height of their own, shrank to its smallest (the results' header,
+        // 28 points), the action bar under it and the panel empty below.
+        stack.distribution = .fill
         stack.spacing = 0
         stack.detachesHiddenViews = true
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -195,6 +202,11 @@ final class PanelContentView: NSView {
     }
 
     required init?(coder: NSCoder) { fatalError("PanelContentView is built in code") }
+
+    /// The bars, the body and the toast, for the layout tests.
+    var layoutParts: (searchBar: NSView, caption: NSView, rule: NSView, body: NSView, actions: NSView, toast: NSView?) {
+        (searchBar, caption, rule, body, actions, toast)
+    }
 
     // MARK: Parts made after launch
 

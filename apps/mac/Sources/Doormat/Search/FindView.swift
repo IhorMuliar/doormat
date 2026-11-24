@@ -47,6 +47,12 @@ final class FindView: NSView {
         chipBox.orientation = .horizontal
         chipBox.spacing = 6
         chipBox.detachesHiddenViews = true
+        // Chips that do not fit are left out, the last first (each a lower
+        // visibility priority), so the header never widens the panel: Files
+        // with four senders asked 544 points and the window grew to give
+        // them. The chips resist clipping less than the window keeps its
+        // size (500).
+        chipBox.setClippingResistancePriority(.defaultLow, for: .horizontal)
         let spacer = NSView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         header.orientation = .horizontal
@@ -198,6 +204,7 @@ final class FindView: NSView {
             button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
             chipButtons.append(button)
             chipBox.addArrangedSubview(button)
+            chipBox.setVisibilityPriority(.init(rawValue: Float(900 - chipButtons.count)), for: button)
         }
         for (i, button) in chipButtons.enumerated() {
             guard i < chips.count else {

@@ -41,5 +41,6 @@ let package = Package(
         ),
         .testTarget(name: "DoormatKitTests", dependencies: ["DoormatKit"]),
         .testTarget(name: "CoreBridgeTests", dependencies: ["CoreBridge", "DoormatKit"]),
+        .testTarget(name: "DoormatTests", dependencies: ["Doormat", "DoormatKit"]),
     ]
 )
