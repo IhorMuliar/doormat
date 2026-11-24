@@ -1,9 +1,25 @@
 import Foundation
 import Observation
+import Synchronization
 
 /// Search across everything and the Files switch: the query, its results,
 /// the "Only from" chips, and a result opened on its own. (Owned by the
 /// search package; see `docs/contract-prototype-rest.md`, S2.)
+///
+/// Every keystroke asks the core through the worker, with no debounce (the
+/// core answers a keystroke within its 20 ms budget). Each question carries
+/// a serial number: a question overtaken by a newer one is skipped on the
+/// worker before it reaches the core, and an answer to anything but the
+/// newest question is dropped. Until the answer arrives the results on
+/// screen stay (no flash of "nothing found"). The answer is turned into
+/// what the table draws (`SearchItem`, marks as UTF-16 ranges) on the
+/// worker too, so the main thread only assigns it.
+///
+/// Enter on a result, as the prototype's `openFound`: a letter on the mat
+/// or in Junk is shown in the list (search cleared); anything else opens on
+/// its own here (`openLetter`) with its own actions, and Esc goes back to
+/// the results. On a file, Enter shows it in Quick Look once the core has
+/// it (`preview`), ⌘S saves it to Downloads, ⌘O opens its letter.
 @MainActor
 @Observable
 public final class SearchModel: PanelPart {
@@ -12,58 +28,566 @@ public final class SearchModel: PanelPart {
     @ObservationIgnored public let list: CatchUpModel
     @ObservationIgnored public weak var panel: PanelModel?
 
+    /// Results asked for at a time.
+    public static let pageSize = 50
+    /// Scrolling or moving within this many rows of the end asks for more.
+    public static let pageAhead = 10
+
+    /// What a file being fetched for Quick Look or saving is doing.
+    public enum FileState: Equatable, Sendable {
+        case fetching
+        case failed(String)
+    }
+
+    /// A file shown in Quick Look.
+    public struct Preview: Equatable, Sendable {
+        public var id: Int64
+        public var name: String
+        public var url: URL
+    }
+
     /// What is typed in the search field.
     public private(set) var query = ""
     /// Files mode is on.
     public private(set) var files = false
+    /// The "Only from" chip that is on: that sender's address.
+    public private(set) var sender: String?
+    /// The results on screen, newest first.
+    public private(set) var items: [SearchItem] = []
+    /// The selected result's id.
+    public private(set) var selectedID: Int64?
+    /// The senders with the most matches (messages only), for the chips.
+    public private(set) var senders: [SenderCount] = []
+    /// The results on screen answer what is typed now (until then, the
+    /// empty sentence is not shown).
+    public private(set) var answered = false
+    /// More results may follow the last one.
+    public private(set) var hasMore = false
+    /// Search itself failed: why, in place of the results.
+    public private(set) var problem: String?
+    /// Files being fetched, or that could not be fetched.
+    public private(set) var fileStates: [Int64: FileState] = [:]
+    /// The file shown in Quick Look.
+    public private(set) var preview: Preview?
+    /// A result opened on its own.
+    public private(set) var opened: OpenLetter?
+
+    /// Puts a one-time code on the pasteboard (the app sets its writer;
+    /// tests record).
+    @ObservationIgnored public var copyText: @MainActor (String) -> Void = { _ in }
+    /// Where ⌘S saves (tests use a folder of their own).
+    @ObservationIgnored public var downloadsFolder: URL = Downloads.folder
+
+    /// The serial of the newest question, read on the worker to skip
+    /// questions already overtaken.
+    @ObservationIgnored private let newest = Newest()
+    @ObservationIgnored private var serial = 0
+    @ObservationIgnored private var loadingMore = false
+    @ObservationIgnored private var letterSerial = 0
+    /// What to do with a file once the core has fetched it.
+    @ObservationIgnored private var wanted: [Int64: Set<FileIntent>] = [:]
+
+    private enum FileIntent: Hashable { case preview, save }
 
     public init(core: any MailCore, worker: any CoreWorker, list: CatchUpModel) {
         self.core = core
         self.worker = worker
         self.list = list
+        list.feed.onChange { [weak self] in self?.coreChanged() }
+        list.feed.onFile { [weak self] id, outcome in self?.fileArrived(id, outcome) }
     }
 
     /// The results are on screen: something is typed, or Files is on.
     public var isActive: Bool { !query.trimmingCharacters(in: .whitespaces).isEmpty || files }
 
-    /// The search field's text changed.
+    /// The selected result.
+    public var selected: SearchItem? {
+        guard let selectedID else { return nil }
+        return items.first { $0.id == selectedID }
+    }
+
+    /// The chips: shown when two or more senders match.
+    public var chips: [SenderCount] { senders.count > 1 ? Array(senders.prefix(4)) : [] }
+
+    /// The sentence in place of the results, if any.
+    public var emptyText: String? {
+        if let problem { return problem }
+        guard answered, items.isEmpty else { return nil }
+        return "Nothing found for \"\(query)\". The start of a word is enough."
+    }
+
+    /// The search field's text changed: the results for it, the chip
+    /// filter off, the first result selected.
     public func setQuery(_ text: String) {
+        guard text != query else { return }
         query = text
-        // CONTRACT STUB (search): read the results.
+        sender = nil
+        restart()
     }
 
     public func toggleFiles() {
         files.toggle()
-        // CONTRACT STUB (search): read the results.
+        sender = nil
+        restart()
     }
 
-    /// Esc, Tab or going elsewhere: the query and Files are cleared.
+    /// A chip: only that sender's results, or all again.
+    public func toggleSender(_ email: String) {
+        guard !files else { return }
+        sender = sender?.caseInsensitiveCompare(email) == .orderedSame ? nil : email
+        restart()
+    }
+
+    /// Esc, Tab or going elsewhere: the query and Files are cleared, and
+    /// with them the chips, Quick Look and a result opened on its own.
     public func clear() {
         query = ""
         files = false
+        sender = nil
+        closeLetter()
+        restart()
     }
 
+    // MARK: Keys
+
+    @discardableResult
     public func handle(_ command: PanelCommand) -> Bool {
-        // CONTRACT STUB (search): the keys of the results.
+        if opened != nil { return handleLetter(command) }
+        if preview != nil, command == .escape || command == .open {
+            preview = nil
+            return true
+        }
         switch command {
         case .escape:
             guard isActive else { return false }
             clear()
+            return true
+        case .next: return move(by: 1)
+        case .previous: return move(by: -1)
+        case .open:
+            guard let item = selected else { return false }
+            if item.isFile { showFile(item) } else { open(item.row) }
+            return true
+        case .openMessage:
+            guard let item = selected else { return false }
+            open(item.row)
+            return true
+        case .save:
+            guard let item = selected, item.isFile else { return false }
+            want(.save, item)
+            return true
+        case .copyCode:
+            guard let item = selected, item.row.code != nil else { return false }
+            copyCode(item.id)
             return true
         default:
             return false
         }
     }
 
-    public var actions: ActionSet { .none }
+    /// A click on a result: selected and opened, as Enter does.
+    public func click(_ id: Int64) {
+        guard items.contains(where: { $0.id == id }) else { return }
+        select(id)
+        _ = handle(.open)
+    }
+
+    /// The table shows the row at `index`: near the end, more are asked for.
+    public func reached(_ index: Int) {
+        if index >= items.count - Self.pageAhead { loadMore() }
+    }
+
+    /// The code chip: the code goes to the pasteboard; the letter stays
+    /// where it is.
+    public func copyCode(_ id: Int64) {
+        guard let code = items.first(where: { $0.id == id })?.row.code else { return }
+        copyText(code)
+        list.say("Copied \(code).", canTakeBack: false)
+    }
+
+    public var actions: ActionSet {
+        if let opened { return Self.letterActions(for: opened.row) }
+        guard let item = selected, item.isFile else { return .none }
+        return ActionSet([PanelAction("Quick Look", key: "↩", command: .open, prominent: true),
+                          PanelAction("Save to Downloads", key: "⌘S", command: .save),
+                          PanelAction("Open its letter", key: "⌘O", command: .openMessage)])
+    }
 
     public var caption: PanelCaption? {
-        // CONTRACT STUB (search): "Found · N", "Files · N", "All files · N".
-        isActive ? PanelCaption(files ? "Files" : "Found", escape: "clear") : nil
+        if let opened { return Self.letterCaption(for: opened.row) }
+        guard isActive else { return nil }
+        if let preview { return PanelCaption(preview.name, escape: "close") }
+        let n = "\(items.count)\(hasMore ? "+" : "")"
+        let typed = !query.trimmingCharacters(in: .whitespaces).isEmpty
+        let title = files ? (typed ? "Files · \(n)" : "All files · \(n)") : "Found · \(n)"
+        return PanelCaption(title, escape: "clear")
     }
 
-    public var openLetter: OpenLetter? {
-        // CONTRACT STUB (search)
-        nil
+    public var openLetter: OpenLetter? { opened }
+
+    // MARK: Asking the core
+
+    /// A new question: the first page of what is typed now.
+    private func restart() {
+        preview = nil
+        loadingMore = false
+        guard isActive else {
+            serial += 1
+            newest.set(serial)
+            if !items.isEmpty { items = [] }
+            if !senders.isEmpty { senders = [] }
+            selectedID = nil
+            answered = false
+            hasMore = false
+            problem = nil
+            return
+        }
+        ask(limit: Self.pageSize, keep: nil)
     }
+
+    /// The core changed something: the same question again, as many rows
+    /// as are loaded, keeping the selection; an opened letter read again.
+    private func coreChanged() {
+        if let opened { readLetter(opened.row, keepShown: true) }
+        guard isActive else { return }
+        ask(limit: max(Self.pageSize, items.count), keep: selectedID)
+    }
+
+    private struct Answer: Sendable {
+        var items: [SearchItem]
+        var senders: [SenderCount]?
+        var full: Bool
+    }
+
+    private enum Reply: Sendable {
+        case answer(Answer)
+        case failed(String)
+        case skipped
+    }
+
+    /// Asks for the first page. `keep`: the selection to keep if it is
+    /// still there (a refresh); nil selects the first result.
+    private func ask(limit: Int, keep: Int64?) {
+        serial += 1
+        let mine = serial
+        newest.set(mine)
+        let job = question(after: nil, limit: limit, mine: mine)
+        worker.submit(job) { [weak self] reply in
+            guard let self, self.serial == mine else { return }
+            switch reply {
+            case .skipped:
+                return
+            case .failed(let why):
+                self.items = []
+                self.senders = []
+                self.selectedID = nil
+                self.hasMore = false
+                self.problem = why
+                self.answered = true
+            case .answer(let answer):
+                if self.problem != nil { self.problem = nil }
+                if self.items != answer.items { self.items = answer.items }
+                if let senders = answer.senders, self.senders != senders { self.senders = senders }
+                self.hasMore = answer.full
+                self.answered = true
+                let keepID = keep.flatMap { id in answer.items.contains { $0.id == id } ? id : nil }
+                self.selectedID = keepID ?? answer.items.first?.id
+                if let preview = self.preview, !answer.items.contains(where: { $0.id == preview.id }) { self.preview = nil }
+            }
+        }
+    }
+
+    /// The next page, after the last result.
+    private func loadMore() {
+        guard hasMore, !loadingMore, answered, let last = items.last else { return }
+        loadingMore = true
+        let mine = serial
+        let job = question(after: last.after, limit: Self.pageSize, mine: mine)
+        worker.submit(job) { [weak self] reply in
+            guard let self, self.serial == mine else { return }
+            self.loadingMore = false
+            guard case .answer(let answer) = reply else {
+                self.hasMore = false
+                return
+            }
+            let known = Set(self.items.map(\.id))
+            let fresh = answer.items.filter { !known.contains($0.id) }
+            if !fresh.isEmpty { self.items.append(contentsOf: fresh) }
+            self.hasMore = answer.full && !fresh.isEmpty
+        }
+    }
+
+    /// The worker's half of a question, skipped when a newer one was asked.
+    private func question(after: PageAfter?, limit: Int, mine: Int) -> @Sendable () -> Reply {
+        let core = self.core
+        let newest = self.newest
+        let q = query
+        let files = self.files
+        let sender = self.sender
+        return {
+            guard newest.get() == mine else { return .skipped }
+            do {
+                if files {
+                    let rows = try core.searchFiles(q, after: after, limit: limit)
+                    return .answer(Answer(items: rows.map(SearchItem.init(file:)), senders: [], full: rows.count >= limit))
+                }
+                let page = try core.search(q, sender: sender, after: after, limit: limit)
+                return .answer(Answer(items: page.hits.map(SearchItem.init(hit:)),
+                                      senders: after == nil ? page.senders : nil, full: page.hits.count >= limit))
+            } catch {
+                return .failed(CatchUpModel.describe(error))
+            }
+        }
+    }
+
+    // MARK: Moving and opening
+
+    private func select(_ id: Int64?) {
+        if selectedID != id { selectedID = id }
+    }
+
+    private func move(by step: Int) -> Bool {
+        guard !items.isEmpty else { return false }
+        preview = nil
+        let current = selectedID.flatMap { id in items.firstIndex { $0.id == id } }
+        let target = current.map { min(max($0 + step, 0), items.count - 1) } ?? 0
+        select(items[target].id)
+        reached(target)
+        return true
+    }
+
+    /// A message as Enter opens it: on the mat or in Junk, in the list;
+    /// anything else, on its own.
+    private func open(_ row: MailRow) {
+        if row.place == .inbox || row.place == .junk {
+            clear()
+            panel?.showList()
+            if row.place == .junk, row.seen { list.showsAllJunk = true }
+            list.show(row.id)
+        } else {
+            preview = nil
+            readLetter(row, keepShown: false)
+        }
+    }
+
+    /// Reads a letter opened on its own; `keepShown` leaves the one on
+    /// screen until the new text arrives (a refresh).
+    private func readLetter(_ row: MailRow, keepShown: Bool) {
+        letterSerial += 1
+        let mine = letterSerial
+        if !keepShown { opened = OpenLetter(row: row, letter: .loading) }
+        let core = self.core
+        let id = row.id
+        worker.submit({ () -> Result<Letter, any Error> in Result { try core.letter(id: id) } }) { [weak self] result in
+            guard let self, self.letterSerial == mine, var open = self.opened, open.row.id == id else { return }
+            switch result {
+            case .success(let letter):
+                open.row = letter.row
+                open.letter = .loaded(letter)
+            case .failure(let error):
+                if keepShown { return }
+                open.letter = .failed(CatchUpModel.describe(error))
+            }
+            if self.opened != open { self.opened = open }
+        }
+    }
+
+    private func closeLetter() {
+        letterSerial += 1
+        if opened != nil { opened = nil }
+    }
+
+    // MARK: A result opened on its own
+
+    /// The prototype's `sheetLetter` for a letter that is not on the mat.
+    static func letterActions(for row: MailRow) -> ActionSet {
+        let back = PanelAction("Back on the mat", key: "M", command: .backOnMat)
+        switch kind(of: row) {
+        case .erased: return ActionSet([back])
+        case .pinned: return ActionSet([PanelAction("Reply", key: "R", command: .reply), back])
+        case .putAway:
+            return ActionSet([PanelAction("Reply", key: "R", command: .reply), PanelAction("Pin", key: "P", command: .pin), back])
+        }
+    }
+
+    static func letterCaption(for row: MailRow) -> PanelCaption {
+        let title: String
+        switch kind(of: row) {
+        case .erased: title = "Erased"
+        case .pinned: title = "On the board" + (row.until.map { " · until \(UntilLabel.string(for: $0))" } ?? "")
+        case .putAway: title = row.place == .junk ? "Junk" : row.place == .inbox ? "On the mat" : "Put away"
+        }
+        return PanelCaption(title, escape: "back")
+    }
+
+    private enum Kind { case putAway, pinned, erased }
+    private enum Undone: Sendable { case done, skipped, failed(String) }
+
+    private static func kind(of row: MailRow) -> Kind {
+        if row.place == .trash { return .erased }
+        if row.flagged, row.place != .inbox { return .pinned }
+        return .putAway
+    }
+
+    private func handleLetter(_ command: PanelCommand) -> Bool {
+        guard let open = opened else { return false }
+        switch command {
+        case .escape:
+            closeLetter()
+            return true
+        case .backOnMat:
+            guard open.row.place != .inbox, open.row.place != .junk else { return false }
+            backOnMat(open.row)
+            return true
+        case .pin:
+            guard Self.kind(of: open.row) == .putAway, open.row.place != .inbox, open.row.place != .junk,
+                  let board = panel?.board, board.pin(open.row) else { return false }
+            closeLetter()
+            if isActive { ask(limit: max(Self.pageSize, items.count), keep: selectedID) }
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// M: the letter goes back on the mat (a pin is unflagged first), the
+    /// list shows it, and Z puts it back where it was.
+    private func backOnMat(_ row: MailRow) {
+        let kind = Self.kind(of: row)
+        let ids = row.ids
+        let core = self.core
+        let outcome = ActionOutcome()
+        let entry = list.takeBack.push(outcome: outcome) { [weak self] entry in
+            self?.undoBackOnMat(row, kind, entry) ?? false
+        }
+        closeLetter()
+        clear()
+        panel?.showList()
+        list.say("Back on the mat.", canTakeBack: true)
+        worker.submit({ () -> String? in
+            do {
+                if kind == .pinned { try core.apply(.setFlagged(false), to: ids) }
+                try core.apply(.restore, to: ids)
+                outcome.record(true)
+                return nil
+            } catch {
+                outcome.record(false)
+                return CatchUpModel.describe(error)
+            }
+        }) { [weak self] why in
+            guard let self else { return }
+            if let why {
+                self.list.takeBack.remove(entry)
+                self.list.say("Not done: \(why)", canTakeBack: false)
+                self.list.reload()
+            } else {
+                self.list.takeBack.trim()
+            }
+        }
+        list.show(row.id)
+    }
+
+    /// Z after M: off the mat again, back where it was (a pin back on the
+    /// board, shown; put-away or erased mail opened on its own again).
+    private func undoBackOnMat(_ row: MailRow, _ kind: Kind, _ entry: TakeBack.Entry) -> Bool {
+        list.takeOff(row.id)
+        let ids = row.ids
+        let core = self.core
+        let outcome = entry.outcome
+        let inverse: MailAction = switch kind {
+        case .erased: .erase
+        case .pinned: .pin
+        case .putAway: .putAway
+        }
+        worker.submit({ () -> Undone in
+            // Only if going back on the mat went through.
+            guard outcome.succeeded == true else { return .skipped }
+            do {
+                try core.apply(inverse, to: ids)
+                return .done
+            } catch {
+                return .failed(CatchUpModel.describe(error))
+            }
+        }) { [weak self] result in
+            guard let self, case .failed(let why) = result else { return }
+            self.list.takeBack.restore(entry)
+            self.list.say("Not done: \(why)", canTakeBack: false)
+            self.list.reload()
+        }
+        list.say("Taken back.", canTakeBack: false)
+        if kind == .pinned {
+            panel?.showBoard()
+        } else {
+            readLetter(row, keepShown: false)
+        }
+        return true
+    }
+
+    // MARK: Files
+
+    /// Enter on a file: Quick Look, once the core has the file.
+    private func showFile(_ item: SearchItem) {
+        want(.preview, item)
+    }
+
+    /// Asks for a file for Quick Look or saving: from the cache at once,
+    /// else fetched (the row says "Fetching…" meanwhile).
+    private func want(_ intent: FileIntent, _ item: SearchItem) {
+        guard let file = item.file else { return }
+        let id = file.id
+        wanted[id, default: []].insert(intent)
+        if fileStates[id] == .fetching { return }
+        let core = self.core
+        worker.submit({ () -> Result<URL?, any Error> in Result { try core.cachedFile(id: id) } }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let url?):
+                self.fileArrived(id, .ready(url))
+            case .success(nil):
+                self.fileStates[id] = .fetching
+                self.worker.submit({ core.fetchFile(id: id) }) { _ in }
+            case .failure(let error):
+                self.fileArrived(id, .failed(CatchUpModel.describe(error)))
+            }
+        }
+    }
+
+    /// The core fetched a file (or could not): what was asked of it is done.
+    private func fileArrived(_ id: Int64, _ outcome: FileOutcome) {
+        guard let intents = wanted.removeValue(forKey: id) else {
+            if fileStates[id] == .fetching { fileStates[id] = nil }
+            return
+        }
+        switch outcome {
+        case .failed(let why):
+            fileStates[id] = .failed(why)
+            list.say(why, canTakeBack: false)
+        case .ready(let url):
+            if fileStates[id] != nil { fileStates[id] = nil }
+            let name = items.first { $0.id == id }?.file?.name ?? url.lastPathComponent
+            if intents.contains(.save) { save(url, named: name) }
+            // Quick Look only while the owner is still on that file.
+            if intents.contains(.preview), files, opened == nil, selectedID == id {
+                preview = Preview(id: id, name: name, url: url)
+            }
+        }
+    }
+
+    private func save(_ url: URL, named name: String) {
+        let folder = downloadsFolder
+        worker.submit({ () -> Result<URL, any Error> in Result { try Downloads.save(url, named: name, into: folder) } }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let saved): self.list.say("Saved to Downloads as \(saved.lastPathComponent).", canTakeBack: false)
+            case .failure(let error): self.list.say("Not saved: \(CatchUpModel.describe(error))", canTakeBack: false)
+            }
+        }
+    }
+}
+
+/// The newest question's serial, shared with the worker.
+private final class Newest: Sendable {
+    private let value = Mutex(0)
+    func set(_ v: Int) { value.withLock { $0 = v } }
+    func get() -> Int { value.withLock { $0 } }
 }

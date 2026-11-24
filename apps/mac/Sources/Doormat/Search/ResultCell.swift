@@ -1,0 +1,169 @@
+import AppKit
+import DoormatKit
+
+/// One search result, laid out by hand like the list's `RowCell` (no Auto
+/// Layout on a reused cell).
+///
+/// A message (the prototype's `sheetFind` row):
+/// ```
+/// Pen Store  me@mydomain.example  Put away              12 Nov
+/// Order 58213 has shipped: Lamy Safari fountain pen
+/// Good news: your order 58213 is on its way.
+/// [482913 copy]                                (only with a code)
+/// ```
+/// A file:
+/// ```
+/// receipt-58213.pdf  Put away                            9 Nov
+/// Pen Store · Order 58213 confirmed
+/// Fetching…                                  (while it is fetched)
+/// ```
+/// Matched spans are highlighted as the prototype's `<mark>`.
+final class ResultCell: NSTableCellView {
+    static let identifier = NSUserInterfaceItemIdentifier("search-result")
+
+    private static let line: CGFloat = 18
+    private static let messageHeight: CGFloat = 62
+    private static let chipLine: CGFloat = 24
+    private static let fileHeight: CGFloat = 44
+
+    static func height(for item: SearchItem, state: SearchModel.FileState?) -> CGFloat {
+        if item.isFile { return fileHeight + (state == nil ? 0 : line) }
+        return messageHeight + (item.row.code == nil ? 0 : chipLine)
+    }
+
+    var copyCode: (Int64) -> Void = { _ in }
+
+    private let title = RowCell.label(size: NSFont.systemFontSize, color: .labelColor)
+    private let account = RowCell.label(size: NSFont.smallSystemFontSize, color: .secondaryLabelColor)
+    private let place = RowCell.label(size: NSFont.smallSystemFontSize, color: .secondaryLabelColor)
+    private let time = RowCell.label(size: NSFont.smallSystemFontSize, color: .secondaryLabelColor)
+    private let second = RowCell.label(size: NSFont.systemFontSize, color: .labelColor)
+    private let third = RowCell.label(size: NSFont.systemFontSize, color: .secondaryLabelColor)
+    private let code = NSButton(title: "", target: nil, action: nil)
+    private var item: SearchItem?
+    private var state: SearchModel.FileState?
+
+    private static let titleFont = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+    private static let fileFont = NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+    private static let bodyFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+    private static let hitFont = NSFont.systemFont(ofSize: NSFont.systemFontSize - 0.5)
+    private static let tagFont = NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize - 1, weight: .regular)
+
+    init() {
+        super.init(frame: .zero)
+        identifier = Self.identifier
+        account.font = Self.tagFont
+        place.font = Self.tagFont
+        time.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        code.bezelStyle = .inline
+        code.controlSize = .small
+        code.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        code.target = self
+        code.action = #selector(copyClicked)
+        code.toolTip = "Copy the code"
+        for view in [title, account, place, time, second, third, code] as [NSView] { addSubview(view) }
+    }
+
+    required init?(coder: NSCoder) { fatalError("ResultCell is built in code") }
+
+    override var isFlipped: Bool { true }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { if oldValue != backgroundStyle, let item { draw(item) } }
+    }
+
+    func show(_ item: SearchItem, state: SearchModel.FileState?) {
+        self.item = item
+        self.state = state
+        draw(item)
+        needsLayout = true
+    }
+
+    private func draw(_ item: SearchItem) {
+        let emphasized = backgroundStyle == .emphasized
+        let primary: NSColor = emphasized ? .alternateSelectedControlTextColor : .labelColor
+        let secondary: NSColor = emphasized ? .alternateSelectedControlTextColor : .secondaryLabelColor
+        time.stringValue = TimeLabel.string(for: item.row.receivedAt)
+        place.stringValue = item.place
+        if let name = item.fileName {
+            title.attributedStringValue = Self.marked(name, font: Self.fileFont, color: primary)
+            account.stringValue = ""
+            account.isHidden = true
+            let detail = item.sender.text.isEmpty ? item.subject.text : "\(item.sender.text) · \(item.subject.text)"
+            second.attributedStringValue = Self.marked(MarkedText(detail), font: Self.bodyFont, color: secondary)
+            switch state {
+            case .fetching:
+                third.attributedStringValue = Self.marked(MarkedText("Fetching…"), font: Self.hitFont, color: secondary)
+                third.isHidden = false
+            case .failed(let why):
+                third.attributedStringValue = Self.marked(MarkedText(why), font: Self.hitFont,
+                                                          color: emphasized ? primary : .systemRed)
+                third.isHidden = false
+            case nil:
+                third.isHidden = true
+            }
+            code.isHidden = true
+        } else {
+            title.attributedStringValue = Self.marked(item.sender, font: Self.titleFont, color: primary)
+            account.stringValue = item.row.account
+            account.isHidden = false
+            second.attributedStringValue = Self.marked(item.subject, font: Self.bodyFont, color: primary)
+            third.attributedStringValue = Self.marked(item.hit, font: Self.hitFont, color: secondary)
+            third.isHidden = false
+            if let value = item.row.code {
+                code.title = "\(value)  copy"
+                code.isHidden = false
+            } else {
+                code.isHidden = true
+            }
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width, pad: CGFloat = 6, gap: CGFloat = 8
+        let y1: CGFloat = 5
+        let timeW = RowCell.fit(time)
+        let timeX = w - pad - timeW
+        time.frame = NSRect(x: timeX, y: y1 + 2, width: timeW, height: 15)
+        var x = pad
+        let room = timeX - gap - x
+        let placeW = RowCell.fit(place)
+        let accountW = account.isHidden ? 0 : RowCell.fit(account)
+        let titleW = min(RowCell.fit(title), max(60, room - placeW - (accountW > 0 ? accountW + gap : 0) - gap))
+        title.frame = NSRect(x: x, y: y1, width: titleW, height: 17)
+        x += titleW + gap
+        if !account.isHidden {
+            let fitW = max(0, min(accountW, timeX - gap - x - placeW - gap))
+            account.frame = NSRect(x: x, y: y1 + 2, width: fitW, height: 15)
+            x += fitW + (fitW > 0 ? gap : 0)
+        }
+        place.frame = NSRect(x: x, y: y1 + 2, width: max(0, min(placeW, timeX - gap - x)), height: 15)
+        second.frame = NSRect(x: pad, y: y1 + Self.line, width: w - 2 * pad, height: 17)
+        third.frame = NSRect(x: pad, y: y1 + 2 * Self.line, width: w - 2 * pad, height: 17)
+        if !code.isHidden {
+            let size = code.cell?.cellSize ?? code.fittingSize
+            code.frame = NSRect(x: pad, y: y1 + 3 * Self.line + 1, width: min(size.width, w - 2 * pad), height: size.height)
+        }
+    }
+
+    @objc private func copyClicked() {
+        guard let item else { return }
+        copyCode(item.id)
+    }
+
+    /// The text with its matched spans highlighted.
+    private static func marked(_ text: MarkedText, font: NSFont, color: NSColor) -> NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let out = NSMutableAttributedString(string: text.text, attributes: [
+            .font: font, .foregroundColor: color, .paragraphStyle: paragraph,
+        ])
+        let length = out.length
+        for mark in text.marks where mark.lowerBound >= 0 && mark.upperBound <= length {
+            out.addAttributes([.backgroundColor: NSColor.findHighlightColor, .foregroundColor: NSColor.black],
+                              range: NSRange(location: mark.lowerBound, length: mark.count))
+        }
+        return out
+    }
+}
