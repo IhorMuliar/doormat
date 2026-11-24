@@ -14,6 +14,9 @@ import Synchronization
 /// - `arrivalBatch`: how many letters each arrival brings (1 by default; a
 ///   number above `BannerRules.batchThreshold` shows the summary banner).
 /// - `syncError`: reported as the sync problem from the start, e.g. "offline".
+///
+/// The board, search, files, writing and unsubscribing are in the
+/// `FakeMailCore+…` files beside this one, one per part of the window.
 public final class FakeMailCore: MailCore {
     /// One stored message and its letter.
     struct Message: Sendable {
@@ -24,22 +27,37 @@ public final class FakeMailCore: MailCore {
         var links: [MailLink]
         var files: [MailFile]
         var needsOriginal: Bool
+        var cc: [String] = []
+        var replyTo: [String] = []
+        var reasons: [String] = []
+        var reasonSource: String?
     }
 
-    public enum FakeError: Error, LocalizedError {
+    public enum FakeError: Error, LocalizedError, Equatable {
         case noSuchMessage(Int64)
         case refused
         case unreadable
+        /// What the real core says as `MailError.Invalid`: a sentence.
+        case invalid(String)
         public var errorDescription: String? {
             switch self {
             case .noSuchMessage(let id): "No message \(id)"
             case .refused: "The store refused the change."
             case .unreadable: "The store could not be read."
+            case .invalid(let why): why
             }
         }
     }
 
-    private struct State: Sendable {
+    /// One queued send or unsubscribe.
+    struct Outgoing: Sendable {
+        enum Kind: Sendable, Equatable { case send(Draft), unsubscribe(Int64) }
+        var kind: Kind
+        var due: Date
+        var state: OutgoingState?
+    }
+
+    struct State: Sendable {
         var messages: [Int64: Message] = [:]
         var refuseNext = false
         var failReads = false
@@ -54,15 +72,27 @@ public final class FakeMailCore: MailCore {
         var onChange: (@Sendable () -> Void)?
         var onState: (@Sendable (SyncState) -> Void)?
         var onArrival: (@Sendable ([MailRow]) -> Void)?
+        var onFile: (@Sendable (Int64, FileOutcome) -> Void)?
+        var onOutgoing: (@Sendable (Int64, OutgoingState) -> Void)?
         var timer: DispatchSourceTimer?
+        /// The outbox, by id.
+        var outbox: [Int64: Outgoing] = [:]
+        var nextOutboxID: Int64 = 1
+        /// Drafts sent, in order.
+        var sent: [Draft] = []
+        /// Junk unsubscribed from (the message id), in order.
+        var unsubscribed: [Int64] = []
+        /// Downloaded files, by attachment id.
+        var cached: [Int64: URL] = [:]
+        var fetches: [Int64] = []
     }
 
-    private let state = Mutex(State())
-    private let queue = DispatchQueue(label: "doormat.fake-core")
+    let state = Mutex(State())
+    let queue = DispatchQueue(label: "doormat.fake-core")
     private let arrivalEvery: Duration?
     private let arrivalBatch: Int
     private let syncError: String?
-    private let store: String
+    let store: String
 
     /// - Parameter sample: which invented mail to start with.
     public init(sample: Sample = .standard, now: Date = Date(), arrivalEvery: Duration? = nil, arrivalBatch: Int = 1,
@@ -104,7 +134,7 @@ public final class FakeMailCore: MailCore {
         return Array(inbox.prefix(limit)) + Array(junk.prefix(limit))
     }
 
-    private static func count(_ s: State) -> Counts {
+    static func count(_ s: State) -> Counts {
         var c = Counts(inbox: 0, junkUnseen: 0)
         for m in s.messages.values {
             if m.row.place == .inbox { c.inbox += 1 }
@@ -117,7 +147,8 @@ public final class FakeMailCore: MailCore {
         try state.withLock { s in
             guard let m = s.messages[id] else { throw FakeError.noSuchMessage(id) }
             return Letter(row: m.row, to: m.to, deliveredTo: m.deliveredTo, text: m.text,
-                          links: m.links, files: m.files, needsOriginal: m.needsOriginal)
+                          links: m.links, files: m.files, needsOriginal: m.needsOriginal, cc: m.cc,
+                          replyTo: m.replyTo, reasons: m.reasons, reasonSource: m.reasonSource)
         }
     }
 
@@ -167,6 +198,12 @@ public final class FakeMailCore: MailCore {
                 case .junk: s.messages[id]?.row.place = .junk
                 case .setSeen(let seen): s.messages[id]?.row.seen = seen
                 case .setFlagged(let flagged): s.messages[id]?.row.flagged = flagged
+                case .pin:
+                    s.messages[id]?.row.flagged = true
+                    s.messages[id]?.row.place = .archive
+                case .takeDown:
+                    s.messages[id]?.row.flagged = false
+                    s.messages[id]?.row.place = .archive
                 }
             }
             s.applied.append(action)
@@ -174,7 +211,8 @@ public final class FakeMailCore: MailCore {
     }
 
     public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void,
-                      onArrival: @escaping @Sendable ([MailRow]) -> Void) {
+                      onArrival: @escaping @Sendable ([MailRow]) -> Void, onFile: @escaping @Sendable (Int64, FileOutcome) -> Void,
+                      onOutgoing: @escaping @Sendable (Int64, OutgoingState) -> Void) {
         let timer: DispatchSourceTimer? = arrivalEvery.map { every in
             let t = DispatchSource.makeTimerSource(queue: queue)
             let seconds = Double(every.components.seconds) + Double(every.components.attoseconds) / 1e18
@@ -186,6 +224,8 @@ public final class FakeMailCore: MailCore {
             s.onChange = onChange
             s.onState = onState
             s.onArrival = onArrival
+            s.onFile = onFile
+            s.onOutgoing = onOutgoing
             s.timer = timer
         }
         timer?.resume()
@@ -213,6 +253,8 @@ public final class FakeMailCore: MailCore {
             s.onChange = nil
             s.onState = nil
             s.onArrival = nil
+            s.onFile = nil
+            s.onOutgoing = nil
             defer { s.timer = nil }
             return s.timer
         }
@@ -309,7 +351,7 @@ public final class FakeMailCore: MailCore {
         onArrival?(rows.reversed() + again)
     }
 
-    private static func newestFirst(_ a: MailRow, _ b: MailRow) -> Bool {
+    static func newestFirst(_ a: MailRow, _ b: MailRow) -> Bool {
         a.receivedAt != b.receivedAt ? a.receivedAt > b.receivedAt : a.id > b.id
     }
 }

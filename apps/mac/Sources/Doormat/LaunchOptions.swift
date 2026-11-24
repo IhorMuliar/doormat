@@ -86,7 +86,7 @@ struct LaunchOptions {
     func makeCore() -> any MailCore {
         guard fakeCore else { return CoreAdapter(path: database, keychain: keychain, interval: syncInterval) }
         return FakeMailCore(
-            sample: fakeRows.map { .bulk($0) } ?? .standard,
+            sample: fakeRows.map { .bulk($0) } ?? .desk,
             arrivalEvery: fakeArrivalEvery,
             arrivalBatch: fakeArrivalBatch,
             syncError: fakeSyncError)

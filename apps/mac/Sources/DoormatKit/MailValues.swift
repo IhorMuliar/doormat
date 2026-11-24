@@ -9,11 +9,13 @@ extension MailRow {
     public static func make(
         id: Int64, ids: [Int64], account: String, senderName: String, senderEmail: String,
         subject: String, preview: String, receivedAt: Date, seen: Bool, flagged: Bool,
-        hasAttachment: Bool, place: Place, code: String? = nil
+        hasAttachment: Bool, place: Place, code: String? = nil, until: Date? = nil, junkWhy: String? = nil,
+        canUnsubscribe: Bool = false
     ) -> MailRow {
         MailRow(id: id, ids: ids, account: account, senderName: senderName, senderEmail: senderEmail,
                 subject: subject, preview: preview, receivedAt: receivedAt, seen: seen, flagged: flagged,
-                hasAttachment: hasAttachment, place: place, code: code)
+                hasAttachment: hasAttachment, place: place, code: code, until: until, junkWhy: junkWhy,
+                canUnsubscribe: canUnsubscribe)
     }
 }
 
@@ -24,18 +26,19 @@ extension MailLink {
 }
 
 extension MailFile {
-    public static func make(name: String, mimeType: String, size: Int64) -> MailFile {
-        MailFile(name: name, mimeType: mimeType, size: size)
+    public static func make(name: String, mimeType: String, size: Int64, id: Int64 = 0) -> MailFile {
+        MailFile(name: name, mimeType: mimeType, size: size, id: id)
     }
 }
 
 extension Letter {
     public static func make(
         row: MailRow, to: [String], deliveredTo: String?, text: String, links: [MailLink],
-        files: [MailFile], needsOriginal: Bool
+        files: [MailFile], needsOriginal: Bool, cc: [String] = [], replyTo: [String] = [],
+        reasons: [String] = [], reasonSource: String? = nil
     ) -> Letter {
         Letter(row: row, to: to, deliveredTo: deliveredTo, text: text, links: links, files: files,
-               needsOriginal: needsOriginal)
+               needsOriginal: needsOriginal, cc: cc, replyTo: replyTo, reasons: reasons, reasonSource: reasonSource)
     }
 }
 
@@ -54,5 +57,71 @@ extension CatchUp {
 extension SyncState {
     public static func make(busy: Bool, lastSuccess: Date?, error: String?) -> SyncState {
         SyncState(busy: busy, lastSuccess: lastSuccess, error: error)
+    }
+}
+
+extension Board {
+    public static func make(dated: [MailRow], undated: [MailRow], counts: Counts, junk: Int) -> Board {
+        Board(dated: dated, undated: undated, counts: counts, junk: junk)
+    }
+}
+
+extension TextMark {
+    public static func make(start: Int, end: Int) -> TextMark {
+        TextMark(start: start, end: end)
+    }
+}
+
+extension PageAfter {
+    public static func make(receivedAt: Date, id: Int64) -> PageAfter {
+        PageAfter(receivedAt: receivedAt, id: id)
+    }
+}
+
+extension SearchHit {
+    public static func make(row: MailRow, hit: String, hitMarks: [TextMark], subjectMarks: [TextMark],
+                            senderMarks: [TextMark]) -> SearchHit {
+        SearchHit(row: row, hit: hit, hitMarks: hitMarks, subjectMarks: subjectMarks, senderMarks: senderMarks)
+    }
+}
+
+extension SenderCount {
+    public static func make(name: String, email: String, count: Int) -> SenderCount {
+        SenderCount(name: name, email: email, count: count)
+    }
+}
+
+extension SearchPage {
+    public static func make(hits: [SearchHit], senders: [SenderCount]) -> SearchPage {
+        SearchPage(hits: hits, senders: senders)
+    }
+}
+
+extension FileRow {
+    public static func make(file: MailFile, row: MailRow, nameMarks: [TextMark]) -> FileRow {
+        FileRow(file: file, row: row, nameMarks: nameMarks)
+    }
+}
+
+extension Draft {
+    public static func make(replyTo: Int64?, from: String?, fromIsArrival: Bool, to: [String], subject: String,
+                            text: String, files: [URL]) -> Draft {
+        Draft(replyTo: replyTo, from: from, fromIsArrival: fromIsArrival, to: to, subject: subject, text: text,
+              files: files)
+    }
+
+    /// A new email: no sender yet, nobody to send it to.
+    public static let new = Draft(replyTo: nil, from: nil, fromIsArrival: false, to: [], subject: "", text: "", files: [])
+}
+
+extension SenderAddress {
+    public static func make(address: String, account: String, kind: SenderKind) -> SenderAddress {
+        SenderAddress(address: address, account: account, kind: kind)
+    }
+}
+
+extension SenderChoices {
+    public static func make(addresses: [SenderAddress], domains: [String]) -> SenderChoices {
+        SenderChoices(addresses: addresses, domains: domains)
     }
 }

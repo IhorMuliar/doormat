@@ -15,9 +15,12 @@ public struct MailRow: Identifiable, Equatable, Sendable {
   public var hasAttachment: Bool
   public var place: Place
   public var code: String? = nil  // a one-time code found in the message, ready to paste
+  public var until: Date? = nil   // the day it is good until (00:00 UTC of that date; format in UTC); nil once over
+  public var junkWhy: String? = nil  // junk: the row's reason line, "Gmail: SPF pass"
+  public var canUnsubscribe: Bool = false  // junk: a trustworthy one-click unsubscribe exists
 }
 public struct MailLink: Equatable, Sendable { public var start: Int; public var end: Int; public var url: String }  // UTF-8 byte range in Letter.text
-public struct MailFile: Equatable, Sendable { public var name: String; public var mimeType: String; public var size: Int64 }
+public struct MailFile: Equatable, Sendable { public var name: String; public var mimeType: String; public var size: Int64; public var id: Int64 = 0 }  // id: for fetchFile/cachedFile
 public struct Letter: Equatable, Sendable {
   public var row: MailRow
   public var to: [String]
@@ -26,11 +29,51 @@ public struct Letter: Equatable, Sendable {
   public var links: [MailLink]
   public var files: [MailFile]
   public var needsOriginal: Bool  // image-only mail: the text cannot stand in for it
+  public var cc: [String] = []
+  public var replyTo: [String] = []   // a reply goes to these, else to the sender
+  public var reasons: [String] = []   // junk: every reason, in order
+  public var reasonSource: String? = nil  // junk: who judged it ("Gmail", "Stalwart")
 }
-public enum MailAction: Equatable, Sendable { case putAway, erase, restore, junk, setSeen(Bool), setFlagged(Bool) }  // junk: back to Junk (takes back a rescue or a junk erase)
+// junk: back to Junk (takes back a rescue or a junk erase). pin: flagged and off the mat in one
+// transaction; takeDown: unflagged and put away in one transaction.
+public enum MailAction: Equatable, Sendable { case putAway, erase, restore, junk, setSeen(Bool), setFlagged(Bool), pin, takeDown }
 public struct Counts: Equatable, Sendable { public var inbox: Int; public var junkUnseen: Int }
 public struct SyncState: Equatable, Sendable { public var busy: Bool; public var lastSuccess: Date?; public var error: String? }
 public struct CatchUp: Equatable, Sendable { public var rows: [MailRow]; public var counts: Counts }  // one consistent read
+// The board: dated pins soonest first, then undated newest first; junk counts all junk, seen or not.
+public struct Board: Equatable, Sendable { public var dated: [MailRow]; public var undated: [MailRow]; public var counts: Counts; public var junk: Int }
+public struct TextMark: Equatable, Hashable, Sendable { public var start: Int; public var end: Int }  // UTF-8 byte range of its text
+public struct PageAfter: Equatable, Sendable { public var receivedAt: Date; public var id: Int64 }  // the last row of the page before
+public struct SearchHit: Identifiable, Equatable, Sendable {
+  public var row: MailRow
+  public var hit: String              // the first line with a match, else the first line
+  public var hitMarks: [TextMark]
+  public var subjectMarks: [TextMark]
+  public var senderMarks: [TextMark]  // in row.senderName
+  public var id: Int64 { row.id }
+}
+public struct SenderCount: Equatable, Sendable { public var name: String; public var email: String; public var count: Int }  // "Only from" chips
+public struct SearchPage: Equatable, Sendable { public var hits: [SearchHit]; public var senders: [SenderCount] }  // senders: first page only, top 4
+public struct FileRow: Identifiable, Equatable, Sendable {
+  public var file: MailFile
+  public var row: MailRow
+  public var nameMarks: [TextMark]
+  public var id: Int64 { file.id }
+}
+public struct Draft: Equatable, Sendable {
+  public var replyTo: Int64?        // the message replied to; nil for a new email
+  public var from: String?          // nil until chosen
+  public var fromIsArrival: Bool    // from is the address the replied message was sent to
+  public var to: [String]
+  public var subject: String
+  public var text: String
+  public var files: [URL]           // attached files, by path
+}
+public enum SenderKind: Equatable, Sendable { case account, identity, arrival }
+public struct SenderAddress: Equatable, Sendable { public var address: String; public var account: String; public var kind: SenderKind }
+public struct SenderChoices: Equatable, Sendable { public var addresses: [SenderAddress]; public var domains: [String] }  // any name @ a domain
+public enum OutgoingState: Equatable, Sendable { case sent, failed(String), cancelled }
+public enum FileOutcome: Equatable, Sendable { case ready(URL), failed(String) }
 public protocol MailCore: AnyObject, Sendable {
   func catchUp(limit: Int) throws -> [MailRow]   // inbox newest first, then UNSEEN junk newest first
   func counts() throws -> Counts
@@ -41,12 +84,26 @@ public protocol MailCore: AnyObject, Sendable {
   func putAwayIfWaiting(id: Int64) throws -> MailRow?   // puts away only if in the inbox at that instant; the row as it was, nil when nothing was done
   func acknowledgeArrivals(ids: [Int64])   // announced: no longer delivered by onArrival (a failed write means they come again)
   func storeID() -> String   // the store's identity, kept in each notification
+  func junk(limit: Int) throws -> [MailRow]   // every junk message, seen or not, newest first ("Junk again")
+  func board(limit: Int) throws -> Board
+  // Every word matches the start of a word, erased mail left out, newest first; only from `sender` when given.
+  func search(_ query: String, sender: String?, after: PageAfter?, limit: Int) throws -> SearchPage
+  func searchFiles(_ query: String, after: PageAfter?, limit: Int) throws -> [FileRow]   // empty query: every file
+  func fetchFile(id: Int64)   // download into the cache; onFile reports it
+  func cachedFile(id: Int64) throws -> URL?
+  func replyDraft(id: Int64) throws -> Draft
+  func senders() throws -> SenderChoices
+  func send(_ draft: Draft, delay: TimeInterval) throws -> Int64   // queued for after `delay`; the outbox id
+  func unsubscribe(id: Int64, delay: TimeInterval) throws -> Int64  // erases the junk now, unsubscribes after `delay`
+  func cancelOutgoing(id: Int64) throws -> Bool   // false: already on its way or done
   // Callbacks arrive on a background thread. onArrival: mail that reached the
   // inbox and deserves announcing, after a pass, newest first, all of a pass in
   // one call (an account's first sync reports its recent unread inbox mail as
-  // one batch); delivered again on later passes until acknowledged.
+  // one batch); delivered again on later passes until acknowledged. onFile: a
+  // fetchFile finished. onOutgoing: a queued send or unsubscribe ended.
   func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void,
-             onArrival: @escaping @Sendable ([MailRow]) -> Void)
+             onArrival: @escaping @Sendable ([MailRow]) -> Void, onFile: @escaping @Sendable (Int64, FileOutcome) -> Void,
+             onOutgoing: @escaping @Sendable (Int64, OutgoingState) -> Void)
   func syncNow()
   func stop()
 }
@@ -55,5 +112,11 @@ extension MailCore {
   /// Starts the sync without listening for arrivals (tests, tools).
   public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void) {
     start(onChange: onChange, onState: onState, onArrival: { _ in })
+  }
+
+  /// Starts the sync without listening for files or the outbox.
+  public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void,
+                    onArrival: @escaping @Sendable ([MailRow]) -> Void) {
+    start(onChange: onChange, onState: onState, onArrival: onArrival, onFile: { _, _ in }, onOutgoing: { _, _ in })
   }
 }

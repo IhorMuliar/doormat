@@ -81,11 +81,60 @@ public final class CoreAdapter: DoormatKit.MailCore {
         try call { try $0.apply(action: Convert.action(action), ids: ids) }
     }
 
+    public func junk(limit: Int) throws -> [DoormatKit.MailRow] {
+        try call { try $0.junk(limit: limit).map(Convert.row) }
+    }
+
+    public func board(limit: Int) throws -> DoormatKit.Board {
+        try call { Convert.board(try $0.board(limit: limit)) }
+    }
+
+    public func search(_ query: String, sender: String?, after: DoormatKit.PageAfter?, limit: Int) throws -> DoormatKit.SearchPage {
+        try call { Convert.searchPage(try $0.search(query: query, sender: sender, after: after.map(Convert.page), limit: limit)) }
+    }
+
+    public func searchFiles(_ query: String, after: DoormatKit.PageAfter?, limit: Int) throws -> [DoormatKit.FileRow] {
+        try call { try $0.searchFiles(query: query, after: after.map(Convert.page), limit: limit).map(Convert.fileRow) }
+    }
+
+    /// Nothing if the store is not open; no file is then reported.
+    public func fetchFile(id: Int64) {
+        (try? core())?.fetchFile(id: id)
+    }
+
+    public func cachedFile(id: Int64) throws -> URL? {
+        try call { try $0.cachedFile(id: id).map { URL(fileURLWithPath: $0) } }
+    }
+
+    public func replyDraft(id: Int64) throws -> DoormatKit.Draft {
+        try call { Convert.draft(try $0.replyDraft(id: id)) }
+    }
+
+    public func senders() throws -> DoormatKit.SenderChoices {
+        try call { Convert.senders(try $0.senders()) }
+    }
+
+    public func send(_ draft: DoormatKit.Draft, delay: TimeInterval) throws -> Int64 {
+        try call { try $0.send(draft: Convert.draft(draft), delaySeconds: delay) }
+    }
+
+    public func unsubscribe(id: Int64, delay: TimeInterval) throws -> Int64 {
+        try call { try $0.unsubscribe(id: id, delaySeconds: delay) }
+    }
+
+    public func cancelOutgoing(id: Int64) throws -> Bool {
+        try call { try $0.cancelOutgoing(id: id) }
+    }
+
     public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (DoormatKit.SyncState) -> Void,
-                      onArrival: @escaping @Sendable ([DoormatKit.MailRow]) -> Void) {
+                      onArrival: @escaping @Sendable ([DoormatKit.MailRow]) -> Void,
+                      onFile: @escaping @Sendable (Int64, DoormatKit.FileOutcome) -> Void,
+                      onOutgoing: @escaping @Sendable (Int64, DoormatKit.OutgoingState) -> Void) {
         do {
             let core = try core()
-            core.start(observer: Observer(onChange: onChange, onState: onState, onArrival: onArrival), interval: interval)
+            let observer = Observer(onChange: onChange, onState: onState, onArrival: onArrival, onFile: onFile,
+                                    onOutgoing: onOutgoing)
+            core.start(observer: observer, interval: interval)
         } catch {
             onState(.make(busy: false, lastSuccess: nil, error: Convert.describe(error)))
         }
@@ -157,12 +206,18 @@ final class Observer: DoormatCore.MailObserver {
     private let onChange: @Sendable () -> Void
     private let onState: @Sendable (DoormatKit.SyncState) -> Void
     private let onArrival: @Sendable ([DoormatKit.MailRow]) -> Void
+    private let onFile: @Sendable (Int64, DoormatKit.FileOutcome) -> Void
+    private let onOutgoing: @Sendable (Int64, DoormatKit.OutgoingState) -> Void
 
     init(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (DoormatKit.SyncState) -> Void,
-         onArrival: @escaping @Sendable ([DoormatKit.MailRow]) -> Void) {
+         onArrival: @escaping @Sendable ([DoormatKit.MailRow]) -> Void,
+         onFile: @escaping @Sendable (Int64, DoormatKit.FileOutcome) -> Void = { _, _ in },
+         onOutgoing: @escaping @Sendable (Int64, DoormatKit.OutgoingState) -> Void = { _, _ in }) {
         self.onChange = onChange
         self.onState = onState
         self.onArrival = onArrival
+        self.onFile = onFile
+        self.onOutgoing = onOutgoing
     }
 
     func changed() { onChange() }
@@ -170,6 +225,12 @@ final class Observer: DoormatCore.MailObserver {
     func state(state: DoormatCore.SyncState) { onState(Convert.state(state)) }
 
     func arrived(rows: [DoormatCore.MailRow]) { onArrival(rows.map(Convert.row)) }
+
+    func fileReady(attachmentId: Int64, path: String?, error: String?) {
+        onFile(attachmentId, Convert.fileOutcome(path: path, error: error))
+    }
+
+    func outgoing(id: Int64, state: DoormatCore.OutgoingState) { onOutgoing(id, Convert.outgoing(state)) }
 }
 
 /// The one-to-one mapping between the generated values and the window's.
@@ -188,14 +249,78 @@ public enum Convert {
     public static func row(_ r: DoormatCore.MailRow) -> DoormatKit.MailRow {
         .make(id: r.id, ids: r.ids, account: r.account, senderName: r.senderName, senderEmail: r.senderEmail,
               subject: r.subject, preview: r.preview, receivedAt: r.receivedAt, seen: r.seen, flagged: r.flagged,
-              hasAttachment: r.hasAttachment, place: place(r.place), code: r.code)
+              hasAttachment: r.hasAttachment, place: place(r.place), code: r.code, until: r.until, junkWhy: r.junkWhy,
+              canUnsubscribe: r.canUnsubscribe)
+    }
+
+    public static func file(_ f: DoormatCore.MailFile) -> DoormatKit.MailFile {
+        .make(name: f.name, mimeType: f.mimeType, size: f.size, id: f.id)
     }
 
     public static func letter(_ l: DoormatCore.Letter) -> DoormatKit.Letter {
         .make(row: row(l.row), to: l.to, deliveredTo: l.deliveredTo, text: l.text,
               links: l.links.map { .make(start: $0.start, end: $0.end, url: $0.url) },
-              files: l.files.map { .make(name: $0.name, mimeType: $0.mimeType, size: $0.size) },
-              needsOriginal: l.needsOriginal)
+              files: l.files.map(file), needsOriginal: l.needsOriginal, cc: l.cc, replyTo: l.replyTo,
+              reasons: l.reasons, reasonSource: l.reasonSource)
+    }
+
+    public static func board(_ b: DoormatCore.Board) -> DoormatKit.Board {
+        .make(dated: b.dated.map(row), undated: b.undated.map(row), counts: counts(b.counts), junk: b.junk)
+    }
+
+    public static func mark(_ m: DoormatCore.TextMark) -> DoormatKit.TextMark {
+        .make(start: m.start, end: m.end)
+    }
+
+    public static func page(_ p: DoormatKit.PageAfter) -> DoormatCore.PageAfter {
+        DoormatCore.PageAfter(receivedAt: p.receivedAt, id: p.id)
+    }
+
+    public static func searchPage(_ p: DoormatCore.SearchPage) -> DoormatKit.SearchPage {
+        .make(hits: p.hits.map { h in
+                  .make(row: row(h.row), hit: h.hit, hitMarks: h.hitMarks.map(mark), subjectMarks: h.subjectMarks.map(mark),
+                        senderMarks: h.senderMarks.map(mark))
+              },
+              senders: p.senders.map { .make(name: $0.name, email: $0.email, count: $0.count) })
+    }
+
+    public static func fileRow(_ f: DoormatCore.FileRow) -> DoormatKit.FileRow {
+        .make(file: file(f.file), row: row(f.row), nameMarks: f.nameMarks.map(mark))
+    }
+
+    public static func draft(_ d: DoormatCore.Draft) -> DoormatKit.Draft {
+        .make(replyTo: d.replyTo, from: d.from, fromIsArrival: d.fromIsArrival, to: d.to, subject: d.subject,
+              text: d.text, files: d.files.map { URL(fileURLWithPath: $0) })
+    }
+
+    public static func draft(_ d: DoormatKit.Draft) -> DoormatCore.Draft {
+        DoormatCore.Draft(replyTo: d.replyTo, from: d.from, fromIsArrival: d.fromIsArrival, to: d.to,
+                          subject: d.subject, text: d.text, files: d.files.map(\.path))
+    }
+
+    public static func senders(_ c: DoormatCore.SenderChoices) -> DoormatKit.SenderChoices {
+        .make(addresses: c.addresses.map { a in
+                  let kind: DoormatKit.SenderKind = switch a.kind {
+                  case .account: .account
+                  case .identity: .identity
+                  case .arrival: .arrival
+                  }
+                  return .make(address: a.address, account: a.account, kind: kind)
+              },
+              domains: c.domains)
+    }
+
+    public static func outgoing(_ s: DoormatCore.OutgoingState) -> DoormatKit.OutgoingState {
+        switch s {
+        case .sent: .sent
+        case .failed(let message): .failed(message)
+        case .cancelled: .cancelled
+        }
+    }
+
+    public static func fileOutcome(path: String?, error: String?) -> DoormatKit.FileOutcome {
+        if let path { return .ready(URL(fileURLWithPath: path)) }
+        return .failed(error ?? "The file could not be fetched.")
     }
 
     public static func catchUp(_ c: DoormatCore.CatchUp) -> DoormatKit.CatchUp {
@@ -218,6 +343,8 @@ public enum Convert {
         case .junk: .junk
         case .setSeen(let seen): .setSeen(seen)
         case .setFlagged(let flagged): .setFlagged(flagged)
+        case .pin: .pin
+        case .takeDown: .takeDown
         }
     }
 
@@ -229,6 +356,7 @@ public enum Convert {
             case .Busy: return "The mail store is busy. Try again."
             case .Store(let message): return "The mail store failed: \(message)"
             case .Other(let message): return message
+            case .Invalid(let message): return message
             }
         }
         if let error = error as? CoreError { return error.message }

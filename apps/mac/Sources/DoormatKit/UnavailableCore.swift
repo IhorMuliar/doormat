@@ -27,10 +27,27 @@ public final class UnavailableCore: MailCore {
     public func acknowledgeArrivals(ids: [Int64]) {}
     /// No store: no notification can belong to it.
     public func storeID() -> String { "" }
+    public func junk(limit: Int) throws -> [MailRow] { throw Unavailable(reason: reason) }
+    public func board(limit: Int) throws -> Board { throw Unavailable(reason: reason) }
+    public func search(_ query: String, sender: String?, after: PageAfter?, limit: Int) throws -> SearchPage {
+        throw Unavailable(reason: reason)
+    }
+    public func searchFiles(_ query: String, after: PageAfter?, limit: Int) throws -> [FileRow] {
+        throw Unavailable(reason: reason)
+    }
+    /// Nothing to fetch from without a store.
+    public func fetchFile(id: Int64) {}
+    public func cachedFile(id: Int64) throws -> URL? { throw Unavailable(reason: reason) }
+    public func replyDraft(id: Int64) throws -> Draft { throw Unavailable(reason: reason) }
+    public func senders() throws -> SenderChoices { throw Unavailable(reason: reason) }
+    public func send(_ draft: Draft, delay: TimeInterval) throws -> Int64 { throw Unavailable(reason: reason) }
+    public func unsubscribe(id: Int64, delay: TimeInterval) throws -> Int64 { throw Unavailable(reason: reason) }
+    public func cancelOutgoing(id: Int64) throws -> Bool { throw Unavailable(reason: reason) }
 
     /// Nothing ever arrives without a store; only the state is reported.
     public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void,
-                      onArrival: @escaping @Sendable ([MailRow]) -> Void) {
+                      onArrival: @escaping @Sendable ([MailRow]) -> Void, onFile: @escaping @Sendable (Int64, FileOutcome) -> Void,
+                      onOutgoing: @escaping @Sendable (Int64, OutgoingState) -> Void) {
         let state = SyncState(busy: false, lastSuccess: nil, error: "No mail store")
         DispatchQueue.global().async { onState(state) }
     }
