@@ -1,7 +1,6 @@
 //! Builds the message Doormat sends: a draft in, RFC 5322 bytes out.
 //!
-//! What it writes (see `docs/contract-prototype-rest.md` for the full
-//! rules this crate must meet):
+//! What it writes:
 //!
 //! - Headers: `Date`, `From`, `To`, `Subject`, `Message-ID`, and for a
 //!   reply `In-Reply-To` and `References`; `MIME-Version: 1.0`. Non-ASCII

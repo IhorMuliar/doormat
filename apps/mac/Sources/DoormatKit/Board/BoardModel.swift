@@ -2,8 +2,8 @@ import Foundation
 import Observation
 
 /// The pinned board: dated pins, then undated ones; pinning from the list;
-/// an opened pin with its own actions. (Owned by the board's package; see
-/// `docs/contract-prototype-rest.md`, S1.)
+/// an opened pin with its own actions. See
+/// `docs/knowledge/decisions/board.md`.
 ///
 /// The prototype's `sheetBoard`, `act('pin')` and `sheetLetter` for a pin,
 /// without the drawing:

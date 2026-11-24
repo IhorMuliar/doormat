@@ -2,7 +2,7 @@ import AppKit
 import DoormatKit
 
 /// The search field over the list, the board and the results, with the
-/// Files switch and the Write button. (Owned by the search package, S2.)
+/// Files switch and the Write button.
 ///
 /// Which keys it has is the model's (`PanelModel.wantsSearchFocus`; the
 /// content view moves the focus). Typing for every input method is

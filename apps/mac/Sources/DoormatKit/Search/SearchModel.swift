@@ -3,8 +3,8 @@ import Observation
 import Synchronization
 
 /// Search across everything and the Files switch: the query, its results,
-/// the "Only from" chips, and a result opened on its own. (Owned by the
-/// search package; see `docs/contract-prototype-rest.md`, S2.)
+/// the "Only from" chips, and a result opened on its own. See
+/// `docs/knowledge/decisions/search-and-files.md`.
 ///
 /// Every keystroke asks the core through the worker, with no debounce (the
 /// core answers a keystroke within its 20 ms budget). Each question carries

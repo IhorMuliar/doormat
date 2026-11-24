@@ -3,7 +3,7 @@ import DoormatKit
 import Quartz
 
 /// The results in the list's place: "Only from" chips and a table of
-/// messages or files. (Owned by the search package, S2.)
+/// messages or files.
 ///
 /// ```
 /// Only from  [Pen Store 2] [Hetzner 1]          newest first

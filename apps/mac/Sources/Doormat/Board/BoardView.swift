@@ -3,7 +3,7 @@ import DoormatKit
 
 /// The board in the list's place: "Until a date" and "Until you take it
 /// down", and the "Junk again" and "Back to the mat" buttons (those are the
-/// part's actions, in the action bar). (Owned by the board's package, S1.)
+/// part's actions, in the action bar).
 ///
 /// An AppKit table driven straight from `BoardModel`, the same way as the
 /// list (see `CatchUpList`): each change of the groups or the selection is

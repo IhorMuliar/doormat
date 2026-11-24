@@ -5,8 +5,7 @@ import DoormatKit
 /// picker, To (typed for new mail, fixed for a reply), Subject (new mail;
 /// fixed for a reply on the sheet), the plain text, the files, and Send,
 /// Attach a file, Cancel. `WriteView` shows it on the whole panel and
-/// `ReplyComposerView` as a row under the letter replied to. (Owned by the
-/// compose package, S3.)
+/// `ReplyComposerView` as a row under the letter replied to.
 ///
 /// Laid out by hand, so the row's height for a width is the same sum that
 /// places the parts. The model is the source of everything but what is

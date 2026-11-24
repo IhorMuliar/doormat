@@ -4,9 +4,8 @@ import Synchronization
 
 /// Writing: a reply in place under its letter, or a new email on its own
 /// sheet; the From picker, files, sending through the delayed outbox and
-/// taking it back. (Owned by the compose package; see
-/// `docs/contract-prototype-rest.md`, S3, and the prototype's `composer`,
-/// `send`, `cancelCompose` and `undo`.)
+/// taking it back. See `docs/knowledge/decisions/sending.md`, and the
+/// prototype's `composer`, `send`, `cancelCompose` and `undo`.
 ///
 /// Nothing written is ever lost: a draft closed with Esc, a send taken back
 /// within its delay, a send the core refused and one that failed later

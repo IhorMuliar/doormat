@@ -3,8 +3,7 @@ import DoormatKit
 
 /// A new email, on the whole panel: From (with the picker), To, Subject,
 /// the text, files, Send and Cancel. A reply whose letter has left the
-/// screen is written here too, with its To and subject fixed. (Owned by the
-/// compose package, S3.)
+/// screen is written here too, with its To and subject fixed.
 final class WriteView: NSView {
     private let router: PanelModel
     private let form: ComposerForm
@@ -28,7 +27,7 @@ final class WriteView: NSView {
 
 /// A reply written in place: the composer under its letter, as one more
 /// row of the list's table (`CatchUpList` asks for its height and shows
-/// it). (Owned by the compose package, S3.)
+/// it).
 final class ReplyComposerView: NSView {
     private let router: PanelModel
     private let form: ComposerForm

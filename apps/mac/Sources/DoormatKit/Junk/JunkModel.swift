@@ -4,8 +4,7 @@ import Synchronization
 
 /// The junk list's unsubscribe (U) and its take-back. The reasons are
 /// drawn by the list's cells from `MailRow.junkWhy` and `Letter.reasons`
-/// (worded by `JunkText`). (Owned by the junk package; see
-/// `docs/contract-prototype-rest.md`, S4.)
+/// (worded by `JunkText`). See `docs/knowledge/decisions/junk-and-unsubscribe.md`.
 ///
 /// U, as the prototype has it: junk whose sender has no trustworthy
 /// one-click unsubscribe only gets a toast saying why it is not offered.
