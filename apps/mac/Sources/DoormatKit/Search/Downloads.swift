@@ -1,9 +1,18 @@
+import CoreServices
 import Foundation
 
 /// Copies a fetched file into a folder (the owner's Downloads) under its
 /// own name, never over a file already there: "receipt.pdf", then
 /// "receipt 2.pdf", "receipt 3.pdf", as the Finder numbers copies.
+///
+/// The saved file carries the quarantine attribute (agent "Doormat", type
+/// other download), as a browser's downloads do, so Gatekeeper treats it as
+/// downloaded content: an app or script from a mail cannot be opened
+/// without the system's check and warning. A copy that cannot be marked is
+/// removed again and the save fails.
 public enum Downloads {
+    /// The agent named in the quarantine attribute.
+    public static let quarantineAgent = "Doormat"
     /// The owner's Downloads folder.
     public static var folder: URL {
         FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
@@ -26,12 +35,30 @@ public enum Downloads {
                 // copyItem refuses to replace an existing file, so a file
                 // that appeared since the check is not overwritten either.
                 try fm.copyItem(at: source, to: target)
-                return target
             } catch CocoaError.fileWriteFileExists {
                 continue
             }
+            do {
+                try quarantine(target)
+            } catch {
+                try? fm.removeItem(at: target)
+                throw error
+            }
+            return target
         }
         throw CocoaError(.fileWriteFileExists)
+    }
+
+    /// Marks a file as downloaded by Doormat.
+    static func quarantine(_ url: URL) throws {
+        var values = URLResourceValues()
+        values.quarantineProperties = [
+            kLSQuarantineAgentNameKey as String: quarantineAgent,
+            kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String,
+            kLSQuarantineTimeStampKey as String: Date(),
+        ]
+        var marked = url
+        try marked.setResourceValues(values)
     }
 
     /// No folder separators, no leading dot (a hidden file), no control

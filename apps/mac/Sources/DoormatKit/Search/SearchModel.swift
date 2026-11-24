@@ -16,9 +16,10 @@ import Synchronization
 /// worker too, so the main thread only assigns it.
 ///
 /// Enter on a result, as the prototype's `openFound`: a letter on the mat
-/// or in Junk is shown in the list (search cleared); anything else opens on
-/// its own here (`openLetter`) with its own actions, and Esc goes back to
-/// the results. On a file, Enter shows it in Quick Look once the core has
+/// or in Junk is shown in the list (search cleared); a pin opens as the
+/// board opens it (its actions are the board's); anything else opens on
+/// its own here (`openLetter`) with its own actions. Esc goes back to the
+/// results. On a file, Enter shows it in Quick Look once the core has
 /// it (`preview`), ⌘S saves it to Downloads, ⌘O opens its letter.
 @MainActor
 @Observable
@@ -71,10 +72,11 @@ public final class SearchModel: PanelPart {
     public private(set) var preview: Preview?
     /// A result opened on its own.
     public private(set) var opened: OpenLetter?
-
-    /// Puts a one-time code on the pasteboard (the app sets its writer;
-    /// tests record).
-    @ObservationIgnored public var copyText: @MainActor (String) -> Void = { _ in }
+    /// The search field should keep the keys over the list: `/`, a click
+    /// into it, typing or the Files switch asked for it, and nothing has
+    /// cleared the search or left the field since (see
+    /// `PanelModel.wantsSearchFocus`).
+    public private(set) var fieldWanted = false
     /// Where ⌘S saves (tests use a folder of their own).
     @ObservationIgnored public var downloadsFolder: URL = Downloads.folder
 
@@ -120,12 +122,14 @@ public final class SearchModel: PanelPart {
     /// filter off, the first result selected.
     public func setQuery(_ text: String) {
         guard text != query else { return }
+        if !fieldWanted { fieldWanted = true }
         query = text
         sender = nil
         restart()
     }
 
     public func toggleFiles() {
+        if !fieldWanted { fieldWanted = true }
         files.toggle()
         sender = nil
         restart()
@@ -144,8 +148,38 @@ public final class SearchModel: PanelPart {
         query = ""
         files = false
         sender = nil
+        if fieldWanted { fieldWanted = false }
         closeLetter()
         restart()
+    }
+
+    /// The field took the keys (a click into it, `/`).
+    public func fieldFocused() {
+        if !fieldWanted { fieldWanted = true }
+    }
+
+    /// The field gave the keys up (Esc over the list).
+    public func fieldLeft() {
+        if fieldWanted { fieldWanted = false }
+    }
+
+    /// The panel hid: a result opened on its own and Quick Look close, so
+    /// the next show is the results; what is typed stays.
+    public func panelHidden() {
+        closeLetter()
+        if preview != nil { preview = nil }
+    }
+
+    /// Closes a result opened on its own, if one is (before a take-back).
+    public func closeOpened() {
+        closeLetter()
+    }
+
+    /// Something was done elsewhere to mail the results may show (the
+    /// board took down a pin opened from them): the same question again.
+    public func refresh() {
+        guard isActive else { return }
+        ask(limit: max(Self.pageSize, items.count), keep: selectedID)
     }
 
     // MARK: Keys
@@ -201,14 +235,13 @@ public final class SearchModel: PanelPart {
     /// where it is.
     public func copyCode(_ id: Int64) {
         guard let code = items.first(where: { $0.id == id })?.row.code else { return }
-        copyText(code)
-        list.say("Copied \(code).", canTakeBack: false)
+        list.copyCode(code)
     }
 
     public var actions: ActionSet {
         if let opened { return Self.letterActions(for: opened.row) }
         guard let item = selected, item.isFile else { return .none }
-        return ActionSet([PanelAction("Quick Look", key: "↩", command: .open, prominent: true),
+        return ActionSet([PanelAction("Quick Look", key: "Enter", command: .open, prominent: true),
                           PanelAction("Save to Downloads", key: "⌘S", command: .save),
                           PanelAction("Open its letter", key: "⌘O", command: .openMessage)])
     }
@@ -364,6 +397,11 @@ public final class SearchModel: PanelPart {
             panel?.showList()
             if row.place == .junk, row.seen { list.showsAllJunk = true }
             list.show(row.id)
+        } else if BoardModel.isPinned(row), let board = panel?.board {
+            // A pin is the board's, wherever it is opened from.
+            preview = nil
+            closeLetter()
+            board.open(row)
         } else {
             preview = nil
             readLetter(row, keepShown: false)
@@ -434,6 +472,10 @@ public final class SearchModel: PanelPart {
         switch command {
         case .escape:
             closeLetter()
+            return true
+        case .copyCode:
+            guard let code = open.row.code else { return false }
+            list.copyCode(code)
             return true
         case .backOnMat:
             guard open.row.place != .inbox, open.row.place != .junk else { return false }

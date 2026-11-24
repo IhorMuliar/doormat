@@ -112,7 +112,6 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         }
         if mode == .row { wantsLayer = true }
         observer = ModelObserver { [weak self] in self?.update() }
-        router.compose.onEscape { [weak self] in self?.endComposition() ?? false }
     }
 
     required init?(coder: NSCoder) { fatalError("ComposerForm is built in code") }
@@ -412,17 +411,6 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         model.setText(textView.string)
     }
 
-    /// Esc while an input method is composing (marked text): the
-    /// composition ends, the draft stays. True when it did.
-    func endComposition() -> Bool {
-        guard let window, let editor = window.firstResponder as? NSTextView, editor.isDescendant(of: self),
-              editor.hasMarkedText() else { return false }
-        let marked = editor.markedRange()
-        editor.inputContext?.discardMarkedText()
-        if editor.hasMarkedText() { editor.insertText("", replacementRange: marked) }
-        return true
-    }
-
     // MARK: Buttons
 
     @objc private func toggleFrom() { model.togglePicker() }
@@ -441,10 +429,10 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
     @objc private func cancel() { router.handle(.escape) }
 
-    /// "Attach a file": the open panel as a sheet on the panel. The panel
-    /// hides when it stops being the key window, which the sheet would make
-    /// it; its delegate is set aside while the sheet is up, and the panel
-    /// takes the key back after.
+    /// "Attach a file": the open panel as a sheet on the panel. The sheet
+    /// takes the key; the panel stays up for it (`KeyLoss`) and is key
+    /// again when it ends. A file panel is typed into, so the app is made
+    /// active for it (`TypingActivation`).
     @objc private func attach() {
         guard let window, !choosingFile else { return }
         let open = NSOpenPanel()
@@ -453,13 +441,10 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         open.canChooseDirectories = false
         open.resolvesAliases = true
         open.prompt = "Attach"
-        let delegate = window.delegate
-        window.delegate = nil
         choosingFile = true
-        TypingActivation.fieldFocused()
+        (window as? DoormatPanel)?.typing?.startUsingField()
         open.beginSheetModal(for: window) { [weak self] response in
-            window.delegate = delegate
-            window.makeKey()
+            if window.isVisible { window.makeKey() }
             guard let self else { return }
             self.choosingFile = false
             if response == .OK { self.model.attach(open.urls) }
@@ -496,38 +481,15 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     }
 }
 
-// MARK: - Typing for every input source
+// MARK: - Fields
 
-/// Text input for every input source (Ukrainian, Japanese, dictation)
-/// while the panel does not activate the app.
-///
-/// A non-activating panel that is key while its app is not the active one
-/// has no text input context, so input methods may not reach its fields
-/// (see the mac-window decision and Ghostty #14213); direct key input
-/// happens to work, which hides the problem on Latin layouts. So a
-/// composer field that takes the focus activates the app. Giving the
-/// active state back is the panel's hide, which already hides the app when
-/// it is frontmost, so focus returns to the app the owner was in.
-@MainActor
-enum TypingActivation {
-    static func fieldFocused() {
-        let me = ProcessInfo.processInfo.processIdentifier
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier != me else { return }
-        NSApp.activate()
-    }
-}
-
-/// A composer field that activates the app when it takes the focus.
-final class ComposeTextField: NSTextField {
-    override func becomeFirstResponder() -> Bool {
-        let took = super.becomeFirstResponder()
-        if took { TypingActivation.fieldFocused() }
-        return took
-    }
-}
+/// A composer field. Typing in it with every input method is
+/// `TypingActivation`'s (the owner's first key press or click activates the
+/// app; taking the focus does not).
+final class ComposeTextField: NSTextField {}
 
 /// The plain text of a draft: no rich text, no smart quotes or dashes, a
-/// placeholder while empty; it activates the app when it takes the focus.
+/// placeholder while empty.
 final class ComposeTextView: NSTextView {
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -568,11 +530,5 @@ final class ComposeTextView: NSTextView {
         if responds(to: NSSelectorFromString("setPlaceholderAttributedString:")) {
             setValue(placeholder, forKey: "placeholderAttributedString")
         }
-    }
-
-    override func becomeFirstResponder() -> Bool {
-        let took = super.becomeFirstResponder()
-        if took { TypingActivation.fieldFocused() }
-        return took
     }
 }

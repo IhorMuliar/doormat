@@ -4,25 +4,10 @@ import DoormatKit
 /// The search field over the list, the board and the results, with the
 /// Files switch and the Write button. (Owned by the search package, S2.)
 ///
-/// Typing for every input method. The panel is non-activating: it takes
-/// key focus while the app it was called over stays frontmost. AppKit only
-/// gives a text input context to the key window of the *frontmost* app, so
-/// in that state `NSTextInputContext.current` is nil: plain keyboard layouts
-/// (Ukrainian, Latin) still type, because the key event arrives already
-/// translated, but input methods (Chinese, Japanese, Korean), dead keys and
-/// the accent menu have no client and fail (the mac-window decision; Ghostty
-/// #14213 measured the same state). So the field makes Doormat the active
-/// app, and only then: when it takes focus in the key panel, or the panel
-/// becomes key with the field already focused. The list, the board without
-/// the field, a letter: none of them activate, so the panel keeps borrowing
-/// key focus there as before.
-///
-/// The active state goes back when the panel hides (the controller's
-/// `NSApp.hide` in `hide()`, which already covers the app having been made
-/// active). It is not given back the moment the field loses focus while the
-/// panel stays up: handing activation to another app makes that app's
-/// window key, the panel then resigns key and the controller hides it, so
-/// opening a result would close the panel.
+/// Which keys it has is the model's (`PanelModel.wantsSearchFocus`; the
+/// content view moves the focus). Typing for every input method is
+/// `TypingActivation`'s: the field taking the focus activates nothing; the
+/// owner's first key press or click in it does.
 final class SearchBarView: NSView, NSTextFieldDelegate {
     static let height: CGFloat = 36
 
@@ -43,7 +28,11 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
         field.cell?.wraps = false
         field.cell?.usesSingleLineMode = true
         field.setAccessibilityLabel("Search everything")
-        field.onFocus = { [weak self] in self?.activateForTyping() }
+        // The owner's click (or Tab) into it, not the focus the model asked for.
+        field.onFocus = { [weak self] in
+            guard let self, !self.focusing else { return }
+            self.router.search.fieldFocused()
+        }
         files.setButtonType(.pushOnPushOff)
         files.bezelStyle = .rounded
         files.controlSize = .small
@@ -71,25 +60,13 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
 
     required init?(coder: NSCoder) { fatalError("SearchBarView is built in code") }
 
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        super.viewWillMove(toWindow: newWindow)
-        let center = NotificationCenter.default
-        if let window { center.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window) }
-        // The board focuses the field while the panel is hidden; the panel
-        // becoming key later is when typing starts.
-        if let newWindow {
-            center.addObserver(self, selector: #selector(windowBecameKey), name: NSWindow.didBecomeKeyNotification, object: newWindow)
-        }
-    }
-
-    @objc private func windowBecameKey(_ note: Notification) {
-        if isEditing { activateForTyping() }
-    }
-
-    /// The field takes focus (`/`).
+    /// The field takes the keys (`/`, the board, the results). Already
+    /// typing in it, nothing moves.
     func focus() {
-        guard let window else { return }
-        if !isEditing { window.makeFirstResponder(field) }
+        guard let window, !isEditing else { return }
+        focusing = true
+        window.makeFirstResponder(field)
+        focusing = false
         // The caret at the end, as the prototype's focus does.
         if let editor = field.currentEditor() {
             editor.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0)
@@ -112,23 +89,17 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
         router.search.setQuery(field.stringValue)
     }
 
+    /// `focus()` is moving the focus (the model asked for it).
+    private var focusing = false
+
     /// The field editor is the panel's first responder for this field.
-    private var isEditing: Bool {
+    var isEditing: Bool {
         guard let editor = field.currentEditor() else { return false }
         return window?.firstResponder === editor
     }
 
     private var composing: Bool {
         (field.currentEditor() as? NSTextView)?.hasMarkedText() == true
-    }
-
-    /// Makes Doormat the active app while the field is typed into in the
-    /// key panel, so it gets a text input context (see the type's comment).
-    private func activateForTyping() {
-        guard let window, window.isKeyWindow, window.isVisible else { return }
-        let me = ProcessInfo.processInfo.processIdentifier
-        guard NSWorkspace.shared.frontmostApplication?.processIdentifier != me else { return }
-        NSApp.activate()
     }
 
     @objc private func toggleFiles() {
@@ -142,8 +113,7 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
     }
 }
 
-/// The search field: tells when it takes focus, which is when typing into
-/// it needs the app active.
+/// The search field: tells when it takes the keys.
 final class SearchField: NSTextField {
     var onFocus: (() -> Void)?
 

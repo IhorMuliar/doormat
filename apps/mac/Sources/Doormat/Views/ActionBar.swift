@@ -1,8 +1,10 @@
 import DoormatKit
 import SwiftUI
 
-/// The buttons for what is on screen, each with its key, and a note under
-/// them: the list's (see `ListActions`), or those of the part on screen.
+/// The buttons for what is on screen, each with its key as the prototype
+/// writes it ("Put away ⌫", "Open Enter"; a button without a key, such as
+/// "Junk again · 3", has none), and a note under them: the list's (see
+/// `ListActions`), or those of the part on screen.
 ///
 /// It depends only on the set of buttons, so moving, opening and closing
 /// never redraw it (Enter toggles; the label stays "Open", as in the
@@ -20,10 +22,10 @@ struct ActionBar: View, Equatable {
             HStack(spacing: 8) {
                 ForEach(set.actions) { action in
                     if action.prominent {
-                        Button("\(action.title)  \(action.key)") { perform(action.command) }
+                        Button { perform(action.command) } label: { ActionLabel(title: action.title, key: action.key) }
                             .buttonStyle(.borderedProminent)
                     } else {
-                        Button("\(action.title)  \(action.key)") { perform(action.command) }
+                        Button { perform(action.command) } label: { ActionLabel(title: action.title, key: action.key) }
                     }
                 }
                 Spacer(minLength: 0)
@@ -40,6 +42,21 @@ struct ActionBar: View, Equatable {
     }
 }
 
+/// A button's title and, after it, its key in the key-cap style (the
+/// prototype's `<kbd>`).
+struct ActionLabel: View {
+    let title: String
+    let key: String?
+
+    var body: some View {
+        if let key {
+            Text("\(title) \(Text(key).font(.caption.monospaced()).foregroundStyle(.secondary))")
+        } else {
+            Text(title)
+        }
+    }
+}
+
 /// What just happened, with "Take back" for ten seconds.
 struct ToastView: View {
     let toast: Toast
@@ -49,7 +66,7 @@ struct ToastView: View {
         HStack(spacing: 12) {
             Text(toast.text).lineLimit(2)
             if toast.canTakeBack {
-                Button("Take back  Z", action: takeBack)
+                Button(action: takeBack) { ActionLabel(title: "Take back", key: "Z") }
                     .controlSize(.small)
             }
         }

@@ -40,7 +40,6 @@ final class FindView: NSView {
     init(router: PanelModel) {
         self.router = router
         super.init(frame: .zero)
-        router.search.copyText = { Pasteboard.copyCode($0) }
 
         onlyFrom.stringValue = "Only from"
         newest.stringValue = "newest first"

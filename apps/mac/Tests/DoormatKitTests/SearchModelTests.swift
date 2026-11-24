@@ -23,12 +23,11 @@ struct SearchModelTests {
 
     init() {
         core = FakeMailCore(sample: .desk, now: now, storeID: "search-\(UUID().uuidString)")
-        list = CatchUpModel(core: core, worker: worker, toastDuration: .seconds(3600))
+        let copied = self.copied
+        list = CatchUpModel(core: core, worker: worker, toastDuration: .seconds(3600), copyText: { copied.add($0) })
         panel = PanelModel(list: list)
         downloads = FileManager.default.temporaryDirectory
             .appendingPathComponent("doormat-search-tests-\(UUID().uuidString)", isDirectory: true)
-        let copied = self.copied
-        panel.search.copyText = { copied.add($0) }
         panel.search.downloadsFolder = downloads
         list.start()
         worker.drain()
@@ -280,15 +279,34 @@ struct SearchModelTests {
         #expect(search.selectedID == 19)
     }
 
-    @Test func aPinOpensAloneWithBackOnTheMatAndReply() throws {
+    @Test func aPinOpensAsTheBoardOpensIt() throws {
         type("booking")
         let pin = try #require(search.items.first { $0.id == 15 })
         while search.selectedID != pin.id { search.handle(.next) }
         panel.handle(.open)
         worker.drain()
-        #expect(panel.actions.actions.map(\.title) == ["Reply", "Back on the mat"])
+        // The board's opened pin, with the board's actions and note.
+        #expect(panel.board.openLetter?.row.id == 15)
+        #expect(search.openLetter == nil)
         let until = try #require(pin.row.until)
-        #expect(panel.caption == PanelCaption("On the board · until \(UntilLabel.string(for: until))", escape: "back"))
+        let label = UntilLabel.string(for: until)
+        #expect(panel.actions.actions.map(\.title) == ["Take down and put away", "Reply", "Erase"])
+        #expect(panel.actions.note == "It comes down by itself after \(label).")
+        #expect(panel.caption == PanelCaption("On the board · until \(label)", escape: "back"))
+        // Esc goes back to the results.
+        #expect(panel.handle(.escape))
+        #expect(panel.view == .find)
+        #expect(search.query == "booking")
+        // ⌫ on it takes it down, and the results follow.
+        panel.handle(.open)
+        worker.drain()
+        #expect(panel.handle(.putAway))
+        #expect(list.toast?.text == "Taken down and put away.")
+        #expect(panel.view == .find)
+        worker.drain()
+        #expect(core.snapshot(of: 15)?.place == .archive)
+        #expect(core.isFlagged(15) == false)
+        #expect(search.items.first { $0.id == 15 }?.row.flagged == false, "the results read again")
     }
 
     @Test func anErasedLetterOffersOnlyBackOnTheMat() throws {
@@ -370,7 +388,7 @@ struct SearchModelTests {
         #expect(search.items.first?.id == 1)
         search.copyCode(1)
         #expect(copied.values == ["482913"])
-        #expect(list.toast?.text == "Copied 482913.")
+        #expect(list.toast?.text == "Copied 482913")
         #expect(list.toast?.canTakeBack == false)
         #expect(core.snapshot(of: 1)?.place == .inbox)
         #expect(panel.view == .find)

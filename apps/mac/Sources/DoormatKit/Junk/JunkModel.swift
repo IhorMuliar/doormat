@@ -78,6 +78,8 @@ public final class JunkModel {
             case .success(let outboxID):
                 self.queued[outboxID] = request
                 self.list.takeBack.trim()
+                // Ended before this answer came back: heard now.
+                if let state = self.list.feed.ended(outboxID) { self.ended(outboxID, state) }
             case .failure(let error):
                 self.list.takeBack.remove(entry)
                 self.list.say("Not done: \(CatchUpModel.describe(error))", canTakeBack: false)

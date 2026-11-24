@@ -27,19 +27,22 @@ public enum PanelCommand: Equatable, Sendable {
     case save
     /// ⌘O: open the letter a file came with (Files results).
     case openMessage
+    /// The board's "Junk again" button (it has no key).
+    case junkAgain
 }
 
 /// One button of the action bar.
 public struct PanelAction: Equatable, Sendable, Identifiable {
     public let title: String
-    /// The key shown after the title ("⌫", "P").
-    public let key: String
+    /// The key shown after the title ("⌫", "P"), as the prototype writes
+    /// it; nil for a button that has none ("Junk again").
+    public let key: String?
     public let command: PanelCommand
     /// The primary action, drawn prominent.
     public let prominent: Bool
     public var id: String { title }
 
-    public init(_ title: String, key: String, command: PanelCommand, prominent: Bool = false) {
+    public init(_ title: String, key: String? = nil, command: PanelCommand, prominent: Bool = false) {
         self.title = title
         self.key = key
         self.command = command
@@ -123,7 +126,7 @@ public enum ListActions {
             var actions = [PanelAction("Seen", key: "⌫", command: .putAway, prominent: true),
                            PanelAction("Not junk", key: "I", command: .rescue)]
             if row.canUnsubscribe { actions.append(PanelAction("Unsubscribe", key: "U", command: .unsubscribe)) }
-            if !single { actions.append(PanelAction("Open", key: "↩", command: .open)) }
+            if !single { actions.append(PanelAction("Open", key: "Enter", command: .open)) }
             var note = "Seen junk leaves the list and is removed by itself within about 30 days."
             if !row.canUnsubscribe { note += " No trustworthy unsubscribe for this sender." }
             return ActionSet(actions, note: note)
@@ -141,7 +144,7 @@ public enum ListActions {
             return ActionSet(actions)
         }
         var actions = [PanelAction("Put away", key: "⌫", command: .putAway, prominent: true),
-                       PanelAction("Open", key: "↩", command: .open),
+                       PanelAction("Open", key: "Enter", command: .open),
                        PanelAction("Reply", key: "R", command: .reply),
                        PanelAction(pin, key: "P", command: .pin)]
         if row.code != nil { actions.append(PanelAction("Copy code", key: "C", command: .copyCode)) }

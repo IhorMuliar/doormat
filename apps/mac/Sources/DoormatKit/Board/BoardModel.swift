@@ -13,8 +13,9 @@ import Observation
 ///   selection by message id over both. ↑/↓ move it, Enter opens the pin on
 ///   its own (`openLetter`), a click selects and opens. ⌫ and ⇧⌫ do nothing
 ///   on the board's list.
-/// - The opened pin: ⌫ takes it down and puts it away, ⇧⌫ erases it, M puts
-///   it back on the mat, R replies (the router), Esc closes it. Each is on
+/// - The opened pin (from the board, or a pin search found): ⌫ takes it
+///   down and puts it away, ⇧⌫ erases it, M puts it back on the mat, C
+///   copies its code, R replies (the router), Esc closes it. Each is on
 ///   the take-back stack; taking back a take-down or an erase pins it again
 ///   and shows the board, taking back M takes it off the mat again.
 /// - `pin(_:)` pins a row from the mat (the list, the notification's
@@ -143,10 +144,15 @@ public final class BoardModel: PanelPart {
         case .next: return move(by: 1)
         case .previous: return move(by: -1)
         case .open: return openSelected()
-        // The "Junk again" button (there is no key of its own).
-        case .rescue: return junkAgain()
+        case .junkAgain: return junkAgain()
         default: return false
         }
+    }
+
+    /// A pin opened from elsewhere (a search result): on its own, with the
+    /// board's actions, as if opened here; Esc goes back to where it was.
+    public func open(_ row: MailRow) {
+        openAlone(row)
     }
 
     /// A click on a pin: selected and opened on its own.
@@ -159,7 +165,7 @@ public final class BoardModel: PanelPart {
     public var actions: ActionSet {
         if let opened { return Self.letterActions(for: opened.row) }
         var actions: [PanelAction] = []
-        if offersJunkAgain { actions.append(PanelAction("Junk again · \(junk)", key: "", command: .rescue)) }
+        if offersJunkAgain { actions.append(PanelAction("Junk again · \(junk)", command: .junkAgain)) }
         if !list.rows.isEmpty { actions.append(PanelAction("Back to the mat", key: "Tab", command: .tab)) }
         return ActionSet(actions)
     }
@@ -242,6 +248,12 @@ public final class BoardModel: PanelPart {
         case .pin:
             guard pin(row) else { return false }
             close()
+            return true
+        case .copyCode:
+            // Copied only: a pin stays where it is (the prototype's copy on
+            // a letter that is not on the mat).
+            guard let code = row.code else { return false }
+            list.copyCode(code)
             return true
         default:
             return false
@@ -392,6 +404,8 @@ public final class BoardModel: PanelPart {
     /// confirms what is shown), else when it is shown.
     private func changedLocally() {
         if isOnScreen { refresh() } else { stale = true }
+        // A pin opened from the results: they show its new place.
+        panel?.search.refresh()
     }
 
     private func refresh() {

@@ -107,6 +107,18 @@ struct ComposeModelTests {
         #expect(toast == "Not done: No message 4")
     }
 
+    @Test func aReplyThatCannotBeReadKeepsWhatWasTypedMeanwhile() {
+        select(4)
+        panel.handle(.reply)
+        compose.setText("Typed while it loaded")
+        core.vanish(4)
+        worker.drain()
+        #expect(toast == "Not done: No message 4")
+        #expect(compose.draft?.text == "Typed while it loaded", "nothing typed is lost")
+        #expect(compose.needsFrom)
+        #expect(compose.picking)
+    }
+
     @Test func sendWhileTheReplyIsStillLoadingWaits() {
         select(4)
         panel.handle(.reply)
@@ -359,6 +371,23 @@ struct ComposeModelTests {
         #expect(toast == "Other.")
     }
 
+    @Test func aFailureHeardBeforeTheSendCameBackStillBringsTheDraftBack() {
+        panel.handle(.write)
+        compose.choose("me@gmail.example")
+        compose.setTo("friend@example.org")
+        compose.setText("Early")
+        panel.handle(.send)
+        #expect(compose.draft == nil)
+        // The core reports the end of outbox entry 1 before the send's own
+        // answer (which names that id) reaches the main thread.
+        list.feed.outgoing(1, .failed("Refused at once."))
+        worker.drain()
+        #expect(toast == "Not sent: Refused at once.")
+        #expect(compose.text == "Early")
+        #expect(panel.view == .write)
+        #expect(list.undoDepth == 0)
+    }
+
     @Test func outcomesOfSendsThisPartDidNotQueueAreIgnored() {
         list.feed.outgoing(42, .failed("Unsubscribe failed."))
         list.feed.outgoing(43, .sent)
@@ -443,18 +472,31 @@ struct ComposeModelTests {
         #expect(compose.picking, "as it was")
     }
 
-    @Test func escWhileAnInputMethodIsComposingEndsOnlyTheComposition() {
-        var composing = true
-        compose.onEscape {
-            defer { composing = false }
-            return composing
-        }
-        panel.handle(.write)
-        compose.setText("Приві")
+    @Test func zWhileADraftIsOnScreenTakesNothingBack() {
+        // Something to take back: 1 put away.
+        list.handle(.putAway)
+        worker.drain()
+        #expect(list.undoDepth == 1)
+        // A reply in place: Z (the key or the toast's button) does nothing.
+        replyToMeta()
+        compose.setText("Hello")
+        #expect(!panel.handle(.takeBack))
+        worker.drain()
+        #expect(list.undoDepth == 1)
+        #expect(core.snapshot(of: 1)?.place == .archive)
+        #expect(compose.replyingTo == 4 && compose.text == "Hello")
+        // On the write sheet neither.
+        core.move(4, to: .archive)
+        list.reload()
+        worker.drain()
+        #expect(panel.view == .write)
+        #expect(!panel.handle(.takeBack))
+        #expect(list.undoDepth == 1)
+        // With the draft closed, Z takes back the closing first, then the put-away.
         #expect(panel.handle(.escape))
-        #expect(compose.draft != nil, "the draft stays")
-        #expect(panel.handle(.escape))
-        #expect(compose.draft == nil)
+        #expect(list.undoDepth == 2)
+        #expect(panel.handle(.takeBack))
+        #expect(compose.text == "Hello")
     }
 
     // MARK: Files

@@ -111,6 +111,10 @@ public final class CatchUpModel {
     /// The single letter is done with (acted on, Esc, or gone): the panel
     /// hides and focus goes back to the app the owner was in.
     @ObservationIgnored public var onSingleFinished: (@MainActor () -> Void)?
+    /// A take-back or another part put a row back on the list: the panel
+    /// shows the list, so the owner sees it come back (the prototype's
+    /// undo shows where the mail went back to).
+    @ObservationIgnored public var onRowReturned: (@MainActor () -> Void)?
     /// Mail the core says just arrived, and when its callback was heard.
     @ObservationIgnored public var onArrivals: (@MainActor ([MailRow], TimeInterval) -> Void)?
     /// Called after anything that can change whether a message is still
@@ -375,6 +379,7 @@ public final class CatchUpModel {
         select(row.id)
         statusChanged()
         mailChanged()
+        onRowReturned?()
     }
 
     /// Selects and opens a message in the list, as a click would: a search
@@ -400,6 +405,14 @@ public final class CatchUpModel {
     public func finishSingleLetter() {
         guard single != nil else { return }
         finishSingle()
+    }
+
+    /// C on a letter that stays where it is (junk, an opened pin, a search
+    /// result): the code goes to the pasteboard through the app's one
+    /// writer, and the toast says so. Every part copies through here.
+    public func copyCode(_ code: String) {
+        copyText(code)
+        showToast("Copied \(code)", canTakeBack: false)
     }
 
     /// Shows a toast as the list's own actions do (a part with no toaster
@@ -549,8 +562,7 @@ public final class CatchUpModel {
     private func copyCodeSelected() -> Bool {
         guard let row = selectedRow, let code = row.code else { return false }
         if row.place == .junk {
-            copyText(code)
-            showToast("Copied \(code).", canTakeBack: false)
+            copyCode(code)
             return true
         }
         guard !destructiveKeysHeld else { return false }
@@ -574,7 +586,7 @@ public final class CatchUpModel {
         close()
         select(row.id)
         perform(.restore, on: junk, undo: .rescue)
-        showToast("Back on the mat.", canTakeBack: true)
+        showToast("Back on the mat, and reported as not junk.", canTakeBack: true)
         statusChanged()
         mailChanged()
         return true
@@ -624,6 +636,7 @@ public final class CatchUpModel {
         showToast("Taken back.", canTakeBack: false)
         statusChanged()
         mailChanged()
+        onRowReturned?()
         return true
     }
 
@@ -648,11 +661,11 @@ public final class CatchUpModel {
             return true
         case .copyCode:
             guard let code = current.code else { return false }
-            copyText(code)
             guard current.place == .inbox else {
-                showToast("Copied \(code).", canTakeBack: false)
+                copyCode(code)
                 return true
             }
+            copyText(code)
             putAway(current, toast: "Copied \(code) and put away.")
             finishSingle()
             return true

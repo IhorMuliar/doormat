@@ -9,9 +9,13 @@ import Synchronization
 /// `send`, `cancelCompose` and `undo`.)
 ///
 /// Nothing written is ever lost: a draft closed with Esc, a send taken back
-/// within its delay, a send the core refused and one that failed later all
-/// bring the draft back as it was. A draft that comes back while another
-/// is open waits and opens when that one is done.
+/// within its delay, a send the core refused and one that failed later
+/// (even one whose failure the core reported before the send's own answer
+/// came back) all bring the draft back as it was; a reply whose draft the
+/// core could not make stays open with what was typed meanwhile. Hiding the
+/// panel, a sync or a banner click never close a draft: a reply whose
+/// letter leaves the screen moves to the write sheet. A draft that comes
+/// back while another is open waits and opens when that one is done.
 ///
 /// A reply is written in place while its letter is on screen (the list's
 /// open row, the letter a notification opened, a letter the board or
@@ -91,8 +95,6 @@ public final class ComposeModel: PanelPart {
     /// Sends this part queued and has not heard the end of, by outbox id.
     @ObservationIgnored private var queued: [Int64: Queued] = [:]
     @ObservationIgnored private var serial = 0
-    /// The composer's: Esc that ended an input method's composition.
-    @ObservationIgnored private var escapeTakers: [@MainActor () -> Bool] = []
 
     public init(core: any MailCore, worker: any CoreWorker, list: CatchUpModel) {
         self.core = core
@@ -207,21 +209,22 @@ public final class ComposeModel: PanelPart {
                     self.requestFocus(self.domains.isEmpty ? .text : .alias)
                 }
             case .failure(let error):
-                self.shut()
                 self.say("Not done: \(CatchUpModel.describe(error))")
+                if self.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    self.shut()
+                    self.openWaiting()
+                } else {
+                    // Typed while the draft was being read: kept, From to
+                    // be chosen.
+                    self.picking = true
+                    self.requestFocus(self.domains.isEmpty ? .text : .alias)
+                }
             }
         }
         return true
     }
 
     // MARK: Typing and choosing
-
-    /// The composer hears Esc first: while an input method is composing
-    /// (marked text in a field), Esc ends the composition, not the draft.
-    /// `taker` returns true when it did.
-    public func onEscape(_ taker: @escaping @MainActor () -> Bool) {
-        escapeTakers.append(taker)
-    }
 
     public func setTo(_ value: String) { to = value }
     public func setSubject(_ value: String) { subject = value }
@@ -375,6 +378,8 @@ public final class ComposeModel: PanelPart {
                     self.say("Not done: \(problem)")
                     self.list.reload()
                 }
+                // Ended before this answer came back: heard now.
+                if let state = self.list.feed.ended(outboxID) { self.outgoing(outboxID, state) }
             case .refused(let why):
                 self.list.takeBack.remove(entry)
                 if let back { self.list.putBack(back) }
@@ -450,7 +455,6 @@ public final class ComposeModel: PanelPart {
     /// Esc: the draft closes; with something written, it can be taken back.
     private func cancel() -> Bool {
         guard base != nil else { return false }
-        if escapeTakers.contains(where: { $0() }) { return true }
         let kept = keep()
         shut()
         let wrote = !kept.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

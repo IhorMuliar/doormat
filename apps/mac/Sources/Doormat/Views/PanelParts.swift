@@ -124,7 +124,7 @@ struct CaptionBar: View {
                     .buttonStyle(.link)
                     .help("Open System Settings › Notifications › Doormat")
             }
-            KeyHint(key: "esc", label: escape)
+            KeyHint(key: "Esc", label: escape)
         }
         .font(.caption)
         .foregroundStyle(.secondary)

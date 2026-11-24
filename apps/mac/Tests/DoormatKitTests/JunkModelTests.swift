@@ -106,7 +106,7 @@ struct JunkModelTests {
     @Test func theActionBarOffersUnsubscribeOnlyWhenThereIsATrustworthyOne() {
         select(10)
         let offered = panel.actions
-        #expect(offered.actions.map { "\($0.title) \($0.key)" } == ["Seen ⌫", "Not junk I", "Unsubscribe U", "Open ↩"])
+        #expect(offered.actions.map { "\($0.title) \($0.key ?? "")" } == ["Seen ⌫", "Not junk I", "Unsubscribe U", "Open Enter"])
         #expect(offered.actions.first?.prominent == true)
         #expect(offered.note == "Seen junk leaves the list and is removed by itself within about 30 days.")
         select(11)

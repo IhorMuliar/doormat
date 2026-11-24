@@ -27,13 +27,19 @@ final class PanelContentView: NSView {
     let list = CatchUpList()
     private let router: PanelModel
     private var observer: ModelObserver?
+    private let searchBar: SearchBarView
     private var searchFocusSeen = 0
+    /// What the search field was last told: to have the keys, or not.
+    private var searchFocusWanted = false
+    /// The part on screen last time the model was applied.
+    private var shownView: PanelModel.View?
 
     init(router: PanelModel, announcer: MailAnnouncer) {
         self.router = router
+        searchBar = SearchBarView(router: router)
         super.init(frame: .zero)
         let model = router.list
-        let searchBar = SearchBarView(router: router)
+        let searchBar = self.searchBar
         let caption = Self.host(CaptionHost(router: router, announcer: announcer))
         let empty = Self.host(EmptyStateHost(model: model))
         let actions = Self.host(ActionBarHost(router: router))
@@ -112,20 +118,45 @@ final class PanelContentView: NSView {
             if self.list.scrollView.isHidden == showList { self.list.scrollView.isHidden = !showList }
             let showEmpty = view == .list && !showList
             if empty.isHidden == showEmpty { empty.isHidden = !showEmpty }
-            if board.isHidden == (view == .board) {
-                board.isHidden = view != .board
-                if view == .board { board.shown() }
-            }
+            if board.isHidden == (view == .board) { board.isHidden = view != .board }
             if find.isHidden == (view == .find) { find.isHidden = view != .find }
             if write.isHidden == (view == .write) { write.isHidden = view != .write }
             let showSearch = router.showsSearchField
             if searchBar.isHidden == showSearch { searchBar.isHidden = !showSearch }
             searchBar.show(query: router.search.query, files: router.search.files)
-            if router.searchFocusRequests != self.searchFocusSeen {
-                self.searchFocusSeen = router.searchFocusRequests
-                if showSearch { searchBar.focus() }
+            // The search field has the keys exactly while the model wants
+            // it to: taken on the board, the results and `/`, given up when
+            // that ends (Tab back to the mat, a letter opened on its own).
+            let wants = router.wantsSearchFocus
+            let asked = router.searchFocusRequests != self.searchFocusSeen
+            self.searchFocusSeen = router.searchFocusRequests
+            if wants != self.searchFocusWanted || asked {
+                self.searchFocusWanted = wants
+                if wants {
+                    searchBar.focus()
+                } else if searchBar.isEditing {
+                    self.window?.makeFirstResponder(nil)
+                }
+            }
+            if view != self.shownView {
+                self.shownView = view
+                // After this pass's observation: the part reads its model.
+                RunLoop.main.perform { [weak router] in MainActor.assumeIsolated { router?.partShown() } }
             }
         }
+    }
+
+    /// The panel is on screen (every show): the part on screen is told, and
+    /// the search field takes the keys if it should have them.
+    func panelShown() {
+        router.panelShown()
+        searchFocusWanted = router.wantsSearchFocus
+        if searchFocusWanted { searchBar.focus() }
+    }
+
+    /// The panel was ordered out.
+    func panelHidden() {
+        router.panelHidden()
     }
 
     required init?(coder: NSCoder) { fatalError("PanelContentView is built in code") }

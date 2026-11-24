@@ -13,9 +13,24 @@ import Observation
 ///
 /// The router owns Esc, Tab, `/` and `w`, and sends R, P and U to the part
 /// that carries them out (writing, the board, junk). Every other command
-/// goes to whichever part is on screen. While a reply is being written in
-/// place, only Esc and ⌘Enter act. Z always takes back the newest action,
-/// whichever part took it (`TakeBack`).
+/// goes to whichever part is on screen. While a draft is on screen (a reply
+/// in place, or the write sheet) only the composer's keys act: Esc and
+/// ⌘Enter. Otherwise Z takes back the newest action, whichever part took it
+/// (`TakeBack`), after closing any letter a part opened on its own, and a
+/// row it puts back on the list shows the list.
+///
+/// Esc, at each state: a draft is cancelled; a letter opened on its own
+/// (the notification's, a pin, a search result) closes (the notification's
+/// hides the panel); Quick Look closes; results are cleared; a row open in
+/// the list closes; a board Tab asked for goes back to the mat; otherwise
+/// the panel hides. In the search field over the list, Esc first leaves the
+/// field (the controller's `leaveSearchField`).
+///
+/// Hiding the panel (`panelHidden`) ends the notification's letter and
+/// closes letters the board or search opened, so the next show is the list,
+/// the board or the results; a query stays typed, a row open in the list
+/// stays open, and a draft stays as it is (a reply whose letter closed goes
+/// to the write sheet). Nothing typed is lost.
 @MainActor
 @Observable
 public final class PanelModel {
@@ -31,6 +46,9 @@ public final class PanelModel {
     public private(set) var boardForced = false
     /// Counts `/` presses: the search field takes focus at each change.
     public private(set) var searchFocusRequests = 0
+    /// The panel is on screen (its controller says so on every show and
+    /// hide).
+    @ObservationIgnored public private(set) var isShown = false
 
     public var toaster: Toaster { list.toaster }
     public var takeBack: TakeBack { list.takeBack }
@@ -46,6 +64,7 @@ public final class PanelModel {
         search.panel = self
         compose.panel = self
         junk.panel = self
+        list.onRowReturned = { [weak self] in self?.showList() }
     }
 
     // MARK: What is on screen
@@ -63,6 +82,20 @@ public final class PanelModel {
 
     /// The search field shows above the list, the board and the results.
     public var showsSearchField: Bool { [.list, .board, .find].contains(view) }
+
+    /// The search field should have the keys: always on the board and the
+    /// results, and over the list after `/`, a click into it or typing in
+    /// it, until the search is cleared or the field is left (the
+    /// prototype's `focusQ`). When this turns false the field gives the
+    /// keys up, so list keys are never typed into it (after Tab back to the
+    /// mat, "Junk again", a search cleared).
+    public var wantsSearchFocus: Bool {
+        guard showsSearchField else { return false }
+        return search.fieldWanted || view == .board || view == .find
+    }
+
+    /// A draft is on screen: a reply under its letter, or the write sheet.
+    public var isWriting: Bool { compose.isReplying || view == .write }
 
     /// The action bar's buttons for what is on screen.
     public var actions: ActionSet {
@@ -99,14 +132,14 @@ public final class PanelModel {
     /// the panel should hide.
     @discardableResult
     public func handle(_ command: PanelCommand) -> Bool {
-        if command == .takeBack { return list.handle(.takeBack) }
-        if compose.isReplying {
-            // Writing in place: the list's keys do nothing.
+        if isWriting {
+            // A draft on screen: only the composer's keys act (Z included).
             switch command {
             case .escape, .send: return compose.handle(command)
             default: return false
             }
         }
+        if command == .takeBack { return takeBackNewest() }
         switch view {
         case .single: return handleSingle(command)
         case .write: return compose.handle(command)
@@ -132,7 +165,52 @@ public final class PanelModel {
 
     /// The search field asks for focus (`/`).
     public func focusSearch() {
+        search.fieldFocused()
         searchFocusRequests += 1
+    }
+
+    /// Esc in the search field over the list: the field gives up the keys
+    /// (the prototype's blur), nothing else happens. The view moves the
+    /// focus.
+    public func leaveSearchField() {
+        search.fieldLeft()
+    }
+
+    // MARK: The panel on screen
+
+    /// The panel was shown: the part on screen is told (the board reads
+    /// itself again), on every show.
+    public func panelShown() {
+        isShown = true
+        partShown()
+    }
+
+    /// The part on screen may have changed while the panel is shown (the
+    /// view calls this when it switches parts), or the panel was shown.
+    public func partShown() {
+        let onBoard = isShown && view == .board
+        if board.isOnScreen != onBoard { board.isOnScreen = onBoard }
+        if onBoard { board.appeared() }
+    }
+
+    /// The panel was hidden: the notification's letter ends (without its
+    /// "finished" callback), letters the board or search opened close, the
+    /// board stops reading. Queries, the list's open row and drafts stay.
+    public func panelHidden() {
+        isShown = false
+        list.leaveSingle()
+        board.panelHidden()
+        search.panelHidden()
+    }
+
+    /// A banner was clicked. With the panel on the list (and no draft on
+    /// screen, which the letter would push to the write sheet) the row is
+    /// selected and opened there; otherwise the letter opens on its own.
+    public func openFromNotification(
+        _ id: Int64, completion: @escaping @MainActor (CatchUpModel.NotificationOpening) -> Void
+    ) {
+        let listShowing = isShown && list.single == nil && view == .list && compose.draft == nil
+        list.openFromNotification(id, listShowing: listShowing, completion: completion)
     }
 
     // MARK: Private
@@ -146,6 +224,17 @@ public final class PanelModel {
         if board.openLetter != nil { return board }
         if search.openLetter != nil { return search }
         return nil
+    }
+
+    /// Z: letters opened on their own close first, so what comes back is
+    /// on screen (each part's take-back shows where it went back to).
+    private func takeBackNewest() -> Bool {
+        guard list.undoDepth > 0 else { return false }
+        if list.single == nil {
+            if board.openLetter != nil { _ = board.handle(.escape) }
+            search.closeOpened()
+        }
+        return list.handle(.takeBack)
     }
 
     private func toggleBoard() -> Bool {
@@ -240,7 +329,8 @@ public final class PanelModel {
         case .takeBack: .takeBack
         case .escape: .escape
         case .copyCode: .copyCode
-        case .tab, .search, .write, .reply, .pin, .unsubscribe, .backOnMat, .send, .toggleFiles, .save, .openMessage: nil
+        case .tab, .search, .write, .reply, .pin, .unsubscribe, .backOnMat, .send, .toggleFiles, .save, .openMessage,
+             .junkAgain: nil
         }
     }
 }

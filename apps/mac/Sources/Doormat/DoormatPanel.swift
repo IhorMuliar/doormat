@@ -22,12 +22,19 @@ import AppKit
 /// - Created once at launch and only ordered in and out (`defer: false`, so
 ///   its window-server window and backing exist before the first show).
 ///
-/// Key presses are offered to `keyHandler` before the responder chain sees
-/// them, so list keys work wherever focus is (even after a click into a
-/// letter's text), while ⌘-shortcuts fall through to the menu (⌘C, ⌘A).
+/// Key events (down, up, modifier changes) are offered to `keyHandler`
+/// before the responder chain sees them, so list keys work wherever focus
+/// is (even after a click into a letter's text), while ⌘-shortcuts fall
+/// through to the menu (⌘C, ⌘A); a key the app is waiting to activate for
+/// is held there too (`TypingActivation`). A click is offered to
+/// `mouseDownHandler` first, which only looks.
 final class DoormatPanel: NSPanel {
-    /// Returns true when it handled the key press.
+    /// Returns true when it handled (or held) the key event.
     var keyHandler: ((NSEvent) -> Bool)?
+    /// Sees every left click before it is handled.
+    var mouseDownHandler: ((NSEvent) -> Void)?
+    /// Makes the app active for text input and file panels.
+    var typing: TypingActivation?
 
     init(size: NSSize) {
         super.init(
@@ -53,7 +60,14 @@ final class DoormatPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown, keyHandler?(event) == true { return }
+        switch event.type {
+        case .keyDown, .keyUp, .flagsChanged:
+            if keyHandler?(event) == true { return }
+        case .leftMouseDown:
+            mouseDownHandler?(event)
+        default:
+            break
+        }
         super.sendEvent(event)
     }
 
