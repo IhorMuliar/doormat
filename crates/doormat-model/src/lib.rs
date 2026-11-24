@@ -143,7 +143,11 @@ pub struct FetchedMessage {
     pub attachments: Vec<AttachmentMeta>,
 
     /// Raw header values, kept for the junk list (unsubscribe, and why a
-    /// message was judged spam).
+    /// message was judged spam). The two `List-Unsubscribe` headers hold
+    /// every instance, each unfolded, one per line
+    /// (`doormat_net::header_instances`): the junk list offers nothing
+    /// for a message with several. `authentication_results` is only the
+    /// receiving server's own verdict, `None` when it wrote none.
     pub list_unsubscribe: Option<String>,
     pub list_unsubscribe_post: Option<String>,
     pub authentication_results: Option<String>,

@@ -109,8 +109,10 @@ pub(crate) fn message(wire: EmailWire, account_address: &str, server: Option<&st
         text_plain,
         html,
         attachments,
-        list_unsubscribe: wire.list_unsubscribe.first().cloned(),
-        list_unsubscribe_post: wire.list_unsubscribe_post.first().cloned(),
+        // Every instance, one per line: the junk list offers nothing when
+        // either header appears more than once.
+        list_unsubscribe: doormat_net::header_instances(wire.list_unsubscribe.iter().map(String::as_str)),
+        list_unsubscribe_post: doormat_net::header_instances(wire.list_unsubscribe_post.iter().map(String::as_str)),
         authentication_results: receivers_verdict(&wire, server),
         spam_report: wire.spam_result.first().cloned(),
         spam_score: wire.spam_score.first().cloned(),
@@ -228,23 +230,32 @@ fn domain_of(address: &str) -> Option<&str> {
 /// The Authentication-Results the receiving server wrote: the topmost
 /// one, believed only when its authserv-id is the server's own name (the
 /// host of the session's `apiUrl`, which Stalwart builds from the same
-/// hostname it writes as its authserv-id). Stalwart prepends its own on
-/// every SMTP delivery and does not remove copies a sender put in under
-/// its name, so anything below the topmost is the sender's, and no
-/// `Received` line is read: its `from` clause is the sender's to word.
-/// Without a server name nothing is believed. Mail the owner imported
-/// (no verdict of the server's) is believed only if its own topmost
-/// header names the server.
+/// hostname it writes as its authserv-id) and the server itself received
+/// the message: a `Received` line whose `by` host is that name stands above
+/// it. Stalwart prepends its `Received` and then its verdict on every SMTP
+/// delivery, and does not remove copies a sender put in under its name, so
+/// anything below the topmost is the sender's. Mail imported (`Email/import`,
+/// a migration, a script) gets no line of the server's on top, so whatever
+/// verdict it carries, even under the server's name, is not believed, and
+/// it is never offered an unsubscribe. Without a server name nothing is
+/// believed.
 fn receivers_verdict(wire: &EmailWire, server: Option<&str>) -> Option<String> {
-    let server = server?;
+    let server = server?.trim_end_matches('.');
     let topmost = wire.authentication_results.first()?;
-    doormat_net::trusted_authentication_results([topmost.as_str()], &[server])
+    let verdict = doormat_net::trusted_authentication_results([topmost.as_str()], &[server])?;
+    let received_by_server = wire
+        .headers
+        .iter()
+        .take_while(|h| !h.name.eq_ignore_ascii_case("Authentication-Results"))
+        .filter(|h| h.name.eq_ignore_ascii_case("Received"))
+        .any(|h| doormat_net::received_by(&h.value).is_some_and(|by| by.eq_ignore_ascii_case(server)));
+    received_by_server.then_some(verdict)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::GetResponse;
+    use crate::protocol::{EMAIL_PROPERTIES, GetResponse};
 
     const RECORDED: &str = include_str!("../tests/fixtures/email-get-stalwart.json");
 
@@ -318,11 +329,10 @@ mod tests {
             (Some("invoice-42.pdf"), "application/pdf", 15, false)
         );
         assert!(pdf.remote_ref.starts_with('c'));
-        // The topmost Authentication-Results is the receiving server's own.
-        assert_eq!(
-            m.authentication_results.as_deref(),
-            Some("mail.doormat.test; dkim=pass header.d=shop.example")
-        );
+        // Imported: its topmost Authentication-Results names the server,
+        // but no Received line of the server's stands above it, so the
+        // server never judged it.
+        assert_eq!(m.authentication_results, None);
         assert_eq!(m.spam_report, None);
         assert_eq!(m.list_unsubscribe, None);
     }
@@ -452,10 +462,77 @@ mod tests {
         assert_eq!(role(Some("TRASH")), Role::Trash);
     }
 
+    fn header(name: &str, value: &str) -> crate::protocol::HeaderWire {
+        crate::protocol::HeaderWire { name: name.into(), value: value.into() }
+    }
+
+    /// As Stalwart writes them on an SMTP delivery: its Received, then its
+    /// verdict, above the sender's headers.
+    fn delivered(mut w: EmailWire) -> EmailWire {
+        w.headers = vec![
+            header("Delivered-To", " alice@doormat.test"),
+            header("Received", " from client.example (unknown [192.0.2.1])\r\n\tby mail.doormat.test (Stalwart SMTP) with ESMTP id 1;\r\n\tMon, 23 Nov 2026 09:47:06 +0000"),
+            header("Authentication-Results", " mail.doormat.test; dkim=pass header.d=shop.example"),
+            header("From", " orders@shop.example"),
+        ];
+        w
+    }
+
+    #[test]
+    fn only_mail_the_server_received_has_its_verdict_believed() {
+        let own = "mail.doormat.test; dkim=pass header.d=shop.example";
+        let w = delivered(recorded().remove(0));
+        let used = |w: &EmailWire| message(w.clone(), "alice@doormat.test", Some("mail.doormat.test")).unwrap().authentication_results;
+        assert_eq!(used(&w).as_deref(), Some(own));
+        // Imported: no headers of the server's on top.
+        let mut imported = w.clone();
+        imported.headers.retain(|h| h.name != "Received");
+        assert_eq!(used(&imported), None);
+        // The server's Received only below the verdict: the verdict came
+        // with the message.
+        let mut below = w.clone();
+        below.headers.swap(1, 2);
+        assert_eq!(used(&below), None);
+        // Received by another host, or naming the server only in a comment
+        // or in its from clause.
+        for line in [
+            " from x by relay.example with SMTP; date",
+            " from mail.doormat.test by relay.example with SMTP; date",
+            " from evil (helo by mail.doormat.test) by evil.example; date",
+            " from evil by mail.doormat.test.evil.example; date",
+        ] {
+            let mut other = w.clone();
+            other.headers[1] = header("Received", line);
+            assert_eq!(used(&other), None, "{line}");
+        }
+        // Another server's Received above the server's own still counts:
+        // the server's is above the verdict.
+        let mut relayed = w.clone();
+        relayed.headers.insert(1, header("Received", " by mx2.doormat.test with LMTP; date"));
+        assert_eq!(used(&relayed).as_deref(), Some(own));
+        // The JSON a server sends: the property, in order.
+        let json = serde_json::json!({"id": "e", "receivedAt": "2026-11-23T09:47:06Z",
+            "header:Authentication-Results:asText:all": [own],
+            "headers": [{"name": "Received", "value": " by mail.doormat.test; d"}, {"name": "Authentication-Results", "value": own}]});
+        let wire: EmailWire = serde_json::from_value(json).unwrap();
+        assert_eq!(used(&wire).as_deref(), Some(own));
+        assert!(EMAIL_PROPERTIES.contains(&"headers"));
+    }
+
+    #[test]
+    fn several_unsubscribe_headers_are_all_passed_on() {
+        let mut w = delivered(recorded().remove(1));
+        w.list_unsubscribe = vec!["<https://example.com/u/1>".into(), "<https://example.com/u/2>".into()];
+        w.list_unsubscribe_post = vec!["List-Unsubscribe=One-Click".into(), "List-Unsubscribe=One-Click".into()];
+        let m = message(w, "alice@doormat.test", Some("mail.doormat.test")).unwrap();
+        assert_eq!(m.list_unsubscribe.as_deref(), Some("<https://example.com/u/1>\n<https://example.com/u/2>"));
+        assert_eq!(m.list_unsubscribe_post.as_deref(), Some("List-Unsubscribe=One-Click\nList-Unsubscribe=One-Click"));
+    }
+
     #[test]
     fn only_the_receiving_servers_authentication_results_count() {
         let mut list = recorded();
-        let mut w = list.remove(0);
+        let mut w = delivered(list.remove(0));
         let own = "mail.doormat.test; dkim=pass header.d=shop.example";
         assert_eq!(w.authentication_results.first().map(String::as_str), Some(own));
         // The server's own, topmost: believed, whatever case its name is in.
@@ -492,7 +569,7 @@ mod tests {
             );
         }
         // A sender's verdict under its own name is never believed, whatever
-        // its Received lines say: they are not read.
+        // its Received lines say.
         w.authentication_results = vec!["forged.example; dkim=pass header.d=bank.example".into()];
         assert_eq!(message(w, "alice@doormat.test", Some("mail.doormat.test")).unwrap().authentication_results, None);
     }

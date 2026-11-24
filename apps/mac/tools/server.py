@@ -9,10 +9,15 @@ from it, over JMAP, beside the second store (test-flow.sh).
       --subject S --from A --to A [--delivered-to A] [--word W]
       [--file PATH] [--junk] [--unsubscribe URL]
       --junk imports it into Junk; --unsubscribe gives it a one-click
-      List-Unsubscribe to URL with the verdict headers a trustworthy one
-      needs (an Authentication-Results under the server's own name, which
-      an import keeps as the topmost, and a DKIM-Signature covering the
-      List-Unsubscribe headers)
+      List-Unsubscribe to URL with the headers a trustworthy one needs,
+      written as the server writes them when it receives mail over SMTP:
+      on top a Received line by the server itself (mail.doormat.test), then
+      its Authentication-Results passing DKIM, and a DKIM-Signature
+      covering the List-Unsubscribe headers. The core believes a verdict
+      only below a Received line of the server's own, so plain imported
+      mail is never offered an unsubscribe. A real SMTP delivery cannot
+      stand in: the server would check the signature, and no local DNS
+      publishes a key for it.
   server.py find SUBJECT [--as ADDRESS]
                                   one line per message with that exact
                                   subject in ADDRESS's mail (alice's by
@@ -108,10 +113,15 @@ def import_message(args):
     if value(args, "--delivered-to"):
         msg["Delivered-To"] = value(args, "--delivered-to")
     url = value(args, "--unsubscribe")
+    received = b""
     if url:
-        # Topmost first, as a receiving server prepends them.
-        msg["Authentication-Results"] = (f"mail.doormat.test; dkim=pass header.d={domain} header.s=s1; "
-                                         f"spf=pass smtp.mailfrom=bounce@{domain}; dmarc=pass header.from={domain}")
+        # Prepended below, topmost first, as the receiving server writes
+        # them: its Received line, then its verdict.
+        received = (f"Received: from mta.{domain} (mta.{domain} [192.0.2.25])\n"
+                    f"\tby mail.doormat.test (Stalwart SMTP) with ESMTPS id flow{os.getpid()};\n"
+                    f"\t{email.utils.formatdate(localtime=True)}\n"
+                    f"Authentication-Results: mail.doormat.test; dkim=pass header.d={domain} header.s=s1;\n"
+                    f"\tspf=pass smtp.mailfrom=bounce@{domain}; dmarc=pass header.from={domain}\n").encode()
         msg["DKIM-Signature"] = (f"v=1; a=rsa-sha256; c=relaxed/relaxed; d={domain}; s=s1; "
                                  "h=From:To:Subject:Date:List-Unsubscribe:List-Unsubscribe-Post:Message-ID; "
                                  "bh=abc=; b=AbCdEf12")
@@ -130,7 +140,7 @@ def import_message(args):
     role = "junk" if "--junk" in args else "inbox"
     box = next(m["id"] for m in boxes if m.get("role") == role)
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    raw = base64.b64encode(msg.as_bytes()).decode()
+    raw = base64.b64encode(received + msg.as_bytes()).decode()
     keywords = {"$junk": True} if role == "junk" else {}
     r = jmap(ALICE, BLOB, [["Blob/upload", {"accountId": account, "create": {"b": {"data": [{"data:asBase64": raw}],
                                                                                  "type": "message/rfc822"}}}, "u"],

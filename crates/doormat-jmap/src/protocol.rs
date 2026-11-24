@@ -283,6 +283,19 @@ pub(crate) struct EmailWire {
     pub dkim_signatures: Vec<String>,
     #[serde(rename = "header:Delivered-To:asAddresses:all", default)]
     pub delivered_to: Vec<Option<Vec<AddressWire>>>,
+    /// Every header in message order, topmost first, values raw. Only the
+    /// names' order and the `Received` lines are read: whether the server
+    /// itself received the message (see `convert::receivers_verdict`).
+    #[serde(default)]
+    pub headers: Vec<HeaderWire>,
+}
+
+/// One header of [`EmailWire::headers`] (RFC 8621 section 4.1.2).
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct HeaderWire {
+    pub name: String,
+    #[serde(default)]
+    pub value: String,
 }
 
 /// Every `Email` property [`EmailWire`] reads, in request form.
@@ -313,6 +326,7 @@ pub(crate) const EMAIL_PROPERTIES: &[&str] = &[
     HDR_SPAM_SCORE,
     HDR_DKIM_SIGNATURE,
     HDR_DELIVERED_TO,
+    "headers",
 ];
 
 /// Body part properties: enough to describe an attachment without its bytes.

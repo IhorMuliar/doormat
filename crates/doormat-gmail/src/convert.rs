@@ -53,8 +53,10 @@ pub(crate) fn message(m: Message, fetched: &HashMap<String, Vec<u8>>, account: &
         text_plain,
         html,
         attachments,
-        list_unsubscribe: header(h, "List-Unsubscribe").map(|v| v.trim().to_owned()),
-        list_unsubscribe_post: header(h, "List-Unsubscribe-Post").map(|v| v.trim().to_owned()),
+        // Every instance, one per line: the junk list offers nothing when
+        // either header appears more than once.
+        list_unsubscribe: doormat_net::header_instances(headers_named(h, "List-Unsubscribe")),
+        list_unsubscribe_post: doormat_net::header_instances(headers_named(h, "List-Unsubscribe-Post")),
         // Only the one Gmail itself wrote on receipt (authserv-id
         // `mx.google.com`), the topmost of those: a sender can put any
         // Authentication-Results into its mail, and junk reasons and the
@@ -291,6 +293,60 @@ mod tests {
         let data = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"\x1b$BF|K\\\x1b(B");
         let m = message(message_with_body(&data, "ISO-2022-JP"), &HashMap::new(), "me@gmail.com").unwrap();
         assert_eq!(m.text_plain.as_deref(), Some("日本"));
+    }
+
+    fn with_headers(headers: &[(&str, &str)]) -> Message {
+        let headers: Vec<serde_json::Value> =
+            headers.iter().map(|(n, v)| serde_json::json!({"name": n, "value": v})).collect();
+        serde_json::from_value(serde_json::json!({
+            "id": "m1", "labelIds": ["SPAM"], "internalDate": "1000",
+            "payload": {"partId": "", "mimeType": "text/plain", "headers": headers, "body": {"size": 0}}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn several_unsubscribe_headers_are_all_passed_on() {
+        let m = message(
+            with_headers(&[
+                ("List-Unsubscribe", "<https://a.example/u/1>"),
+                ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click"),
+                ("list-unsubscribe", "<https://a.example/u/2>,\r\n <mailto:u@a.example>"),
+            ]),
+            &HashMap::new(),
+            "me@gmail.com",
+        )
+        .unwrap();
+        assert_eq!(m.list_unsubscribe.as_deref(), Some("<https://a.example/u/1>\n<https://a.example/u/2>, <mailto:u@a.example>"));
+        assert_eq!(m.list_unsubscribe_post.as_deref(), Some("List-Unsubscribe=One-Click"));
+        let none = message(with_headers(&[]), &HashMap::new(), "me@gmail.com").unwrap();
+        assert_eq!((none.list_unsubscribe, none.list_unsubscribe_post), (None, None));
+    }
+
+    #[test]
+    fn only_the_topmost_verdict_gmail_wrote_is_believed() {
+        let own = "mx.google.com;\r\n       dkim=pass header.d=shop.example; dmarc=pass";
+        let used = |hs: &[(&str, &str)]| message(with_headers(hs), &HashMap::new(), "me@gmail.com").unwrap().authentication_results;
+        let ar = "Authentication-Results";
+        // A sender's verdict on top under another name, and a forged copy
+        // under Gmail's name below Gmail's own: Gmail's own.
+        assert_eq!(
+            used(&[(ar, "shop.example; dkim=pass"), (ar, own), (ar, "mx.google.com; dkim=pass header.d=bank.example")]).as_deref(),
+            Some("mx.google.com;       dkim=pass header.d=shop.example; dmarc=pass")
+        );
+        // Names that only look like Gmail's.
+        for forged in [
+            "mx.google.com.evil.example; dkim=pass",
+            "evil-mx.google.com; dkim=pass",
+            "x.mx.google.com; dkim=pass",
+            "mx.google.comx; dkim=pass",
+            "(mx.google.com) evil.example; dkim=pass",
+            "\"mx.google.com (forged)\"; dkim=pass",
+            "mx.google.com,evil.example; dkim=pass",
+        ] {
+            assert_eq!(used(&[(ar, forged)]), None, "{forged}");
+        }
+        assert_eq!(used(&[]), None);
     }
 
     #[test]

@@ -201,6 +201,16 @@
                         ],
                         "header:Delivered-To:asText:all": [
                             "shop@doormat.test"
+                        ],
+                        "headers": [
+                            { "name": "Delivered-To", "value": " shop@doormat.test" },
+                            { "name": "X-Spam-Status", "value": " Yes" },
+                            { "name": "Received", "value": " from m1.eml (unknown [192.168.107.1])\r\n\tby mail.doormat.test (Stalwart SMTP) with ESMTP id 19AD2B3C4D5E6F70;\r\n\tMon, 23 Nov 2026 09:47:06 +0000" },
+                            { "name": "Authentication-Results", "value": " mail.doormat.test;\r\n\tspf=none smtp.helo=m1.eml; dmarc=fail header.from=example.com" },
+                            { "name": "X-Spam-Result", "value": " DMARC_POLICY_REJECT (4.00)" },
+                            { "name": "From", "value": " Shop <orders@example.com>" },
+                            { "name": "To", "value": " shop@doormat.test" },
+                            { "name": "List-Unsubscribe", "value": " <https://example.com/u/1>, <mailto:u@example.com>" }
                         ]
                     }
                 ],

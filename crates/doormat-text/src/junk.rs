@@ -405,6 +405,8 @@ fn forefront(report: &str) -> Vec<(String, String)> {
 ///   `.local`, `.internal`, `.lan`, `.home.arpa`, with no user part and no
 ///   port but `:443`;
 /// - `List-Unsubscribe-Post` is exactly `List-Unsubscribe=One-Click`;
+/// - each of the two appears once: a value holding several (one per line,
+///   as the converters store them) offers nothing;
 /// - `Authentication-Results` has `dkim=pass` with a `header.d` (or
 ///   `header.i`) aligned with the `From` domain (the same domain or a
 ///   parent of it, relaxed alignment), and DMARC did not fail;
@@ -426,8 +428,14 @@ pub fn unsubscribe(
     dkim_signatures: &[String],
     from: &str,
 ) -> Option<String> {
-    let url = https_url(list_unsubscribe?)?;
-    if list_unsubscribe_post?.trim() != "List-Unsubscribe=One-Click" {
+    let (list_unsubscribe, list_unsubscribe_post) = (list_unsubscribe?, list_unsubscribe_post?);
+    // Two links, or two answers to whether one click is enough: which one
+    // the sender's signature vouched for cannot be told.
+    if instances(list_unsubscribe) != 1 || instances(list_unsubscribe_post) != 1 {
+        return None;
+    }
+    let url = https_url(list_unsubscribe)?;
+    if list_unsubscribe_post.trim() != "List-Unsubscribe=One-Click" {
         return None;
     }
     let from = from_domain(from)?;
@@ -444,6 +452,19 @@ pub fn unsubscribe(
         .filter(|r| r.method == "dkim" && r.result == "pass")
         .any(|r| passed_signature_covers(r, &sigs, &from));
     trusted.then_some(url)
+}
+
+/// How many headers a stored value holds. The converters keep every
+/// instance of a header unfolded, one per line (`doormat_net::header_instances`);
+/// a line that starts with white space continues the one before it (a fold
+/// in a value stored before they did).
+fn instances(value: &str) -> usize {
+    1 + value
+        .trim()
+        .split('\n')
+        .skip(1)
+        .filter(|line| !line.starts_with([' ', '\t']))
+        .count()
 }
 
 /// Whether the stored signature behind one `dkim=pass` result covers the
@@ -792,6 +813,20 @@ mod tests {
         assert_eq!(unsub("<http://shop.example/u/abc>", POST, GMAIL_PASS, &[SIG], "promo@shop.example"), None);
         assert_eq!(unsub("https://shop.example/u/abc", POST, GMAIL_PASS, &[SIG], "promo@shop.example"), None);
         assert_eq!(unsub("<javascript:alert(1)>", POST, GMAIL_PASS, &[SIG], "promo@shop.example"), None);
+    }
+
+    #[test]
+    fn nothing_when_either_header_appears_twice() {
+        // As the converters store several: one per line.
+        let two = "<https://shop.example/u/abc123?l=1>\n<https://shop.example/u/other>";
+        assert_eq!(unsub(two, POST, GMAIL_PASS, &[SIG], "promo@shop.example"), None);
+        let same_twice = "<https://shop.example/u/abc123?l=1>\n<https://shop.example/u/abc123?l=1>";
+        assert_eq!(unsub(same_twice, POST, GMAIL_PASS, &[SIG], "promo@shop.example"), None);
+        assert_eq!(unsub(LU, "List-Unsubscribe=One-Click\nList-Unsubscribe=One-Click", GMAIL_PASS, &[SIG], "promo@shop.example"), None);
+        assert_eq!(unsub(LU, "List-Unsubscribe=One-Click\nx=1", GMAIL_PASS, &[SIG], "promo@shop.example"), None);
+        // A fold (a line starting with white space) is one header.
+        assert!(unsub("<mailto:u@shop.example>,\r\n <https://shop.example/u/abc123?l=1>", POST, GMAIL_PASS, &[SIG], "promo@shop.example").is_some());
+        assert!(unsub(LU, POST, GMAIL_PASS, &[SIG], "promo@shop.example").is_some());
     }
 
     #[test]

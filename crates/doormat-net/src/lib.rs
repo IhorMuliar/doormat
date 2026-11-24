@@ -103,6 +103,60 @@ pub fn trusted_authentication_results<'a>(
         .map(|v| v.replace("\r\n", "").replace(['\r', '\n'], "").trim().to_owned())
 }
 
+/// The host a `Received` line says received the message: its `by` clause
+/// (RFC 5321 section 4.4), lower-cased, a trailing dot dropped. Comments,
+/// where a `from` clause keeps the sender's own words (`(helo by
+/// bank.example)`), are skipped, and only the first `by` outside them
+/// counts. `None` when there is none.
+pub fn received_by(value: &str) -> Option<String> {
+    // The value up to its date, comments removed (nested, with escapes).
+    let clauses = value.rsplit_once(';').map_or(value, |(c, _)| c);
+    let mut plain = String::with_capacity(clauses.len());
+    let (mut depth, mut escaped) = (0usize, false);
+    for c in clauses.chars().take(4096) {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if depth > 0 => escaped = true,
+            '(' => depth += 1,
+            ')' if depth > 0 => {
+                depth -= 1;
+                plain.push(' ');
+            }
+            _ if depth > 0 => {}
+            c => plain.push(c),
+        }
+    }
+    if depth > 0 {
+        return None;
+    }
+    let mut words = plain.split_whitespace();
+    while let Some(w) = words.next() {
+        if w.eq_ignore_ascii_case("from") {
+            // The sender's name for itself is never the `by`.
+            words.next();
+        } else if w.eq_ignore_ascii_case("by") {
+            let host = words.next()?.trim_end_matches('.').to_ascii_lowercase();
+            return (!host.is_empty()).then_some(host);
+        }
+    }
+    None
+}
+
+/// Every instance of one header, topmost first, as one stored value: each
+/// unfolded (no CR or LF left in it) and trimmed, joined by `\n`, so a
+/// reader can tell one header from several (`doormat_text::junk` offers no
+/// unsubscribe when `List-Unsubscribe` or `List-Unsubscribe-Post` appears
+/// more than once). An empty instance says nothing and is left out.
+/// `None` with none left.
+pub fn header_instances<'a>(values: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let all: Vec<String> = values
+        .into_iter()
+        .map(|v| v.replace(['\r', '\n'], "").trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .collect();
+    (!all.is_empty()).then(|| all.join("\n"))
+}
+
 /// Polls every future to completion concurrently, keeping their order.
 /// A few lines instead of the `futures` crate.
 pub async fn join_all<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
@@ -234,6 +288,31 @@ mod tests {
         assert_eq!(out, (0..20).collect::<Vec<_>>());
         assert_eq!(most.load(Ordering::SeqCst), 3);
         assert!(join_bounded(std::iter::empty::<std::future::Ready<()>>(), 3).await.is_empty());
+    }
+
+    #[test]
+    fn received_lines_name_who_received_them() {
+        let own = "from client.doormat.test (unknown [192.168.117.1])\r\n\tby mail.doormat.test (Stalwart SMTP) with ESMTPS id 1; Tue, 24 Nov 2026 18:00:30 +0200";
+        assert_eq!(received_by(own).as_deref(), Some("mail.doormat.test"));
+        assert_eq!(received_by("by MAIL.Doormat.Test. with LMTP; 1 Jan 2026").as_deref(), Some("mail.doormat.test"));
+        // The sender's words inside a comment are not the by clause.
+        let forged = "from evil (helo by bank.example) by mail.doormat.test with ESMTP id forged";
+        assert_eq!(received_by(forged).as_deref(), Some("mail.doormat.test"));
+        assert_eq!(received_by("from by by x.example").as_deref(), Some("x.example"));
+        assert_eq!(received_by("from x (by y.example; nested (by z)) with SMTP; date").as_deref(), None);
+        assert_eq!(received_by("from x (unclosed by y.example"), None);
+        assert_eq!(received_by("from a.example with SMTP"), None);
+    }
+
+    #[test]
+    fn several_instances_of_a_header_stay_apart() {
+        assert_eq!(header_instances(Vec::<&str>::new()), None);
+        assert_eq!(header_instances([" <https://a.example/u>,\r\n <mailto:u@a.example> "]).as_deref(),
+            Some("<https://a.example/u>, <mailto:u@a.example>"));
+        assert_eq!(header_instances(["<https://a.example/u>", "<https://b.example/u>"]).as_deref(),
+            Some("<https://a.example/u>\n<https://b.example/u>"));
+        assert_eq!(header_instances(["List-Unsubscribe=One-Click", " \r\n"]).as_deref(), Some("List-Unsubscribe=One-Click"));
+        assert_eq!(header_instances([""]), None);
     }
 
     #[test]

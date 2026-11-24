@@ -472,6 +472,37 @@ async fn envelope_recipient_from_alias_catch_all_and_direct_mail() {
     server.remove(a).await;
 }
 
+/// Mail imported rather than received carries no line of the server's on
+/// top, so a verdict in it under the server's own name is not believed;
+/// mail delivered over SMTP with two List-Unsubscribe headers keeps both.
+#[tokio::test]
+async fn imported_verdicts_are_not_believed_and_every_unsubscribe_header_is_kept() {
+    let server = server_or_skip!();
+    let a = server.account("imported-ar").await;
+    let inbox = a.mailbox("inbox").await.unwrap();
+    let verdict = "Authentication-Results: mail.doormat.test; dkim=pass header.d=shop.example; dmarc=pass\n\
+                   List-Unsubscribe: <https://shop.example/u>\n\
+                   List-Unsubscribe-Post: List-Unsubscribe=One-Click";
+    let raw = rfc822("orders@shop.example", &a.address, "imported verdict", verdict, "hello\n");
+    let id = a.import(&inbox, &[(raw, NOW)]).await.remove(0);
+    let m = one(&a.backend(10), &id).await;
+    assert_eq!(m.authentication_results, None, "imported: never the server's verdict");
+    assert_eq!(m.list_unsubscribe.as_deref(), Some("<https://shop.example/u>"));
+
+    let twice = "List-Unsubscribe: <https://shop.example/u/1>\n\
+                 List-Unsubscribe: <https://shop.example/u/2>\n\
+                 List-Unsubscribe-Post: List-Unsubscribe=One-Click";
+    let raw = rfc822("orders@shop.example", &a.address, "two links", twice, "hello\n");
+    let rcpt = [a.address.as_str()];
+    smtp_send(&[("orders@shop.example", &rcpt[..], raw.as_str())]).await;
+    let ids = a.wait_for(2).await;
+    let got = a.backend(10).fetch(&ids).await.unwrap();
+    let m = got.iter().find(|m| m.subject == "two links").expect("delivered");
+    assert!(m.authentication_results.as_deref().is_some_and(|s| s.starts_with("mail.doormat.test;")), "{m:?}");
+    assert_eq!(m.list_unsubscribe.as_deref(), Some("<https://shop.example/u/1>\n<https://shop.example/u/2>"));
+    server.remove(a).await;
+}
+
 /// Stalwart prepends its own Authentication-Results on every SMTP delivery
 /// and keeps the ones the sender wrote, even under its own name; only its
 /// own (the topmost) is used, whatever the sender's headers and Received
