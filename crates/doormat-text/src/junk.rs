@@ -400,19 +400,25 @@ fn forefront(report: &str) -> Vec<(String, String)> {
 /// `None` when unsubscribing would not be trustworthy. All must hold:
 ///
 /// - `List-Unsubscribe` has an `https:` URL (a `mailto:` one is never
-///   used, and alone never counts);
+///   used, and alone never counts) to an ordinary public host name: not
+///   an IP literal in any spelling, not `localhost` or a name under
+///   `.local`, `.internal`, `.lan`, `.home.arpa`, with no user part and no
+///   port but `:443`;
 /// - `List-Unsubscribe-Post` is exactly `List-Unsubscribe=One-Click`;
-/// - `Authentication-Results` has `dkim=pass` with a `header.d` aligned
-///   with the `From` domain (the same domain or a parent of it, relaxed
-///   alignment), and DMARC did not fail;
-/// - one of `dkim_signatures` with that `d=` lists `List-Unsubscribe` and
-///   `List-Unsubscribe-Post` in its `h=` tag (with no signatures stored,
-///   nothing is offered).
+/// - `Authentication-Results` has `dkim=pass` with a `header.d` (or
+///   `header.i`) aligned with the `From` domain (the same domain or a
+///   parent of it, relaxed alignment), and DMARC did not fail;
+/// - the signature that passed covers both `List-Unsubscribe` and
+///   `List-Unsubscribe-Post` in its `h=` tag. When the result names one
+///   stored signature of its domain uniquely (`header.s` and/or
+///   `header.b`), that one must; when it does not, every stored signature
+///   of that domain must; when it names none of them, nothing is offered.
 ///
-/// The first `https:` URL is the one used. It has a host name (no user
-/// part, no IP-literal brackets, no spaces or quotes) and at most 2048
-/// characters. When the result names the signature (`header.s`,
-/// `header.b`), the signature checked is that one.
+/// Every stored signature must be readable (a `d=` domain, at most 16 KiB),
+/// and at most 16 may be stored:
+/// one that cannot be read might be the one that passed. With no
+/// signatures stored, nothing is offered. The first `https:` URL is the
+/// one used, at most 2048 characters.
 pub fn unsubscribe(
     list_unsubscribe: Option<&str>,
     list_unsubscribe_post: Option<&str>,
@@ -429,19 +435,46 @@ pub fn unsubscribe(
     if auth.iter().any(|r| r.method == "dmarc" && r.result == "fail") {
         return None;
     }
-    let sigs: Vec<Signature> = dkim_signatures.iter().take(MAX_SIGNATURES).filter_map(|s| signature(s)).collect();
-    let trusted = auth.iter().filter(|r| r.method == "dkim" && r.result == "pass").any(|r| {
-        let Some(d) = r.dkim_domain() else { return false };
-        let by_d = r.prop("header.d").is_some();
-        sigs.iter().any(|s| {
-            let same = if by_d { s.d == d } else { s.d == d || d.ends_with(&format!(".{}", s.d)) };
-            same && aligned(&s.d, &from)
-                && r.prop("header.s").is_none_or(|sel| sel.eq_ignore_ascii_case(&s.s))
-                && r.prop("header.b").is_none_or(|b| b.len() >= 8 && s.b.starts_with(b))
-                && s.covers_unsubscribe
-        })
-    });
+    if dkim_signatures.len() > MAX_SIGNATURES {
+        return None;
+    }
+    let sigs: Vec<Signature> = dkim_signatures.iter().map(|s| signature(s)).collect::<Option<_>>()?;
+    let trusted = auth
+        .iter()
+        .filter(|r| r.method == "dkim" && r.result == "pass")
+        .any(|r| passed_signature_covers(r, &sigs, &from));
     trusted.then_some(url)
+}
+
+/// Whether the stored signature behind one `dkim=pass` result covers the
+/// unsubscribe headers: the one the result names, if it names exactly one
+/// of its domain, else every one of its domain.
+fn passed_signature_covers(r: &AuthResult, sigs: &[Signature], from: &str) -> bool {
+    let Some(d) = r.dkim_domain() else { return false };
+    let by_d = r.prop("header.d").is_some();
+    // `header.i` may name a subdomain of the signing domain.
+    let of_domain: Vec<&Signature> = sigs
+        .iter()
+        .filter(|s| s.d == d || (!by_d && d.ends_with(&format!(".{}", s.d))))
+        .filter(|s| aligned(&s.d, from))
+        .collect();
+    if of_domain.is_empty() {
+        return false;
+    }
+    let selector = r.prop("header.s");
+    // RFC 6008: fewer than 8 characters of `b=` identify nothing.
+    let b = r.prop("header.b").filter(|b| b.len() >= 8);
+    if selector.is_some() || b.is_some() {
+        let mut named = of_domain.iter().filter(|s| {
+            selector.is_none_or(|sel| sel.eq_ignore_ascii_case(&s.s)) && b.is_none_or(|b| s.b.starts_with(b))
+        });
+        match (named.next(), named.next()) {
+            (None, _) => return false,
+            (Some(s), None) => return s.covers_unsubscribe,
+            _ => {}
+        }
+    }
+    of_domain.iter().all(|s| s.covers_unsubscribe)
 }
 
 /// Relaxed alignment: the signing domain is the `From` domain or a parent
@@ -481,24 +514,57 @@ fn https_url(header: &str) -> Option<String> {
     None
 }
 
-/// `https://` and what follows, when it is a URL worth posting to.
+/// `https://` and what follows, when it is a URL worth posting to: no user
+/// part (`https://bank.example@evil.example/` hides its host), no port but
+/// the default `:443`, and a [`public_host`].
 fn valid_https(rest: &str) -> Option<String> {
     let safe = |b: u8| b.is_ascii_graphic() && !matches!(b, b'"' | b'<' | b'>' | b'\\' | b'`' | b'{' | b'}' | b'^' | b'|');
     if rest.len() + 8 > MAX_URL || !rest.bytes().all(safe) {
         return None;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    // No user part: `https://bank.example@evil.example/` hides its host.
     if authority.contains('@') {
         return None;
     }
-    let host = match authority.rsplit_once(':') {
-        Some((h, port)) if port.parse::<u16>().is_ok_and(|p| p > 0) && port.bytes().all(|b| b.is_ascii_digit()) => h,
+    let host = match authority.split_once(':') {
+        Some((h, "443")) => h,
         Some(_) => return None,
         None => authority,
     };
-    domain(host)?;
-    Some(format!("https://{rest}"))
+    public_host(host).then(|| format!("https://{rest}"))
+}
+
+/// Suffixes of names that resolve only inside a network (and `arpa`,
+/// which is not for web hosts, `home.arpa` among it).
+const PRIVATE_SUFFIXES: [&str; 6] = ["localhost", "local", "internal", "lan", "localdomain", "arpa"];
+
+/// Whether a URL's host is an ordinary public host name: ASCII letters,
+/// digits and inner hyphens in labels of 1 to 63 (punycode `xn--` labels
+/// included), at least two labels, no trailing dot, at most 253
+/// characters. Not an IP literal in any spelling: no brackets, and the
+/// last label is not a number (all digits, or `0x` and hex digits), which
+/// rules out `192.0.2.1`, `127.1`, `0177.0.0.1`, `0x7f.0.0.1` and
+/// `2130706433`, as URL parsers read them all as IPv4. Not `localhost`, nor
+/// under `.local`, `.internal`, `.lan`, `.localdomain`, `.arpa`. The
+/// network layer checks the addresses it resolves to separately.
+fn public_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    if h.len() > 253 || h.ends_with('.') {
+        return false;
+    }
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    if !h.contains('.') || !h.split('.').all(label) {
+        return false;
+    }
+    let last = h.rsplit('.').next().unwrap_or("");
+    let number = last.bytes().all(|b| b.is_ascii_digit())
+        || last.strip_prefix("0x").is_some_and(|x| x.bytes().all(|b| b.is_ascii_hexdigit()));
+    !number && !PRIVATE_SUFFIXES.iter().any(|s| h == *s || h.strip_suffix(s).is_some_and(|r| r.ends_with('.')))
 }
 
 /// What the unsubscribe check needs of a `DKIM-Signature`.
@@ -509,42 +575,74 @@ struct Signature {
     s: String,
     /// The signature, whitespace removed.
     b: String,
-    /// `h=` lists both `List-Unsubscribe` and `List-Unsubscribe-Post`.
+    /// A well-formed version 1 signature whose `h=` lists `From`,
+    /// `List-Unsubscribe` and `List-Unsubscribe-Post`.
     covers_unsubscribe: bool,
 }
 
 /// Reads a `DKIM-Signature` value's tags (RFC 6376 tag list: `tag=value`
-/// separated by `;`, folding whitespace anywhere). `None` without `d=` and
-/// `h=`, or with a version other than 1.
+/// separated by `;`, folding whitespace around them, and inside `b=`).
+/// `None` when it cannot be read: no `d=` domain, longer than
+/// [`MAX_HEADER`], or more than 64 tags. A signature that reads but is not
+/// well formed (a repeated tag, a part without `=`, a version other than 1,
+/// no `h=`, or an `h=` that is not a list of header names) covers nothing.
 fn signature(value: &str) -> Option<Signature> {
-    let mut d = None;
-    let mut s = String::new();
-    let mut b = String::new();
-    let mut h = None;
-    let mut v = None;
-    for tag in head(value, MAX_HEADER).split(';').take(64) {
-        let Some((name, val)) = tag.split_once('=') else { continue };
-        let val: String = val.chars().filter(|c| !c.is_whitespace()).collect();
-        match name.trim() {
-            "d" => d = domain(&val),
-            "s" => s = val,
-            "b" => b = val,
+    if value.len() > MAX_HEADER {
+        return None;
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    let mut well_formed = true;
+    let (mut d, mut s, mut b, mut h, mut v) = (None, None, None, None, None);
+    for (i, tag) in value.split(';').enumerate() {
+        if i >= 64 {
+            return None;
+        }
+        let Some((name, val)) = tag.split_once('=') else {
+            // Only a trailing `;` may leave an empty part.
+            well_formed &= tag.trim().is_empty();
+            continue;
+        };
+        let name = name.trim();
+        if seen.contains(&name) {
+            well_formed = false;
+            continue;
+        }
+        seen.push(name);
+        let val = val.trim();
+        match name {
+            "d" => d = Some(val),
+            "s" => s = Some(val),
+            "b" => b = Some(val),
             "h" => h = Some(val),
             "v" => v = Some(val),
             _ => {}
         }
     }
-    if v.is_some_and(|v| v != "1") {
-        return None;
-    }
-    let names: Vec<String> = h?.split(':').map(|n| n.trim().to_ascii_lowercase()).collect();
-    let has = |n: &str| names.iter().any(|x| x == n);
+    let covers = well_formed && v == Some("1") && h.is_some_and(covers_unsubscribe);
     Some(Signature {
-        d: d?,
-        s,
-        b,
-        covers_unsubscribe: has("list-unsubscribe") && has("list-unsubscribe-post"),
+        d: domain(d?)?,
+        s: s.unwrap_or("").to_owned(),
+        b: b.unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect(),
+        covers_unsubscribe: covers,
     })
+}
+
+/// Whether an `h=` value lists `From`, `List-Unsubscribe` and
+/// `List-Unsubscribe-Post`: header names (printable ASCII but `:`)
+/// separated by `:` with folding whitespace around them only, compared
+/// without case. An empty or broken name makes the list mean nothing.
+fn covers_unsubscribe(h: &str) -> bool {
+    let mut has = [false; 3];
+    for name in h.split(':') {
+        let name = name.trim_matches(|c: char| c.is_ascii_whitespace());
+        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_graphic()) {
+            return false;
+        }
+        for (i, want) in ["from", "list-unsubscribe", "list-unsubscribe-post"].into_iter().enumerate() {
+            has[i] |= name.eq_ignore_ascii_case(want);
+        }
+    }
+    has == [true; 3]
 }
 
 #[cfg(test)]
@@ -751,9 +849,12 @@ mod tests {
         // Wrong version.
         let v2 = SIG.replace("v=1", "v=2");
         assert_eq!(unsub(LU, POST, GMAIL_PASS, &[&v2], "promo@shop.example"), None);
-        // header.d without selector or b: any signature of that domain.
+        // header.d without selector or b: every signature of that domain
+        // must cover them.
         let bare = "mx.example; dkim=pass header.d=shop.example";
         assert!(unsub(LU, POST, bare, &[SIG], "promo@shop.example").is_some());
+        let other = "v=1; d=shop.example; s=s2; h=From:To; b=zzzzzzzz";
+        assert_eq!(unsub(LU, POST, bare, &[SIG, other], "promo@shop.example"), None);
     }
 
     #[test]
@@ -779,8 +880,177 @@ mod tests {
         }
         // A display form still gives its domain.
         assert!(unsub(LU, POST, GMAIL_PASS, &[SIG], "Shop <promo@shop.example>").is_some());
-        // A port is fine.
-        assert!(unsub("<https://shop.example:8443/u>", POST, GMAIL_PASS, &[SIG], "promo@shop.example").is_some());
+        // Only the default port.
+        assert!(unsub("<https://shop.example:443/u>", POST, GMAIL_PASS, &[SIG], "promo@shop.example").is_some());
+        assert_eq!(unsub("<https://shop.example:8443/u>", POST, GMAIL_PASS, &[SIG], "promo@shop.example"), None);
+    }
+
+    #[test]
+    fn url_hosts() {
+        let cases: &[(&str, bool)] = &[
+            // Ordinary host names.
+            ("shop.example", true),
+            ("SHOP.Example", true),
+            ("mail.shop.example", true),
+            ("123.shop.example", true),
+            ("my-shop.example", true),
+            ("xn--80ak6aa92e.example", true),
+            ("mail.xn--p1ai", true),
+            ("shop.example:443", true),
+            // IPv4 in every spelling a URL parser reads.
+            ("192.0.2.1", false),
+            ("127.1", false),
+            ("127.0.1", false),
+            ("0177.0.0.1", false),
+            ("0x7f.0.0.1", false),
+            ("0x7F.1", false),
+            ("127.0.0.0x1", false),
+            ("127.0.0.0x", false),
+            ("0x7f000001", false),
+            ("2130706433", false),
+            ("shop.example.123", false),
+            // IPv6.
+            ("[::1]", false),
+            ("[2001:db8::1]", false),
+            ("[::ffff:127.0.0.1]", false),
+            ("::1", false),
+            // Names only a local network resolves.
+            ("localhost", false),
+            ("LOCALHOST", false),
+            ("app.localhost", false),
+            ("printer.local", false),
+            ("api.internal", false),
+            ("nas.lan", false),
+            ("router.home.arpa", false),
+            ("1.0.0.127.in-addr.arpa", false),
+            ("box.localdomain", false),
+            ("intranet", false),
+            // User parts and ports.
+            ("user@shop.example", false),
+            ("user:pass@shop.example", false),
+            ("shop.example:8443", false),
+            ("shop.example:80", false),
+            ("shop.example:0443", false),
+            ("shop.example:443:443", false),
+            ("shop.example:", false),
+            ("shop.example:x", false),
+            // Characters outside a host name.
+            ("shop_example.example", false),
+            ("shop.example.", false),
+            ("shop%2eexample", false),
+            ("shop%2Eexample.example", false),
+            ("-shop.example", false),
+            ("shop-.example", false),
+            ("shop..example", false),
+            (".shop.example", false),
+            ("shop.exam!ple", false),
+            ("shop.example;x", false),
+            ("shop.example,evil.example", false),
+            ("shop.еxample", false),
+            ("xn--", false),
+            ("", false),
+        ];
+        for &(host, ok) in cases {
+            let lu = format!("<https://{host}/u?x=1>");
+            let got = unsub(&lu, POST, GMAIL_PASS, &[SIG], "promo@shop.example");
+            assert_eq!(got.is_some(), ok, "{host}");
+        }
+        let long_label = format!("{}.example", "a".repeat(64));
+        assert_eq!(unsub(&format!("<https://{long_label}/u>"), POST, GMAIL_PASS, &[SIG], "promo@shop.example"), None);
+        let ok_label = format!("{}.example", "a".repeat(63));
+        assert!(unsub(&format!("<https://{ok_label}/u>"), POST, GMAIL_PASS, &[SIG], "promo@shop.example").is_some());
+    }
+
+    #[test]
+    fn the_signature_that_passed() {
+        let covers = |s: &str| format!("v=1; d=shop.example; s={s}; h=From:List-Unsubscribe:List-Unsubscribe-Post; b={s}AAAAAAAAAA");
+        let bare = |s: &str| format!("v=1; d=shop.example; s={s}; h=From:To:Subject; b={s}AAAAAAAAAA");
+        let (c1, c2, n1, n2) = (covers("s1"), covers("s2"), bare("s1"), bare("s2"));
+        let n1_other_b = n1.replace("b=s1", "b=zz");
+        let esp_bare = "v=1; d=esp.example; s=s1; h=From; b=s1AAAAAAAAAA";
+        let auth = |props: &str| format!("mx.example; dkim=pass {props}; dmarc=pass");
+        let cases: &[(&str, &str, &[&str], bool)] = &[
+            // The result names one stored signature: that one decides.
+            ("named covers, sibling does not", "header.d=shop.example header.s=s1", &[&c1, &n2], true),
+            ("named does not, sibling covers", "header.d=shop.example header.s=s2", &[&c1, &n2], false),
+            ("named by b only", "header.d=shop.example header.b=s1AAAAAA", &[&c1, &n2], true),
+            ("named by b only, does not cover", "header.d=shop.example header.b=s2AAAAAA", &[&c1, &n2], false),
+            ("named by selector and b", "header.d=shop.example header.s=s1 header.b=s1AAAAAA", &[&c1, &n1_other_b], true),
+            ("selector and b pick the bare one", "header.d=shop.example header.s=s1 header.b=zzAAAAAA", &[&c1, &n1_other_b], false),
+            ("named by header.i and selector", "header.i=@shop.example header.s=s1", &[&c1, &n2], true),
+            // It names none of them.
+            ("named selector not stored", "header.d=shop.example header.s=s9", &[&c1, &c2], false),
+            ("named b not stored", "header.d=shop.example header.b=s9AAAAAA", &[&c1, &c2], false),
+            // It does not name one: every one of the domain must cover.
+            ("domain only, all cover", "header.d=shop.example", &[&c1, &c2], true),
+            ("domain only, one does not", "header.d=shop.example", &[&c1, &n2], false),
+            ("selector shared, one does not", "header.d=shop.example header.s=s1", &[&c1, &n1_other_b], false),
+            ("selector shared, both cover", "header.d=shop.example header.s=s1", &[&c1, &c1], true),
+            ("short b names nothing", "header.d=shop.example header.b=s1", &[&c1, &n2], false),
+            ("short b, all cover", "header.d=shop.example header.b=s1", &[&c1, &c2], true),
+            // Signatures of another domain do not count either way.
+            ("an ESP's bare signature", "header.d=shop.example", &[esp_bare, &c1], true),
+            ("only an ESP's", "header.d=shop.example", &[esp_bare], false),
+            // A second pass for another selector is enough when its own
+            // signature covers them.
+            ("two passes", "header.d=shop.example header.s=s2; dkim=pass header.d=shop.example header.s=s1", &[&c1, &n2], true),
+            // Unreadable or too many stored signatures.
+            ("unreadable sibling", "header.d=shop.example header.s=s1", &[&c1, "garbage"], false),
+            ("sibling without d", "header.d=shop.example header.s=s1", &[&c1, "v=1; s=s2; h=From"], false),
+        ];
+        for &(name, props, sigs, ok) in cases {
+            let got = unsub(LU, POST, &auth(props), sigs, "promo@shop.example");
+            assert_eq!(got.is_some(), ok, "{name}");
+        }
+        let many: Vec<&str> = std::iter::repeat_n(c1.as_str(), MAX_SIGNATURES + 1).collect();
+        assert_eq!(unsub(LU, POST, &auth("header.d=shop.example header.s=s1"), &many, "promo@shop.example"), None);
+        let enough: Vec<&str> = std::iter::repeat_n(c1.as_str(), MAX_SIGNATURES).collect();
+        assert!(unsub(LU, POST, &auth("header.d=shop.example header.s=s1"), &enough, "promo@shop.example").is_some());
+    }
+
+    #[test]
+    fn what_h_covers() {
+        let cases: &[(&str, bool)] = &[
+            ("From:List-Unsubscribe:List-Unsubscribe-Post", true),
+            ("from:list-unsubscribe:LIST-UNSUBSCRIBE-POST", true),
+            ("List-Unsubscribe-Post:Subject:FROM:List-Unsubscribe", true),
+            ("From :\r\n\t List-Unsubscribe\r\n : List-Unsubscribe-Post", true),
+            ("From:From:List-Unsubscribe:List-Unsubscribe:List-Unsubscribe-Post", true),
+            // Missing one.
+            ("From:List-Unsubscribe", false),
+            ("From:List-Unsubscribe-Post", false),
+            ("List-Unsubscribe:List-Unsubscribe-Post", false),
+            ("From:List-Unsubscribe:List-Unsubscribe-Post-X", false),
+            ("From:X-List-Unsubscribe:List-Unsubscribe-Post", false),
+            // Not a list of header names.
+            ("From:List-\r\n Unsubscribe:List-Unsubscribe-Post", false),
+            ("From:List Unsubscribe:List-Unsubscribe-Post", false),
+            ("From::List-Unsubscribe:List-Unsubscribe-Post", false),
+            ("From:List-Unsubscribe:List-Unsubscribe-Post:", false),
+            ("From,List-Unsubscribe,List-Unsubscribe-Post", false),
+            ("", false),
+        ];
+        for &(h, ok) in cases {
+            let sig = format!("v=1; d=shop.example; s=s1; h={h}; b=AbCdEf12");
+            assert_eq!(unsub(LU, POST, GMAIL_PASS, &[&sig], "promo@shop.example").is_some(), ok, "{h:?}");
+        }
+        // A signature that is not well formed covers nothing.
+        let good = "v=1; d=shop.example; s=s1; h=From:List-Unsubscribe:List-Unsubscribe-Post; b=AbCdEf12";
+        let bad = [
+            good.replace("v=1; ", ""),
+            good.replace("v=1", "v=2"),
+            good.replace("h=From:", "h=From; h=From:"),
+            format!("{good}; h=From"),
+            good.replace("s=s1;", "s=s1; junk;"),
+            good.replace("h=From:List-Unsubscribe:List-Unsubscribe-Post; ", ""),
+            format!("{good}; x={}", "a".repeat(MAX_HEADER)),
+            format!("{good}{}", (0..64).map(|i| format!("; x{i}=1")).collect::<String>()),
+        ];
+        assert!(unsub(LU, POST, GMAIL_PASS, &[good], "promo@shop.example").is_some());
+        assert!(unsub(LU, POST, GMAIL_PASS, &[&format!("{good};")], "promo@shop.example").is_some());
+        for sig in &bad {
+            assert_eq!(unsub(LU, POST, GMAIL_PASS, &[sig], "promo@shop.example"), None, "{sig:.80}");
+        }
     }
 
     #[test]

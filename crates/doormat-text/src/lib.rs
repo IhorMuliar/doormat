@@ -44,7 +44,9 @@ pub const PREVIEW_CHARS: usize = 200;
 /// 2: one-time codes ([`find_code`]).
 /// 3: until dates ([`find_until`]) and junk reasons and unsubscribe links
 /// ([`junk`]).
-pub const CONVERTER_VERSION: u32 = 3;
+/// 4: stricter unsubscribe links: the signature that passed must cover the
+/// unsubscribe headers, and the URL host must be a public host name.
+pub const CONVERTER_VERSION: u32 = 4;
 
 /// A message body as readable text.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
