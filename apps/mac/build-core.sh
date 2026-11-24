@@ -61,8 +61,12 @@ done
 cd "$ROOT"
 
 echo "==> building libdoormat_ffi.a (release, $TARGET, macOS $MACOSX_DEPLOYMENT_TARGET)"
+# Only the static library, so the release profile's LTO applies: for a
+# crate built as both `staticlib` and `lib` (which the tests and the
+# bindings generator use), Cargo turns LTO off, and the library had been
+# built without it (64.6 MB; 18.2 MB with the fat LTO, the app 0.9 MB smaller).
 RUSTC_WRAPPER="" CARGO_TARGET_DIR="$LIB_TARGET_DIR" \
-    cargo build --release --locked -p doormat-ffi --target "$TARGET"
+    cargo rustc --release --locked -p doormat-ffi --lib --crate-type staticlib --target "$TARGET"
 
 echo "==> generating the Swift bindings"
 GEN="$(mktemp -d)"

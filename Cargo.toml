@@ -29,7 +29,10 @@ tempfile = "3"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+# Fat LTO: the Mac app 0.9 MB smaller than with thin, the core no slower
+# (`doormat bench` on the owner's store). It applies to the Mac library only
+# because build-core.sh builds it as a static library alone.
+lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"

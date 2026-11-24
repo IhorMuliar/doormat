@@ -4,7 +4,7 @@ title: The window and the sync each have their own half of the core, the sync lo
 description: doormat-core is split into Local (the window's half, its own SQLite connection, never the network or the sync lock) and Syncer (its own connection, the tokio runtime and the backends), and a SyncLoop thread in Rust owns the Syncer, syncing at once, on every push event (one account), every 60 s (5 min while every account's push stream is open), after a local action and on request, and also sending the delayed outbox, fetching files and taking down expired pins, at 0% CPU between jobs; doormat-ffi exports both to Swift with UniFFI 0.32.2 as a generated local SwiftPM package (a static-library XCFramework plus the bindings target), and through those bindings catchUp(50) takes 0.27 ms, letter 0.05 ms and apply 0.02 ms on the owner's real-sized store.
 tags: [ffi, uniffi, swift, threading, sync, sqlite, measurement, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T17:40:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T20:00:00+02:00" }
 sources:
   - id: brief
     resource: "Owner's brief for the bridge to the Mac window, 2026-11-23: UI calls must never wait for the network or a sync pass, the sync loop lives in Rust for reuse by the iPhone app and the relay, measure through the Swift bindings"
@@ -70,7 +70,7 @@ sources:
 | State | `error` is a caption: "Offline", "Password refused for <address>", "Sign in again for <address>" (a Google account's sign-in was revoked or expired), "No password saved for <address>", "Keychain not available", "Server busy, retrying later", "Server problem", "Check the account settings for <address>", "Local storage problem", "Sync problem", "No account yet", "1 action not sent yet" / "<n> actions not sent yet", and, for an hour after the last one, "1 action refused by the server" / "<n> actions refused by the server", distinct parts joined with " · ". The full reason goes to standard error. `last_success` is a pass (full, or one account's) after which every account is in order as of its latest pass, nothing is left unsent and nothing was refused within the hour[^review] |
 | Unseen junk | `ListKind::UnseenJunk` read through a partial index, `messages_junk_unseen ON messages(received_at) WHERE role = 1 AND seen = 0`, pinned with `INDEXED BY` because the planner picks `messages_role` when it has no statistics |
 | `needs_original` | Computed when a message is converted (at sync and at reconvert) as `image_only` or `near_empty`, and stored in `message_details`, so `letter` parses nothing. Schema version 4 adds the column and forgets the converter version, so the next reconvert fills it in from the stored originals[^converter] |
-| Build cache | The static library is built in `target/core/mac` without the `rustc-wrapper` (kache) set in `~/.cargo/config.toml`. kache's cache key leaves out `MACOSX_DEPLOYMENT_TARGET` and the C archives bundled into rlibs, so it kept returning C objects built for the SDK's macOS (27.2), and every app link warned about them[^build] |
+| Build cache | The static library is built in `target/core/mac` without the `rustc-wrapper` (kache) set in `~/.cargo/config.toml`. kache's cache key leaves out `MACOSX_DEPLOYMENT_TARGET` and the C archives bundled into rlibs, so it kept returning C objects built for the SDK's macOS (27.2), and every app link warned about them[^build]. It is built with `cargo rustc --crate-type staticlib`: for a crate built as both `staticlib` and `lib` (the tests and the generator use the `lib`), Cargo leaves LTO off, so the release profile's LTO had never reached it; the profile is fat LTO, and `.cargo/config.toml` builds the bundled SQLite without the features Doormat does not use (see [the Mac window](/decisions/mac-window.md)) |
 | Binding tool | UniFFI 0.32.2, proc macros, Swift through `uniffi-bindgen-swift` in library mode. The generator is its own crate (`doormat-bindgen`), so clap and askama never enter the static library[^uniffibg] |
 | Swift package layout | A generated local package, `apps/mac/Generated/DoormatCore`: a `binaryTarget` with a static-library XCFramework (headers and module map in their own subfolder) and a Swift target with the bindings that links CoreFoundation, Security and SystemConfiguration. The app adds one `.package(path:)` line[^build] |
 | Swift language mode | The bindings target compiles in Swift 6 mode (checked with Swift 6.4.2); code that imports it can use either mode. This holds only while no async function is exported[^uniffi][^async6] |
@@ -159,7 +159,7 @@ one the converter review found.[^measured][^converter]
 
 | What | Result |
 |---|---|
-| `libdoormat_ffi.a`, release, arm64 | 53.8 MB (56,427,608 bytes) |
+| `libdoormat_ffi.a`, release, arm64 | 53.8 MB (56,427,608 bytes) when measured; 18.2 MB since 2026-11-24, built as a static library alone with fat LTO (see Build cache) |
 | `core-check`, the linked Swift program | 7.7 MB (8,125,496 bytes) |
 | `catchUp(50)` through Swift (62 rows) | p50 0.27 ms, p99 0.34 ms. The Rust inbox list alone takes 0.02 ms; the rest is marshalling across the FFI |
 | `letter` through Swift | p50 0.049 ms, p99 0.11 ms |
