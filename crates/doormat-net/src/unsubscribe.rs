@@ -150,9 +150,9 @@ fn public_v6(ip: Ipv6Addr) -> bool {
     if s[0] & 0xe000 != 0x2000 {
         return false;
     }
-    !((s[0] == 0x2001 && s[1] < 0x0200)   // IETF protocol assignments, Teredo, ORCHID
-        || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation
-        || s[0] == 0x3fff) // documentation (3fff::/20)
+    let protocol = s[0] == 0x2001 && s[1] < 0x0200; // IETF protocol assignments, Teredo, ORCHID
+    let documentation = (s[0] == 0x2001 && s[1] == 0x0db8) || s[0] == 0x3fff;
+    !(protocol || documentation)
 }
 
 /// Resolves names for the unsubscribe client and refuses any that leads to
