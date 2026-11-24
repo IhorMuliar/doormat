@@ -10,8 +10,8 @@
 
 use std::time::{Duration, Instant};
 
-use doormat_model::Link;
-use doormat_store::{Body, MessageId, Result as StoreResult, Store};
+use doormat_model::{AccountKind, FetchedMessage, Link, Timestamp};
+use doormat_store::{Body, Extras, MessageId, Result as StoreResult, StoredHeaders, Store};
 
 /// Messages read and converted per round, and the most rewritten in one
 /// transaction: bounded, so the window's own writes wait for at most one
@@ -70,6 +70,102 @@ pub fn code(subject: &str, text: &str) -> Option<String> {
     doormat_text::find_code(subject, text)
 }
 
+/// The headers that decide a message's junk reason and unsubscribe link,
+/// with the kind of account that filtered it.
+#[derive(Debug, Clone, Copy)]
+pub struct JunkHeaders<'a> {
+    pub kind: AccountKind,
+    pub sender_email: Option<&'a str>,
+    pub list_unsubscribe: Option<&'a str>,
+    pub list_unsubscribe_post: Option<&'a str>,
+    pub authentication_results: Option<&'a str>,
+    pub spam_report: Option<&'a str>,
+    pub spam_score: Option<&'a str>,
+    pub dkim_signatures: &'a [String],
+}
+
+impl<'a> JunkHeaders<'a> {
+    /// A fetched message's, in an account of `kind`.
+    pub fn of(m: &'a FetchedMessage, kind: AccountKind) -> Self {
+        JunkHeaders {
+            kind,
+            sender_email: m.from.first().map(|a| a.email.as_str()),
+            list_unsubscribe: m.list_unsubscribe.as_deref(),
+            list_unsubscribe_post: m.list_unsubscribe_post.as_deref(),
+            authentication_results: m.authentication_results.as_deref(),
+            spam_report: m.spam_report.as_deref(),
+            spam_score: m.spam_score.as_deref(),
+            dkim_signatures: &m.dkim_signatures,
+        }
+    }
+
+    /// As the store read them back.
+    pub fn stored(h: &'a StoredHeaders) -> Self {
+        JunkHeaders {
+            kind: h.kind,
+            sender_email: h.sender_email.as_deref(),
+            list_unsubscribe: h.list_unsubscribe.as_deref(),
+            list_unsubscribe_post: h.list_unsubscribe_post.as_deref(),
+            authentication_results: h.authentication_results.as_deref(),
+            spam_report: h.spam_report.as_deref(),
+            spam_score: h.spam_score.as_deref(),
+            dkim_signatures: &h.dkim_signatures,
+        }
+    }
+}
+
+/// Who filtered mail in an account of this kind, as `doormat_text::junk`
+/// reads its headers.
+pub fn provider(kind: AccountKind) -> doormat_text::junk::Provider {
+    use doormat_text::junk::Provider;
+    match kind {
+        AccountKind::Jmap => Provider::Jmap,
+        AccountKind::Gmail => Provider::Gmail,
+        AccountKind::Graph => Provider::Microsoft,
+    }
+}
+
+/// What the converter finds in a message besides its text. Sync and
+/// reconvert both use [`found`], so they always agree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Found {
+    pub code: Option<String>,
+    pub until: Option<Timestamp>,
+    pub junk_why: Option<String>,
+    pub unsubscribe: Option<String>,
+}
+
+impl Found {
+    /// The store's view of it.
+    pub fn extras(&self) -> Extras<'_> {
+        Extras {
+            code: self.code.as_deref(),
+            until: self.until,
+            junk_why: self.junk_why.as_deref(),
+            unsubscribe: self.unsubscribe.as_deref(),
+        }
+    }
+}
+
+/// The code, the until date, the junk reason line and the unsubscribe link
+/// of a message with this subject, readable text, arrival time and
+/// headers.
+pub fn found(subject: &str, text: &str, received_at: Timestamp, h: &JunkHeaders<'_>) -> Found {
+    Found {
+        code: code(subject, text),
+        until: doormat_text::find_until(subject, text, received_at),
+        junk_why: doormat_text::junk::reasons(provider(h.kind), h.spam_report, h.spam_score, h.authentication_results)
+            .map(|r| r.row_line()),
+        unsubscribe: doormat_text::junk::unsubscribe(
+            h.list_unsubscribe,
+            h.list_unsubscribe_post,
+            h.authentication_results,
+            h.dkim_signatures,
+            h.sender_email.unwrap_or_default(),
+        ),
+    }
+}
+
 /// What [`reconvert`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReconvertReport {
@@ -90,9 +186,9 @@ pub struct ReconvertReport {
 }
 
 /// Converts every message with stored originals again with `convert` and
-/// rewrites what changed (text, preview, links, code, the
-/// `needs_original` verdict, both index rows), `BATCH` messages per
-/// transaction; finds the code again in the stored text of messages
+/// rewrites what changed (text, preview, links, the `needs_original`
+/// verdict, what [`found`] finds, both index rows), `BATCH` messages per
+/// transaction; runs [`found`] again on the stored text of messages
 /// without originals; then records `version` as the store's converter
 /// version. With `all`, every such message and its index rows are
 /// rewritten whether or not the text changed, which also repairs a damaged
@@ -131,17 +227,17 @@ pub fn reconvert_until(
             break;
         };
         after = Some(last.id);
-        let converted: Vec<(MessageId, Converted, Option<String>)> = page
+        let converted: Vec<(MessageId, Converted, Found)> = page
             .iter()
             .map(|o| {
                 let c = convert(o.text_plain.as_deref(), o.html.as_deref());
-                let found = code(&o.subject, &c.text);
-                (o.id, c, found)
+                let f = found(&o.subject, &c.text, o.received_at, &JunkHeaders::stored(&o.headers));
+                (o.id, c, f)
             })
             .collect();
         let rewrites: Vec<(MessageId, Body<'_>)> = converted
             .iter()
-            .map(|(id, c, found)| {
+            .map(|(id, c, f)| {
                 (
                     *id,
                     Body {
@@ -151,7 +247,10 @@ pub fn reconvert_until(
                         html: None,
                         text_plain: None,
                         needs_original: c.needs_original,
-                        code: found.as_deref(),
+                        code: f.code.as_deref(),
+                        until: f.until,
+                        junk_why: f.junk_why.as_deref(),
+                        unsubscribe: f.unsubscribe.as_deref(),
                     },
                 )
             })
@@ -175,8 +274,9 @@ pub fn reconvert_until(
             }
         }
     }
-    // Without originals the text stays as it is, but its code is found
-    // again, so a better code finder reaches old mail too.
+    // Without originals the text stays as it is, but what is found in it
+    // and in the headers is found again, so a better finder reaches old
+    // mail too.
     let mut after: Option<MessageId> = None;
     loop {
         if stop() {
@@ -189,16 +289,17 @@ pub fn reconvert_until(
             break;
         };
         after = Some(last.id);
-        let found: Vec<(MessageId, Option<String>)> = page
+        let changed: Vec<(MessageId, Found)> = page
             .iter()
             .filter_map(|t| {
-                let c = code(&t.subject, &t.text);
-                (c != t.code).then_some((t.id, c))
+                let f = found(&t.subject, &t.text, t.received_at, &JunkHeaders::stored(&t.headers));
+                let same = f.code == t.code && f.until == t.until && f.junk_why == t.junk_why && f.unsubscribe == t.unsubscribe;
+                (!same).then_some((t.id, f))
             })
             .collect();
-        if !found.is_empty() {
-            let codes: Vec<(MessageId, Option<&str>)> = found.iter().map(|(id, c)| (*id, c.as_deref())).collect();
-            report.changed += store.set_codes(&codes)? as u64;
+        if !changed.is_empty() {
+            let rows: Vec<(MessageId, Extras<'_>)> = changed.iter().map(|(id, f)| (*id, f.extras())).collect();
+            report.changed += store.set_extras(&rows)? as u64;
         }
     }
     report.need_refetch = store.count_without_originals()?;

@@ -35,7 +35,7 @@ pub(crate) const PREFIX: &str = "1 2 3";
 pub(crate) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// The migrations, in order. Never edit one that has shipped; append.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9];
 
 /// Version 1. (Its accounts and message details gained columns in version
 /// 2.)
@@ -362,6 +362,55 @@ UPDATE accounts SET verify_due = 1 WHERE kind = 'gmail' OR relisting = 1;
 ALTER TABLE pending_ops ADD COLUMN refusals INTEGER NOT NULL DEFAULT 0;
 "#;
 
+/// Version 9: the board, the junk list's reasons, and the outbox. Only
+/// adds: no row of mail, of queued actions or of anything else is touched
+/// but the converter version.
+///
+/// - `messages.until`: the day a kept message is good until
+///   (`doormat_text::find_until`), as that date at 00:00 UTC; `NULL` when
+///   it names none. Pins with one are the board's "Until a date" list and
+///   come down by themselves after it.
+/// - `messages.junk_why`: the junk row's reason line ("Gmail: SPF pass"),
+///   from the stored verdict headers (`doormat_text::junk::reasons`).
+/// - `messages.unsubscribe`: the trustworthy one-click unsubscribe URL
+///   (`doormat_text::junk::unsubscribe`); `NULL` when there is none.
+/// - `message_details.spam_score` and `dkim_signatures`: two more headers
+///   the junk list needs (Stalwart's `X-Spam-Score`; every
+///   `DKIM-Signature`, a JSON list of strings).
+/// - `outbox`: mail to send and unsubscribes to make, each held until
+///   `not_before` (the take-back window) and then sent by the sync side.
+///   `state` 0 queued (not handed to the server yet, or refused by it
+///   outright; can be cancelled), 1 sending (handed over, the outcome not
+///   known: never sent again before the server is asked whether it has
+///   it), 2 sent, 3 failed (given up, `last_error` says why), 4 cancelled.
+///   `kind` is `send` or `unsubscribe`; `payload` is the core's JSON;
+///   `message_id` a send's `Message-ID`; `remote_id` the sent copy's id.
+/// - The stored converter version is forgotten, so the next reconvert
+///   works out the three new message columns for mail already stored.
+const V9: &str = r#"
+ALTER TABLE messages ADD COLUMN until INTEGER;
+ALTER TABLE messages ADD COLUMN junk_why TEXT;
+ALTER TABLE messages ADD COLUMN unsubscribe TEXT;
+ALTER TABLE message_details ADD COLUMN spam_score TEXT;
+ALTER TABLE message_details ADD COLUMN dkim_signatures TEXT NOT NULL DEFAULT '[]';
+CREATE TABLE outbox (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id   INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    kind         TEXT NOT NULL,
+    payload      TEXT NOT NULL,
+    message_id   TEXT,
+    not_before   INTEGER NOT NULL,
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    state        INTEGER NOT NULL DEFAULT 0,
+    last_error   TEXT,
+    remote_id    TEXT,
+    created_at   INTEGER NOT NULL,
+    finished_at  INTEGER
+);
+CREATE INDEX outbox_due ON outbox(account_id, not_before) WHERE state <= 1;
+DELETE FROM settings WHERE key = 'converter_version';
+"#;
+
 /// Brings the schema up to [`VERSION`].
 ///
 /// Each step runs in an immediate (write-locked) transaction that reads the
@@ -488,6 +537,70 @@ mod tests {
         assert_eq!(due, [("g@gmail.com".into(), 1), ("j@x".into(), 0), ("r@x".into(), 1)]);
         let refusals: i64 = conn.query_row("SELECT refusals FROM pending_ops", [], |r| r.get(0)).unwrap();
         assert_eq!(refusals, 0);
+    }
+
+    /// A version-8 store (the owner's, once this build is installed): mail,
+    /// queued actions, arrivals and settings all stay; the new columns are
+    /// empty, the outbox exists and is empty, and the converter version is
+    /// forgotten so a reconvert fills the new columns in.
+    #[test]
+    fn version_nine_keeps_everything_and_forgets_the_converter() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for m in &MIGRATIONS[..8] {
+            conn.execute_batch(&m.replace("{TOKENIZE}", TOKENIZE).replace("{PREFIX}", PREFIX)).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 8).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (kind, address, cursor) VALUES ('jmap', 'a@b', 'c1');
+             INSERT INTO mailboxes (account_id, remote_id, name, role) VALUES (1, 'in', 'Inbox', 2);
+             INSERT INTO messages (account_id, remote_id, received_at, role, seen, flagged, has_attachments,
+                                   subject, preview, fts_hash, code)
+                 VALUES (1, 'r1', 100, 2, 0, 1, 0, 'Ticket', 'p', 7, '4821');
+             INSERT INTO message_details (message_id, size, in_reply_to, refs, from_addrs, to_addrs, cc_addrs,
+                                          reply_to_addrs, body_text, list_unsubscribe)
+                 VALUES (1, 10, '[]', '[]', '[]', '[]', '[]', '[]', 'text', '<https://u.example/1>');
+             INSERT INTO message_mailboxes (message_id, mailbox_id) VALUES (1, 1);
+             INSERT INTO message_fts (rowid, subject, sender, recipients, body, attachments)
+                 VALUES (1, 'Ticket', '', '', 'text', '');
+             INSERT INTO pending_ops (account_id, remote_id, action, class, created_at)
+                 VALUES (1, 'r1', 'dismiss', 0, 1), (1, 'r1', 'flagged:1', 2, 1);
+             INSERT INTO arrivals (account_id, remote_id, received_at, state, recorded_at) VALUES (1, 'r1', 100, 0, 1);
+             INSERT INTO settings (key, value) VALUES ('converter_version', '2'), ('store_id', 'x'),
+                                                      ('keep_original_bodies', '0');",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, VERSION);
+        let row: (String, Option<String>, i64, Option<i64>, Option<String>, Option<String>) = conn
+            .query_row("SELECT subject, code, flagged, until, junk_why, unsubscribe FROM messages", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("Ticket".into(), Some("4821".into()), 1, None, None, None));
+        let details: (String, Option<String>, String, Option<String>) = conn
+            .query_row("SELECT body_text, list_unsubscribe, dkim_signatures, spam_score FROM message_details", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .unwrap();
+        assert_eq!(details, ("text".into(), Some("<https://u.example/1>".into()), "[]".into(), None));
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("SELECT count(*) FROM pending_ops"), 2);
+        assert_eq!(count("SELECT count(*) FROM arrivals WHERE state = 0"), 1);
+        assert_eq!(count("SELECT count(*) FROM message_mailboxes"), 1);
+        assert_eq!(count("SELECT count(*) FROM message_fts WHERE message_fts MATCH 'ticket'"), 1);
+        assert_eq!(count("SELECT count(*) FROM outbox"), 0);
+        assert_eq!(count("SELECT count(*) FROM settings WHERE key = 'converter_version'"), 0);
+        assert_eq!(count("SELECT count(*) FROM settings WHERE key IN ('store_id', 'keep_original_bodies')"), 2);
+        // The outbox follows its account.
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        conn.execute(
+            "INSERT INTO outbox (account_id, kind, payload, not_before, created_at) VALUES (1, 'send', '{}', 0, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM accounts WHERE id = 1", []).unwrap();
+        assert_eq!(count("SELECT count(*) FROM outbox"), 0);
     }
 
     /// Several processes opening an old file at the same moment: every one

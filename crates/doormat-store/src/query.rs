@@ -22,6 +22,12 @@ pub enum ListKind {
     /// Flagged (kept) messages, wherever they are, except in Trash or Junk:
     /// mail thrown away or judged spam is not "kept".
     Flagged,
+    /// The board: pins, which are flagged messages out of the inbox (and
+    /// not in Junk or Trash). Mail flagged while still in the inbox stays
+    /// on the mat and is not on the board. In [`Store::list`] newest first,
+    /// like every list; [`Store::board`] splits and orders it the way the
+    /// board shows it.
+    Board,
 }
 
 /// One row of a list or of search results: just what the row shows.
@@ -45,6 +51,13 @@ pub struct MessageRow {
     /// The message's list role, so search results can be labelled (Trash,
     /// Junk, dismissed = Archive). `None` when it is in no mailbox.
     pub role: Option<Role>,
+    /// The day the message is good until, as that date at 00:00 UTC (see
+    /// `Body::until`).
+    pub until: Option<Timestamp>,
+    /// The junk row's reason line, "Gmail: SPF pass".
+    pub junk_why: Option<String>,
+    /// A trustworthy one-click unsubscribe is stored for it.
+    pub can_unsubscribe: bool,
 }
 
 impl MessageRow {
@@ -110,6 +123,9 @@ fn fingerprint(lists: [&[MessageRow]; 2], counts: [u64; 2]) -> u64 {
             eat(r.subject.as_bytes());
             eat(r.preview.as_bytes());
             eat(r.code.as_deref().unwrap_or("").as_bytes());
+            eat(&r.until.unwrap_or(i64::MIN).to_le_bytes());
+            eat(r.junk_why.as_deref().unwrap_or("").as_bytes());
+            eat(&[r.can_unsubscribe as u8]);
         }
     }
     h
@@ -174,11 +190,12 @@ fn is_token_char(c: char) -> bool {
 }
 
 const ROW_COLUMNS: &str = "m.id, m.account_id, m.received_at, m.sender_name, m.sender_email, \
-     m.subject, m.preview, m.seen, m.flagged, m.has_attachments, m.role, m.code";
+     m.subject, m.preview, m.seen, m.flagged, m.has_attachments, m.role, m.code, \
+     m.until, m.junk_why, m.unsubscribe IS NOT NULL";
 
 /// How many columns [`ROW_COLUMNS`] has: columns selected after them start
 /// at this index.
-const ROW_WIDTH: usize = 12;
+const ROW_WIDTH: usize = 15;
 
 fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, Option<i64>)> {
     Ok((
@@ -195,6 +212,9 @@ fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, Option<i64>)> {
             has_attachments: r.get(9)?,
             code: r.get(11)?,
             role: None,
+            until: r.get(12)?,
+            junk_why: r.get(13)?,
+            can_unsubscribe: r.get(14)?,
         },
         r.get(10)?,
     ))
@@ -217,6 +237,8 @@ fn list_filter(kind: ListKind, prefix: &str) -> String {
         ListKind::UnseenJunk => format!("{p}role = {} AND {p}seen = 0", RoleRank::JUNK),
         // Trash and Junk rank below everything else.
         ListKind::Flagged => format!("{p}flagged = 1 AND ({p}role IS NULL OR {p}role > {})", RoleRank::JUNK),
+        // Inbox ranks right after Junk: "after the inbox" leaves out all three.
+        ListKind::Board => format!("{p}flagged = 1 AND ({p}role IS NULL OR {p}role > {})", RoleRank::INBOX),
     }
 }
 
@@ -227,7 +249,7 @@ fn list_filter(kind: ListKind, prefix: &str) -> String {
 fn list_index(kind: ListKind) -> &'static str {
     match kind {
         ListKind::UnseenJunk => "INDEXED BY messages_junk_unseen",
-        ListKind::Inbox | ListKind::Junk | ListKind::Flagged => "",
+        ListKind::Inbox | ListKind::Junk | ListKind::Flagged | ListKind::Board => "",
     }
 }
 
@@ -372,7 +394,8 @@ impl Store {
                  d.from_addrs, d.to_addrs, d.cc_addrs, d.reply_to_addrs, d.delivered_to,
                  d.list_unsubscribe, d.list_unsubscribe_post, d.authentication_results,
                  d.spam_report, d.body_text, CASE WHEN ?2 THEN d.html END, d.links,
-                 CASE WHEN ?2 THEN d.text_plain END, d.html IS NOT NULL, d.needs_original, m.preview, m.code
+                 CASE WHEN ?2 THEN d.text_plain END, d.html IS NOT NULL, d.needs_original, m.preview, m.code,
+                 m.until, m.junk_why, m.unsubscribe, d.spam_score, d.dkim_signatures
                  FROM messages m JOIN message_details d ON d.message_id = m.id WHERE m.id = ?1",
             )?
             .query_row(params![id.0, originals], |r| {
@@ -417,6 +440,13 @@ impl Store {
                         r.get::<_, String>(28)?,
                         r.get::<_, Option<String>>(29)?,
                     ),
+                    (
+                        r.get::<_, Option<i64>>(30)?,
+                        r.get::<_, Option<String>>(31)?,
+                        r.get::<_, Option<String>>(32)?,
+                        r.get::<_, Option<String>>(33)?,
+                        r.get::<_, String>(34)?,
+                    ),
                 ))
             })
             .optional()?;
@@ -426,6 +456,7 @@ impl Store {
             (from, to, cc, reply_to, delivered_to),
             (list_unsubscribe, list_unsubscribe_post, authentication_results, spam_report, text, html, links, text_plain),
             (has_original_html, needs_original, preview, code),
+            (until, junk_why, unsubscribe, spam_score, dkim_signatures),
         )) = row
         else {
             return Ok(None);
@@ -501,6 +532,11 @@ impl Store {
             list_unsubscribe_post,
             authentication_results,
             spam_report,
+            spam_score,
+            dkim_signatures: sync::parse_strings(&dkim_signatures)?,
+            until,
+            junk_why,
+            unsubscribe,
         }))
     }
 
@@ -585,6 +621,186 @@ impl Store {
             })
         })
         .collect()
+    }
+}
+
+/// What narrows a search besides the typed words.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct SearchOptions {
+    /// Erased mail (Trash) is left out unless this is set.
+    pub include_trash: bool,
+    /// Only mail from this sender address (compared without case).
+    pub sender: Option<String>,
+}
+
+/// One sender among a search's matches, for the "Only from" chips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SenderCount {
+    /// The display name of the sender's newest matching message, if any.
+    pub name: Option<String>,
+    /// The address, as stored (the chip filters by it).
+    pub email: String,
+    /// How many matches are from it, across all of them (not one page).
+    pub messages: u64,
+}
+
+/// A highlighted range of a text: the UTF-8 bytes `start..end`, always on
+/// character boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Mark {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// The line a search result shows under its subject.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HitLine {
+    pub id: MessageId,
+    /// The first line of the readable text that matches a typed word, or
+    /// the first line when none does (whitespace collapsed, at most 200
+    /// characters, cut around the first match).
+    pub line: String,
+    /// Where the typed words match in `line`.
+    pub marks: Vec<Mark>,
+}
+
+/// The board, as it shows: pins with a date still to come, soonest first,
+/// then the others, newest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoardRows {
+    /// "Until a date · comes down by itself": `until` is today or later
+    /// (`until + DAY > now`), soonest first, ties newest first.
+    pub dated: Vec<MessageRow>,
+    /// "Until you take it down": no `until`, or one already past when it
+    /// was pinned (expiry only takes down pins whose day ends while they
+    /// are on the board; see `Store::take_down_expired`). Newest first.
+    pub undated: Vec<MessageRow>,
+}
+
+/// Where the typed words of `query` match in `text`, by the index's own
+/// rules: each word matches the start of a word (`pen` in `penstore`, not
+/// in `opens`), case and Latin diacritics folded, the apostrophes the
+/// tokenizer separates on treated alike. For subjects, senders and file
+/// names, which the window highlights.
+pub fn marks(text: &str, query: &str) -> Vec<Mark> {
+    // CONTRACT STUB (store)
+    let _ = (text, query);
+    Vec::new()
+}
+
+impl Store {
+    /// The board (see [`BoardRows`]), each part up to `limit` rows, from
+    /// one snapshot. `now` decides which dates are still to come.
+    pub fn board(&self, now: Timestamp, limit: usize) -> Result<BoardRows> {
+        // CONTRACT STUB (store)
+        let _ = (now, limit);
+        Ok(BoardRows::default())
+    }
+
+    /// [`Store::search`] narrowed by `options`: Trash left out unless
+    /// asked for, only one sender when given. Same order and paging.
+    pub fn search_with(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+        limit: usize,
+        before: Option<ListPosition>,
+    ) -> Result<Vec<MessageRow>> {
+        // CONTRACT STUB (store): filters one page of `search` after the
+        // fact, so a page can come back short. Do it in SQL.
+        let rows = self.search(query, limit, before)?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| options.include_trash || r.role != Some(Role::Trash))
+            .filter(|r| {
+                options.sender.as_deref().is_none_or(|s| {
+                    r.sender_email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(s))
+                })
+            })
+            .collect())
+    }
+
+    /// [`Store::search_files`] narrowed by `options` (files of erased mail
+    /// left out unless asked for; one sender).
+    pub fn search_files_with(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+        limit: usize,
+        before: Option<ListPosition>,
+    ) -> Result<Vec<AttachmentRow>> {
+        // CONTRACT STUB (store): filters one page after the fact.
+        let rows = self.search_files(query, limit, before)?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| options.include_trash || r.message.role != Some(Role::Trash))
+            .filter(|r| {
+                options.sender.as_deref().is_none_or(|s| {
+                    r.message.sender_email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(s))
+                })
+            })
+            .collect())
+    }
+
+    /// The `n` senders with the most matches of `query` under `options`
+    /// (its `sender` ignored), most first, ties by the newest match. Counts
+    /// every match, not one page.
+    pub fn search_senders(&self, query: &str, options: &SearchOptions, n: usize) -> Result<Vec<SenderCount>> {
+        // CONTRACT STUB (store)
+        let _ = (query, options, n);
+        Ok(Vec::new())
+    }
+
+    /// The hit line of each of `ids` for `query` (see [`HitLine`]), in the
+    /// order of `ids`; unknown ids are left out.
+    pub fn hit_lines(&self, ids: &[MessageId], query: &str) -> Result<Vec<HitLine>> {
+        // CONTRACT STUB (store)
+        let _ = (ids, query);
+        Ok(Vec::new())
+    }
+
+    /// One attachment with its message's row, or `None` when it is not
+    /// stored (any more): what a file fetch needs to know (the account,
+    /// the reference to download, the name to save it under).
+    pub fn attachment(&self, id: AttachmentId) -> Result<Option<AttachmentRow>> {
+        let sql = format!(
+            "SELECT {ROW_COLUMNS}, a.id, a.name, a.mime_type, a.size, a.remote_ref
+             FROM attachments a JOIN messages m ON m.id = a.message_id WHERE a.id = ?1"
+        );
+        let row = self
+            .conn
+            .prepare_cached(&sql)?
+            .query_row([id.0], |r| {
+                Ok((
+                    message_row(r)?,
+                    r.get::<_, Option<String>>(ROW_WIDTH + 1)?,
+                    r.get::<_, String>(ROW_WIDTH + 2)?,
+                    r.get::<_, i64>(ROW_WIDTH + 3)?,
+                    r.get::<_, String>(ROW_WIDTH + 4)?,
+                ))
+            })
+            .optional()?;
+        row.map(|(row, name, mime_type, size, remote_ref)| {
+            Ok(AttachmentRow {
+                id,
+                message: finish(row)?,
+                name,
+                mime_type,
+                size: size.max(0) as u64,
+                remote_ref,
+            })
+        })
+        .transpose()
+    }
+
+    /// Addresses mail was delivered to (`delivered_to`) at any of
+    /// `domains` (compared without case), with how many messages each,
+    /// most first, at most `limit`: the owner's per-site aliases, for the
+    /// From picker.
+    pub fn arrival_addresses(&self, domains: &[String], limit: usize) -> Result<Vec<(String, u64)>> {
+        // CONTRACT STUB (store)
+        let _ = (domains, limit);
+        Ok(Vec::new())
     }
 }
 

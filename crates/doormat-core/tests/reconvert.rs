@@ -53,6 +53,7 @@ fn reconvert_rewrites_text_preview_links_and_search_and_keeps_everything_else() 
                 text_plain: None,
                 needs_original: false,
                 code: None,
+                ..Body::default()
             },
         )
         .unwrap()
@@ -136,6 +137,7 @@ fn reconvert_all_rewrites_unchanged_text_and_repairs_the_index() {
                 text_plain: None,
                 needs_original: current.needs_original,
                 code: None,
+                ..Body::default()
             },
         )
         .unwrap()

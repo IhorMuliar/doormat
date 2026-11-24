@@ -476,6 +476,7 @@ fn links_preview_and_originals_round_trip() {
                 text_plain: Some("Track here: https://t.example/1"),
                 needs_original: true,
                 code: Some("482913"),
+                ..Body::default()
             },
         )
         .unwrap();

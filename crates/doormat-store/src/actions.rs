@@ -242,6 +242,37 @@ impl Store {
         Ok(ops)
     }
 
+    /// Applies every one of `actions`, in order, to every message in
+    /// `messages`, in one transaction: all of them, or (on any error) none.
+    /// What a pin is made of (`SetFlagged(true)` and `Dismiss`), so the
+    /// board never shows a pin still on the mat.
+    pub fn apply_action_list(&mut self, messages: &[MessageId], actions: &[Action]) -> Result<Vec<OperationId>> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let started = std::time::Instant::now();
+        let mut ops = Vec::with_capacity(messages.len() * actions.len());
+        for m in messages {
+            for a in actions {
+                ops.push(apply_one(&tx, *m, a)?);
+            }
+        }
+        tx.commit()?;
+        crate::note_write(&self.longest_write, started);
+        Ok(ops)
+    }
+
+    /// Takes down the pins whose day is over: every board message with an
+    /// `until` whose day ended after the last call and at or before `now`
+    /// (`until + DAY` in that range) is unflagged, as a queued
+    /// `SetFlagged(false)`, and stays where it is (put away, searchable).
+    /// The time of the call is kept in the settings, so a pin whose day was
+    /// already over when it was pinned is never taken down by itself, and
+    /// the first call ever takes nothing down. Returns how many.
+    pub fn take_down_expired(&mut self, now: Timestamp) -> Result<usize> {
+        // CONTRACT STUB (store)
+        let _ = now;
+        Ok(0)
+    }
+
     /// Puts the message away (as [`apply_action`](Store::apply_action)
     /// would) only if it is in the inbox right now, deciding and writing
     /// in one transaction, so a move made meanwhile (by a sync or another

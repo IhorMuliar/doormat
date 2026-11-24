@@ -76,7 +76,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use doormat_model::{Backend, BackendError, FetchedMessage, Link, RemoteId, Timestamp};
+use doormat_model::{AccountKind, Backend, BackendError, FetchedMessage, Link, RemoteId, Timestamp};
 use doormat_store::{AccountId, Body, PendingOperation, Store, StoreError, SyncBatch};
 
 /// How a sync behaves. [`SyncOptions::default`] is what the app uses.
@@ -243,18 +243,25 @@ struct Prepared {
     preview: String,
     links: Vec<Link>,
     needs_original: bool,
-    code: Option<String>,
+    found: crate::reconvert::Found,
 }
 
 impl Prepared {
-    fn new(mut message: FetchedMessage, keep_originals: bool) -> Self {
+    /// `kind`: the account's, which decides how its junk headers read.
+    fn new(mut message: FetchedMessage, keep_originals: bool, kind: AccountKind) -> Self {
         let r = crate::reconvert::current(message.text_plain.as_deref(), message.html.as_deref());
         if !keep_originals {
             message.html = None;
             message.text_plain = None;
         }
+        let found = crate::reconvert::found(
+            &message.subject,
+            &r.text,
+            message.received_at,
+            &crate::reconvert::JunkHeaders::of(&message, kind),
+        );
         Prepared {
-            code: crate::reconvert::code(&message.subject, &r.text),
+            found,
             message,
             needs_original: r.needs_original,
             links: r.links,
@@ -271,7 +278,10 @@ impl Prepared {
             html: self.message.html.as_deref(),
             text_plain: self.message.text_plain.as_deref(),
             needs_original: self.needs_original,
-            code: self.code.as_deref(),
+            code: self.found.code.as_deref(),
+            until: self.found.until,
+            junk_why: self.found.junk_why.as_deref(),
+            unsubscribe: self.found.unsubscribe.as_deref(),
         }
     }
 }
@@ -819,18 +829,23 @@ impl<'a, B: Backend> AccountSync<'a, B> {
     /// `failed`. Any other error ends the fetch.
     async fn fetch(&self, ids: &[RemoteId]) -> SyncResult<Fetched> {
         let keep = self.store.keep_original_bodies()?;
+        let kind = self
+            .store
+            .account(self.account)?
+            .map(|a| a.kind)
+            .ok_or(StoreError::UnknownAccount(self.account))?;
         let mut out = Fetched::default();
         for chunk in ids.chunks(self.options.fetch_batch.max(1)) {
             match self.backend.fetch(chunk).await {
                 Ok(messages) => out
                     .ok
-                    .extend(messages.into_iter().map(|m| Prepared::new(m, keep))),
+                    .extend(messages.into_iter().map(|m| Prepared::new(m, keep, kind))),
                 Err(BackendError::Protocol(_)) if chunk.len() > 1 => {
                     for id in chunk {
                         match self.backend.fetch(std::slice::from_ref(id)).await {
                             Ok(messages) => out
                                 .ok
-                                .extend(messages.into_iter().map(|m| Prepared::new(m, keep))),
+                                .extend(messages.into_iter().map(|m| Prepared::new(m, keep, kind))),
                             Err(BackendError::Protocol(e)) => out.failed.push((id.clone(), e)),
                             Err(e) => return Err(e.into()),
                         }

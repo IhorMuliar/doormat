@@ -37,6 +37,7 @@
 
 mod actions;
 mod changes;
+mod outbox;
 mod query;
 mod schema;
 mod sync;
@@ -51,7 +52,11 @@ use doormat_model::{AccountKind, Address, AttachmentMeta, Cursor, Link, RemoteId
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 pub use actions::PendingOperation;
-pub use query::{AttachmentRow, CatchUp, ListKind, MessageRow, RoleCount, fts_query};
+pub use outbox::{OutboxEntry, OutboxId, OutboxKind, OutboxOutcome, OutboxState};
+pub use query::{
+    AttachmentRow, BoardRows, CatchUp, HitLine, ListKind, Mark, MessageRow, RoleCount, SearchOptions, SenderCount,
+    fts_query, marks,
+};
 pub use sync::{Body, SyncBatch, Upserted};
 
 /// What can go wrong in the store.
@@ -81,6 +86,9 @@ pub enum StoreError {
     /// file produces this.
     #[error("corrupt store: {0}")]
     Corrupt(String),
+    /// This call is not written yet (a stub of the contract step).
+    #[error("not built yet: {0}")]
+    NotBuilt(&'static str),
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -139,24 +147,58 @@ pub struct ListPosition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct OperationId(pub i64);
 
+/// The stored headers that decide a message's junk reason and
+/// unsubscribe link, with what they are read against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredHeaders {
+    /// The kind of the account the message is in (who filtered it).
+    pub kind: AccountKind,
+    /// The first `From` address.
+    pub sender_email: Option<String>,
+    pub list_unsubscribe: Option<String>,
+    pub list_unsubscribe_post: Option<String>,
+    pub authentication_results: Option<String>,
+    pub spam_report: Option<String>,
+    pub spam_score: Option<String>,
+    pub dkim_signatures: Vec<String>,
+}
+
 /// A message's stored original bodies (see [`Store::originals_after`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredOriginals {
     pub id: MessageId,
     /// The subject, which a one-time code may be in.
     pub subject: String,
+    /// When it was received: an until date is never before that day.
+    pub received_at: Timestamp,
     pub text_plain: Option<String>,
     pub html: Option<String>,
+    pub headers: StoredHeaders,
 }
 
-/// A message's stored readable text and code (see
+/// A message's stored readable text and what was found in it (see
 /// [`Store::texts_without_originals_after`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredText {
     pub id: MessageId,
     pub subject: String,
+    pub received_at: Timestamp,
     pub text: String,
     pub code: Option<String>,
+    pub until: Option<Timestamp>,
+    pub junk_why: Option<String>,
+    pub unsubscribe: Option<String>,
+    pub headers: StoredHeaders,
+}
+
+/// What [`Store::set_extras`] writes: what the converter finds in a
+/// message besides its text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Extras<'a> {
+    pub code: Option<&'a str>,
+    pub until: Option<Timestamp>,
+    pub junk_why: Option<&'a str>,
+    pub unsubscribe: Option<&'a str>,
 }
 
 /// One account as the store knows it.
@@ -231,6 +273,14 @@ pub struct Message {
     pub list_unsubscribe_post: Option<String>,
     pub authentication_results: Option<String>,
     pub spam_report: Option<String>,
+    pub spam_score: Option<String>,
+    pub dkim_signatures: Vec<String>,
+    /// The day it is good until, as that date at 00:00 UTC.
+    pub until: Option<Timestamp>,
+    /// The junk row's reason line.
+    pub junk_why: Option<String>,
+    /// The trustworthy one-click unsubscribe URL, if there is one.
+    pub unsubscribe: Option<String>,
 }
 
 /// The local store. One SQLite connection; see the crate docs.
@@ -599,42 +649,86 @@ impl Store {
     /// HTML or plain part, at most `limit`: what [`Store::rewrite_texts`]
     /// can rebuild without the network.
     pub fn originals_after(&self, after: Option<MessageId>, limit: usize) -> Result<Vec<StoredOriginals>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT d.message_id, m.subject, d.text_plain, d.html
-             FROM message_details d JOIN messages m ON m.id = d.message_id
+        let sql = format!(
+            "SELECT d.message_id, m.subject, m.received_at, d.text_plain, d.html, {HEADER_COLUMNS}
+             FROM message_details d JOIN messages m ON m.id = d.message_id JOIN accounts a ON a.id = m.account_id
              WHERE d.message_id > ?1 AND (d.html IS NOT NULL OR d.text_plain IS NOT NULL)
-             ORDER BY d.message_id LIMIT ?2",
-        )?;
+             ORDER BY d.message_id LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params![after.map_or(0, |m| m.0), limit as i64], |r| {
-            Ok(StoredOriginals {
-                id: MessageId(r.get(0)?),
-                subject: r.get(1)?,
-                text_plain: r.get(2)?,
-                html: r.get(3)?,
-            })
+            Ok((MessageId(r.get(0)?), r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, raw_headers(r, 5)?))
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        rows.map(|row| {
+            let (id, subject, received_at, text_plain, html, raw) = row?;
+            Ok(StoredOriginals {
+                id,
+                subject,
+                received_at,
+                text_plain,
+                html,
+                headers: stored_headers(raw)?,
+            })
+        })
+        .collect()
     }
 
     /// Messages after `after` (in id order) with no stored original, at
     /// most `limit`: their text cannot be rebuilt, but their code can be
     /// found again in it.
     pub fn texts_without_originals_after(&self, after: Option<MessageId>, limit: usize) -> Result<Vec<StoredText>> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT d.message_id, m.subject, d.body_text, m.code
-             FROM message_details d JOIN messages m ON m.id = d.message_id
+        let sql = format!(
+            "SELECT d.message_id, m.subject, m.received_at, d.body_text, m.code, m.until, m.junk_why, m.unsubscribe,
+                    {HEADER_COLUMNS}
+             FROM message_details d JOIN messages m ON m.id = d.message_id JOIN accounts a ON a.id = m.account_id
              WHERE d.message_id > ?1 AND d.html IS NULL AND d.text_plain IS NULL
-             ORDER BY d.message_id LIMIT ?2",
-        )?;
+             ORDER BY d.message_id LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params![after.map_or(0, |m| m.0), limit as i64], |r| {
-            Ok(StoredText {
-                id: MessageId(r.get(0)?),
-                subject: r.get(1)?,
-                text: r.get(2)?,
-                code: r.get(3)?,
-            })
+            Ok((
+                (MessageId(r.get(0)?), r.get(1)?, r.get(2)?, r.get(3)?),
+                (r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?),
+                raw_headers(r, 8)?,
+            ))
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        rows.map(|row| {
+            let ((id, subject, received_at, text), (code, until, junk_why, unsubscribe), raw) = row?;
+            Ok(StoredText {
+                id,
+                subject,
+                received_at,
+                text,
+                code,
+                until,
+                junk_why,
+                unsubscribe,
+                headers: stored_headers(raw)?,
+            })
+        })
+        .collect()
+    }
+
+    /// Sets what the converter found in each message besides its text
+    /// (code, until date, junk reason, unsubscribe link), in one
+    /// transaction; returns how many changed. Unknown ids are skipped. For
+    /// messages whose text cannot be rebuilt (no stored original).
+    pub fn set_extras(&mut self, rows: &[(MessageId, Extras<'_>)]) -> Result<usize> {
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let started = Instant::now();
+        let mut changed = 0;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE messages SET code = ?2, until = ?3, junk_why = ?4, unsubscribe = ?5
+                 WHERE id = ?1 AND (code IS NOT ?2 OR until IS NOT ?3 OR junk_why IS NOT ?4 OR unsubscribe IS NOT ?5)",
+            )?;
+            for (id, e) in rows {
+                changed += stmt.execute(params![id.0, e.code, e.until, e.junk_why, e.unsubscribe])?;
+            }
+        }
+        tx.commit()?;
+        note_write(&self.longest_write, started);
+        Ok(changed)
     }
 
     /// Sets the code of each message, in one transaction; returns how many
@@ -816,6 +910,50 @@ impl Store {
             .optional()?
             .map(MessageId))
     }
+}
+
+/// The columns [`raw_headers`] reads, from `messages m`, `message_details
+/// d` and `accounts a`.
+const HEADER_COLUMNS: &str = "a.kind, m.sender_email, d.list_unsubscribe, d.list_unsubscribe_post, \
+     d.authentication_results, d.spam_report, d.spam_score, d.dkim_signatures";
+
+type RawHeaders = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
+fn raw_headers(r: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<RawHeaders> {
+    Ok((
+        r.get(at)?,
+        r.get(at + 1)?,
+        r.get(at + 2)?,
+        r.get(at + 3)?,
+        r.get(at + 4)?,
+        r.get(at + 5)?,
+        r.get(at + 6)?,
+        r.get(at + 7)?,
+    ))
+}
+
+fn stored_headers(raw: RawHeaders) -> Result<StoredHeaders> {
+    let (kind, sender_email, list_unsubscribe, list_unsubscribe_post, authentication_results, spam_report, spam_score, dkim) =
+        raw;
+    Ok(StoredHeaders {
+        kind: AccountKind::parse(&kind).ok_or_else(|| StoreError::Corrupt(format!("account kind {kind:?}")))?,
+        sender_email,
+        list_unsubscribe,
+        list_unsubscribe_post,
+        authentication_results,
+        spam_report,
+        spam_score,
+        dkim_signatures: sync::parse_strings(&dkim)?,
+    })
 }
 
 /// Gives the store its identity (see [`Store::store_id`]) if it has none.

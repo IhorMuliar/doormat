@@ -1,6 +1,6 @@
 //! Writing what a sync brings: mailboxes, message upserts and removals.
 
-use doormat_model::{Address, Cursor, FetchedMessage, Link, Mailbox, Role};
+use doormat_model::{Address, Cursor, FetchedMessage, Link, Mailbox, Role, Timestamp};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::{AccountId, MessageId, Result, RoleRank, StoreError, actions};
@@ -28,6 +28,15 @@ pub struct Body<'a> {
     pub needs_original: bool,
     /// The one-time code found in the subject and text, shown on the row.
     pub code: Option<&'a str>,
+    /// The day the message is good until (`doormat_text::find_until`), as
+    /// that date at 00:00 UTC: a pin with one comes down by itself after it.
+    pub until: Option<Timestamp>,
+    /// The junk row's reason line, "Gmail: SPF pass"
+    /// (`doormat_text::junk::Reasons::row_line`).
+    pub junk_why: Option<&'a str>,
+    /// The trustworthy one-click unsubscribe URL
+    /// (`doormat_text::junk::unsubscribe`).
+    pub unsubscribe: Option<&'a str>,
 }
 
 impl<'a> Body<'a> {
@@ -323,7 +332,8 @@ fn upsert(tx: &Transaction<'_>, account: AccountId, m: &FetchedMessage, body: &B
         Some((id, old_hash)) => {
             tx.prepare_cached(
                 "UPDATE messages SET received_at = ?2, seen = ?3, flagged = ?4, has_attachments = ?5,
-                 sender_name = ?6, sender_email = ?7, subject = ?8, preview = ?9, fts_hash = ?10, code = ?11
+                 sender_name = ?6, sender_email = ?7, subject = ?8, preview = ?9, fts_hash = ?10, code = ?11,
+                 until = ?12, junk_why = ?13, unsubscribe = ?14
                  WHERE id = ?1",
             )?
             .execute(params![
@@ -337,15 +347,19 @@ fn upsert(tx: &Transaction<'_>, account: AccountId, m: &FetchedMessage, body: &B
                 m.subject,
                 preview,
                 hash,
-                body.code
+                body.code,
+                body.until,
+                body.junk_why,
+                body.unsubscribe
             ])?;
             (id, old_hash != hash)
         }
         None => {
             tx.prepare_cached(
                 "INSERT INTO messages (account_id, remote_id, received_at, seen, flagged,
-                 has_attachments, sender_name, sender_email, subject, preview, fts_hash, code)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 has_attachments, sender_name, sender_email, subject, preview, fts_hash, code,
+                 until, junk_why, unsubscribe)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?
             .execute(params![
                 account.0,
@@ -359,7 +373,10 @@ fn upsert(tx: &Transaction<'_>, account: AccountId, m: &FetchedMessage, body: &B
                 m.subject,
                 preview,
                 hash,
-                body.code
+                body.code,
+                body.until,
+                body.junk_why,
+                body.unsubscribe
             ])?;
             (tx.last_insert_rowid(), true)
         }
@@ -369,8 +386,9 @@ fn upsert(tx: &Transaction<'_>, account: AccountId, m: &FetchedMessage, body: &B
         "INSERT OR REPLACE INTO message_details (message_id, thread_id, sent_at, size,
          message_id_header, in_reply_to, refs, from_addrs, to_addrs, cc_addrs, reply_to_addrs,
          delivered_to, list_unsubscribe, list_unsubscribe_post, authentication_results,
-         spam_report, body_text, html, links, text_plain, needs_original)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+         spam_report, body_text, html, links, text_plain, needs_original, spam_score, dkim_signatures)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+                 ?22, ?23)",
     )?
     .execute(params![
         id,
@@ -394,6 +412,8 @@ fn upsert(tx: &Transaction<'_>, account: AccountId, m: &FetchedMessage, body: &B
         json_links(body.links),
         body.text_plain,
         body.needs_original,
+        m.spam_score,
+        json_strings(&m.dkim_signatures),
     ])?;
 
     // Membership: exactly the server's list, then queued actions on top.
@@ -529,38 +549,46 @@ pub(crate) fn mailbox_with_role(conn: &Connection, account: AccountId, role: Rol
         .ok_or(StoreError::MissingMailbox { account, role })
 }
 
-/// Replaces a stored message's readable text, preview, links, code and
-/// `needs_original` verdict (the rest of `body` is ignored) and rewrites its rows in both full-text indexes,
+/// Replaces a stored message's readable text, preview, links, code,
+/// `needs_original` verdict, until date, junk reason and unsubscribe link
+/// (the rest of `body` is ignored) and rewrites its rows in both full-text indexes,
 /// leaving its id, mailboxes, markers, attachments and queued actions
 /// alone. Returns whether it rewrote anything: only if something changed,
 /// unless `always`, which rewrites the stored text and both index rows
 /// regardless (a repair for a damaged index).
 pub(crate) fn rewrite_text(tx: &Transaction<'_>, id: MessageId, body: &Body<'_>, always: bool) -> Result<bool> {
     type Row = (String, i64, String, String, String, String, String, String, Option<String>, bool, Option<String>);
-    let row: Option<Row> = tx
+    type Extra = (Option<Timestamp>, Option<String>, Option<String>);
+    let row: Option<(Row, Extra)> = tx
         .prepare_cached(
             "SELECT m.subject, m.fts_hash, m.preview, d.body_text, d.links,
-                    d.from_addrs, d.to_addrs, d.cc_addrs, d.delivered_to, d.needs_original, m.code
+                    d.from_addrs, d.to_addrs, d.cc_addrs, d.delivered_to, d.needs_original, m.code,
+                    m.until, m.junk_why, m.unsubscribe
              FROM messages m JOIN message_details d ON d.message_id = m.id WHERE m.id = ?1",
         )?
         .query_row([id.0], |r| {
             Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-                r.get(9)?,
-                r.get(10)?,
+                (
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ),
+                (r.get(11)?, r.get(12)?, r.get(13)?),
             ))
         })
         .optional()?;
-    let Some((subject, old_hash, old_preview, old_text, old_links, from, to, cc, delivered_to, old_needs, old_code)) =
-        row
+    let Some((
+        (subject, old_hash, old_preview, old_text, old_links, from, to, cc, delivered_to, old_needs, old_code),
+        (old_until, old_why, old_unsubscribe),
+    )) = row
     else {
         return Ok(false);
     };
@@ -572,6 +600,9 @@ pub(crate) fn rewrite_text(tx: &Transaction<'_>, id: MessageId, body: &Body<'_>,
         && old_links == links
         && old_needs == body.needs_original
         && old_code.as_deref() == body.code
+        && old_until == body.until
+        && old_why.as_deref() == body.junk_why
+        && old_unsubscribe.as_deref() == body.unsubscribe
     {
         return Ok(false);
     }
@@ -586,8 +617,11 @@ pub(crate) fn rewrite_text(tx: &Transaction<'_>, id: MessageId, body: &Body<'_>,
 
     tx.prepare_cached("UPDATE message_details SET body_text = ?2, links = ?3, needs_original = ?4 WHERE message_id = ?1")?
         .execute(params![id.0, body.text, links, body.needs_original])?;
-    tx.prepare_cached("UPDATE messages SET preview = ?2, fts_hash = ?3, code = ?4 WHERE id = ?1")?
-        .execute(params![id.0, preview, hash, body.code])?;
+    tx.prepare_cached(
+        "UPDATE messages SET preview = ?2, fts_hash = ?3, code = ?4, until = ?5, junk_why = ?6, unsubscribe = ?7
+         WHERE id = ?1",
+    )?
+    .execute(params![id.0, preview, hash, body.code, body.until, body.junk_why, body.unsubscribe])?;
     if always || hash != old_hash {
         tx.prepare_cached("DELETE FROM message_fts WHERE rowid = ?1")?.execute([id.0])?;
         tx.prepare_cached(
