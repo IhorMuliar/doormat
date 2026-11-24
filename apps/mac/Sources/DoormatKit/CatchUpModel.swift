@@ -146,6 +146,8 @@ public final class CatchUpModel {
     @ObservationIgnored private var heldUntil: TimeInterval = 0
     /// A selection a reload chose that the list has not shown yet.
     @ObservationIgnored private var selectionAwaitingDisplay: Int64?
+    /// A message `show` was asked for before a read listed it.
+    @ObservationIgnored private var pendingShow: Int64?
     /// Bumped when the core says letters may have changed; a letter read
     /// under an older epoch is not cached.
     @ObservationIgnored private var letterEpoch = 0
@@ -208,6 +210,7 @@ public final class CatchUpModel {
         if let id = openID { loadLetter(id) }
         if let id = selectedID, id != openID { loadLetter(id) }
         reload()
+        feed.changed()
     }
 
     public func row(id: Int64) -> MailRow? {
@@ -372,6 +375,31 @@ public final class CatchUpModel {
         select(row.id)
         statusChanged()
         mailChanged()
+    }
+
+    /// Selects and opens a message in the list, as a click would: a search
+    /// result on the mat or in Junk. When it is not listed yet (a seen junk
+    /// message just brought back with `showsAllJunk`, a list still being
+    /// read) it is shown as soon as a read lists it. False when there is a
+    /// single letter on screen.
+    @discardableResult
+    public func show(_ id: Int64) -> Bool {
+        guard single == nil else { return false }
+        if row(id: id) != nil {
+            pendingShow = nil
+            reveal(id)
+        } else {
+            pendingShow = id
+            reload()
+        }
+        return true
+    }
+
+    /// Ends the letter a notification opened as its own actions do (the
+    /// panel hides): another part acted on it (pinned it, replied to it).
+    public func finishSingleLetter() {
+        guard single != nil else { return }
+        finishSingle()
     }
 
     /// Shows a toast as the list's own actions do (a part with no toaster
@@ -905,6 +933,11 @@ public final class CatchUpModel {
         if newCounts != counts {
             counts = newCounts
             statusChanged()
+        }
+        if let id = pendingShow, index(of: id) != nil, single == nil {
+            pendingShow = nil
+            reveal(id)
+            releaseHold()
         }
         checkSingleStillWaiting()
         mailChanged()

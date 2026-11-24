@@ -7,8 +7,8 @@ import DoormatKit
 /// Letters are matched by the character they type on a Latin layout, and by
 /// the physical key when the layout types something else (Ukrainian, for
 /// example), so j/k/i/z work without switching the input source.
-/// Shortcuts with ⌃ or ⌥, and ⌘ ones other than ⌘Z and ⌘Enter, are left to
-/// the menu and the text system.
+/// Shortcuts with ⌃ or ⌥, and ⌘ ones other than ⌘Z, ⌘Enter, ⌘S and ⌘O,
+/// are left to the menu and the text system.
 ///
 /// While a text field has focus, as in the prototype, only a few keys are
 /// commands and everything else is typing: in the search field Esc, ↑, ↓,
@@ -40,6 +40,8 @@ enum KeyRouter {
             let onlyCommand = mods.subtracting([.shift, .capsLock, .numericPad, .function]) == .command
             guard onlyCommand else { return nil }
             if isReturn { return .send }
+            if focus != .compose, letter(of: event) == "s" { return .save }
+            if focus != .compose, letter(of: event) == "o" { return .openMessage }
             return focus == .none && letter(of: event) == "z" ? .takeBack : nil
         }
         if mods.contains(.control) || mods.contains(.option) { return nil }
@@ -100,6 +102,8 @@ enum KeyRouter {
         case kVK_ANSI_P: return "p"
         case kVK_ANSI_U: return "u"
         case kVK_ANSI_M: return "m"
+        case kVK_ANSI_S: return "s"
+        case kVK_ANSI_O: return "o"
         default: return nil
         }
     }

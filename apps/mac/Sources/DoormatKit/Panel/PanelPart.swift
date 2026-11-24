@@ -23,6 +23,10 @@ public enum PanelCommand: Equatable, Sendable {
     case send
     /// The Files switch beside the search field.
     case toggleFiles
+    /// ⌘S: save the selected file (Files results).
+    case save
+    /// ⌘O: open the letter a file came with (Files results).
+    case openMessage
 }
 
 /// One button of the action bar.

@@ -240,7 +240,7 @@ public final class PanelModel {
         case .takeBack: .takeBack
         case .escape: .escape
         case .copyCode: .copyCode
-        case .tab, .search, .write, .reply, .pin, .unsubscribe, .backOnMat, .send, .toggleFiles: nil
+        case .tab, .search, .write, .reply, .pin, .unsubscribe, .backOnMat, .send, .toggleFiles, .save, .openMessage: nil
         }
     }
 }

@@ -6,10 +6,22 @@ import Foundation
 /// reference to itself.
 @MainActor
 public final class CoreFeed {
+    private var changes: [@MainActor () -> Void] = []
     private var files: [@MainActor (Int64, FileOutcome) -> Void] = []
     private var outgoing: [@MainActor (Int64, OutgoingState) -> Void] = []
 
     public init() {}
+
+    /// Hears every change the core reports (after the list was asked to
+    /// read itself again): the board and the results read theirs too.
+    public func onChange(_ handler: @escaping @MainActor () -> Void) {
+        changes.append(handler)
+    }
+
+    /// The core reported a change (called by the list model, and by tests).
+    public func changed() {
+        for f in changes { f() }
+    }
 
     /// Hears every `fetchFile` result: the attachment id and the outcome.
     public func onFile(_ handler: @escaping @MainActor (Int64, FileOutcome) -> Void) {

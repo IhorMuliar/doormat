@@ -240,3 +240,56 @@ struct SharedTakeBackTests {
         #expect(sent == [id!])
     }
 }
+
+/// The list's hooks that other parts call to show a row or end the
+/// notification's letter.
+@MainActor
+struct ListHookTests {
+    let core = FakeMailCore(sample: .desk, now: Date())
+    let worker = ManualWorker()
+    let list: CatchUpModel
+
+    init() {
+        list = CatchUpModel(core: core, worker: worker, toastDuration: .seconds(3600))
+        list.start()
+        worker.drain()
+        core.settle()
+        worker.drain()
+    }
+
+    @Test func showOpensAListedRowAndWaitsForOneNotListedYet() {
+        #expect(list.show(5))
+        #expect(list.selectedID == 5 && list.openID == 5)
+        worker.drain()
+        // Seen junk comes back with "Junk again" and is then shown.
+        try? core.apply(.setSeen(true), to: [12])
+        list.coreChanged()
+        worker.drain()
+        #expect(list.row(id: 12) == nil)
+        list.showsAllJunk = true
+        #expect(list.show(12))
+        worker.drain()
+        #expect(list.selectedID == 12 && list.openID == 12)
+        #expect(!list.destructiveKeysHeld, "the owner asked for it")
+    }
+
+    @Test func aCoreChangeReachesTheOtherParts() {
+        var heard = 0
+        list.feed.onChange { heard += 1 }
+        list.coreChanged()
+        #expect(heard == 1)
+    }
+
+    @Test func anotherPartCanEndTheNotificationsLetter() {
+        var finished = 0
+        list.onSingleFinished = { finished += 1 }
+        list.finishSingleLetter()
+        #expect(finished == 0, "nothing to end")
+        list.openFromNotification(3, listShowing: false) { _ in }
+        worker.drain()
+        #expect(list.single?.id == 3)
+        #expect(!list.show(4), "not while a letter is alone")
+        list.finishSingleLetter()
+        #expect(list.single == nil && finished == 1)
+    }
+}
