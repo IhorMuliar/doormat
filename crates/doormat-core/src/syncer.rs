@@ -1,13 +1,13 @@
 //! [`Syncer`]: the sync side of the core. Its own SQLite connection, the
 //! network runtime and the backends, owned by whichever thread syncs.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use doormat_gmail::GmailBackend;
@@ -16,13 +16,13 @@ use doormat_model::{
     AccountKind, Action, Backend, BackendError, BackendResult, Changes, Cursor, FetchedMessage, Identity, Mailbox,
     Outgoing, PushStream, RemoteId,
 };
-use doormat_store::{Account, AccountId, Store};
+use doormat_store::{Account, AccountId, AttachmentId, MessageId, OutboxState, Store};
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 
 use crate::api::{
-    AccountInfo, AccountSetup, Arrival, ErrorKind, InstantMail, MessageSummary, OutcomeError, SyncOutcome,
-    VerifyOutcome,
+    AccountInfo, AccountSetup, Arrival, ErrorKind, InstantMail, MessageSummary, OutcomeError, OutgoingState,
+    SyncOutcome, VerifyOutcome,
 };
 use crate::engine::{AccountSync, PassReport, SyncError, SyncOptions};
 use crate::facade::{CoreError, CoreResult, SecretSource};
@@ -475,6 +475,18 @@ pub struct Syncer<C: Connector = MailConnector> {
     /// so no path (the timer, another account's pages, a CLI loop, a
     /// verify) starts a step for the account before then.
     paused: HashMap<AccountId, std::time::Instant>,
+    /// Where the outbox keeps the messages it sends (`<database>.outbox`).
+    outbox_dir: PathBuf,
+    /// The file cache's folder, shared with the [`Local`] this was made
+    /// from (the app may set it after the loop started).
+    cache: Arc<Mutex<PathBuf>>,
+    /// Set by the sync loop when a file is wanted: a pull in progress ends
+    /// after its page (see `AccountSync::with_interrupt`).
+    interrupt: Option<Arc<AtomicBool>>,
+    /// Finished outbox entries already reported (see
+    /// [`finished_outgoing`](Syncer::finished_outgoing)); `None` before the
+    /// first call.
+    reported: Option<HashSet<i64>>,
 }
 
 impl<C: Connector> Drop for Syncer<C> {
@@ -591,7 +603,17 @@ impl<C: Connector> Syncer<C> {
             window: local.window_mark(),
             data_version: None,
             paused: HashMap::new(),
+            outbox_dir: crate::outbox::outbox_root(local.path()),
+            cache: local.cache_handle(),
+            interrupt: None,
+            reported: None,
         }
+    }
+
+    /// Makes every pull end after its page in flight while `flag` is set
+    /// (the sync loop sets it when a file is wanted).
+    pub fn set_interrupt(&mut self, flag: Arc<AtomicBool>) {
+        self.interrupt = Some(flag);
     }
 
     /// Makes every later network wait race `cancel`: once it is cancelled,
@@ -1004,22 +1026,30 @@ impl<C: Connector> Syncer<C> {
         self.run(&held, AccountId(id), |sync| Box::pin(async move { sync.pass().await }))
     }
 
-    /// Sends queued actions now, without pulling, for the accounts that
-    /// have any.
+    /// Sends queued actions, and the outbox entries whose time has come,
+    /// now, without pulling, for the accounts that have any.
     pub fn flush(&mut self) -> CoreResult<Vec<SyncOutcome>> {
         let held = self.lock()?;
+        let now = (self.options.clock)();
         let store = self.store()?;
         let pending: Vec<AccountId> = store.pending_operations()?.into_iter().map(|o| o.account).collect();
         let accounts = store.accounts()?;
+        let mut due: Vec<AccountId> = Vec::new();
+        for a in &accounts {
+            if store.next_outgoing(a.id, now)?.is_some() {
+                due.push(a.id);
+            }
+        }
         let mut out = Vec::new();
         for account in accounts {
-            if !pending.contains(&account.id) {
+            if !pending.contains(&account.id) && !due.contains(&account.id) {
                 continue;
             }
             let result = self.run(&held, account.id, |sync| {
                 Box::pin(async move {
                     let mut report = PassReport::default();
                     sync.push(&mut report).await?;
+                    sync.send_outbox(&mut report).await?;
                     Ok(report)
                 })
             });
@@ -1202,6 +1232,109 @@ impl<C: Connector> Syncer<C> {
         Ok(report)
     }
 
+    /// When the next outbox entry is due (`Queued` or `Sending`, any
+    /// account), or `None` when the outbox is empty.
+    pub fn next_outgoing_time(&mut self) -> CoreResult<Option<doormat_model::Timestamp>> {
+        Ok(self.store()?.next_outgoing_time()?)
+    }
+
+    /// Takes the pins whose day is over off the board (see
+    /// `Store::take_down_expired`), queued for the server like any action.
+    /// Returns how many. No sync lock: a local write.
+    pub fn take_down_expired(&mut self) -> CoreResult<usize> {
+        let now = (self.options.clock)();
+        Ok(self.store()?.take_down_expired(now)?)
+    }
+
+    /// Outbox entries that ended since the last call, with how: sent, or
+    /// given up on with the reason as a sentence. Each is reported once;
+    /// the first call reports none (it only learns what has already ended,
+    /// so a restart never repeats old news) and clears folders no entry
+    /// needs any more. Every ended entry's folder is removed.
+    pub fn finished_outgoing(&mut self) -> CoreResult<Vec<(i64, OutgoingState)>> {
+        let entries = self.store()?.outbox()?;
+        let root = self.outbox_dir.clone();
+        let first = self.reported.is_none();
+        let reported = self.reported.get_or_insert_with(HashSet::new);
+        let mut out = Vec::new();
+        for e in &entries {
+            let state = match e.state {
+                OutboxState::Sent => OutgoingState::Sent,
+                OutboxState::Failed => OutgoingState::Failed(
+                    e.last_error.clone().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "It could not be sent.".into()),
+                ),
+                OutboxState::Cancelled => OutgoingState::Cancelled,
+                OutboxState::Queued | OutboxState::Sending => continue,
+            };
+            if reported.insert(e.id.0) {
+                crate::outbox::remove_folder(&root, &e.payload);
+                if !first && state != OutgoingState::Cancelled {
+                    out.push((e.id.0, state));
+                }
+            }
+        }
+        reported.retain(|id| entries.iter().any(|e| e.id.0 == *id));
+        if first {
+            let live: Vec<String> = entries
+                .iter()
+                .filter(|e| matches!(e.state, OutboxState::Queued | OutboxState::Sending))
+                .filter_map(|e| crate::outbox::folder_of(&e.payload))
+                .collect();
+            crate::outbox::remove_orphans(&root, &live);
+        }
+        Ok(out)
+    }
+
+    /// Downloads attachments into the file cache (see [`crate::files`]),
+    /// each with where it now is or why it could not be had, as a sentence.
+    /// One already cached is not downloaded again. Holds the sync lock.
+    pub fn fetch_files(&mut self, ids: &[i64]) -> CoreResult<Vec<(i64, Result<PathBuf, String>)>> {
+        let held = self.lock()?;
+        let cache = crate::local::lock(&self.cache).clone();
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let r = self.fetch_file(&held, &cache, id);
+            match r {
+                Err(CoreError::Stopped) => return Err(CoreError::Stopped),
+                Err(CoreError::Store(e)) => return Err(CoreError::Store(e)),
+                Err(e) => out.push((id, Err(crate::files::failure_sentence(&e)))),
+                Ok(r) => out.push((id, r)),
+            }
+        }
+        Ok(out)
+    }
+
+    fn fetch_file(&mut self, held: &SyncLock, cache: &Path, id: i64) -> CoreResult<Result<PathBuf, String>> {
+        let store = self.store()?;
+        let Some(row) = store.attachment(AttachmentId(id))? else {
+            return Ok(Err("This file is no longer in the mail.".into()));
+        };
+        let path = crate::files::file_path(cache, id, row.name.as_deref());
+        if path.is_file() {
+            return Ok(Ok(path));
+        }
+        if row.size > crate::files::MAX_FILE {
+            return Ok(Err(format!(
+                "This file is {} MB; files over {} MB are not downloaded.",
+                row.size.div_ceil(1024 * 1024),
+                crate::files::MAX_FILE / (1024 * 1024)
+            )));
+        }
+        let Some(message) = store.message_for_reading(MessageId(row.message.id.0))? else {
+            return Ok(Err("This file is no longer in the mail.".into()));
+        };
+        let (remote, reference) = (message.remote_id.clone(), row.remote_ref.clone());
+        let bytes = self.run(held, message.account, move |sync| {
+            let (remote, reference) = (remote.clone(), reference.clone());
+            Box::pin(async move { sync.download(&remote, &reference, crate::files::MAX_FILE).await })
+        })?;
+        if let Err(e) = crate::files::write_file(&path, &bytes) {
+            return Ok(Err(format!("It was downloaded but could not be saved: {e}.")));
+        }
+        crate::files::prune(cache, &path);
+        Ok(Ok(path))
+    }
+
     /// Runs one engine step for an account: on this side's connection, the
     /// runtime and the account's backend, with the sync lock held (the
     /// `_lock` argument proves it), racing the [`Cancel`] if one is set.
@@ -1231,6 +1364,8 @@ impl<C: Connector> Syncer<C> {
             connector,
             cancel,
             paused,
+            outbox_dir,
+            interrupt,
             ..
         } = self;
         let (Some(store), Some(rt)) = (store.as_mut(), runtime.as_ref()) else {
@@ -1290,7 +1425,10 @@ impl<C: Connector> Syncer<C> {
                     })
                 }
             };
-            let mut sync = AccountSync::new(store, id, &cached.backend, options);
+            let mut sync = AccountSync::new(store, id, &cached.backend, options).with_outbox(outbox_dir);
+            if let Some(flag) = interrupt.as_deref() {
+                sync = sync.with_interrupt(flag);
+            }
             let fut = step(&mut sync);
             let r = match cancel {
                 None => rt.block_on(fut),

@@ -3,8 +3,10 @@
 //!
 //! A pass ([`AccountSync::pass`]) runs four steps in order:
 //!
-//! 1. **Push**: send queued local actions. Done first so the pull that
-//!    follows reads a server that already has them.
+//! 1. **Push**: send queued local actions, then the outbox entries whose
+//!    take-back window is over (see [`AccountSync::send_outbox`]: never a
+//!    message twice). Done first so the pull that follows reads a server
+//!    that already has them, the sent copy in Sent included.
 //! 2. **Mailboxes**: refresh the mailbox list (and with it the roles that
 //!    decide which list a message is in).
 //! 3. **Pull**: follow the change feed from the stored cursor until the
@@ -74,7 +76,12 @@
 //! most for one page's commit.
 
 use std::collections::HashSet;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+mod send;
+pub use send::{OUTBOX_RETRY_MAX, OUTBOX_RETRY_MIN, SendFailure, UNSURE_AFTER, classify_send_error};
 
 use doormat_model::{AccountKind, Backend, BackendError, FetchedMessage, Link, RemoteId, Timestamp};
 use doormat_store::{AccountId, Body, PendingOperation, Store, StoreError, SyncBatch};
@@ -97,6 +104,9 @@ pub struct SyncOptions {
     /// send queued actions before the next pass goes on. A first sync of a
     /// large Gmail mailbox, paced by Google's quota, takes hours.
     pub pull_budget: Duration,
+    /// Where one-click unsubscribes may go. The default is the only one
+    /// the app uses; tests reach a sink on the loopback address.
+    pub unsubscribe: doormat_net::UnsubscribePolicy,
 }
 
 impl Default for SyncOptions {
@@ -107,6 +117,7 @@ impl Default for SyncOptions {
             retry_max: Duration::from_secs(3600),
             clock: system_now,
             pull_budget: Duration::from_secs(60),
+            unsubscribe: doormat_net::UnsubscribePolicy::default(),
         }
     }
 }
@@ -162,6 +173,12 @@ pub struct PassReport {
     /// to come; everything pulled is committed, and the next pass goes on
     /// from there. Run another soon.
     pub more: bool,
+    /// Outbox entries (sends and unsubscribes) carried out in this pass.
+    pub outgoing_sent: u64,
+    /// Outbox entries given up on in this pass (refused by the server).
+    pub outgoing_failed: u64,
+    /// Outbox entries tried and left for later (no answer, offline).
+    pub outgoing_waiting: u64,
 }
 
 impl PassReport {
@@ -360,6 +377,12 @@ pub struct AccountSync<'a, B: Backend> {
     account: AccountId,
     backend: &'a B,
     options: &'a SyncOptions,
+    /// Where the outbox keeps the messages it sends (see
+    /// [`AccountSync::with_outbox`]); without it the outbox is left alone.
+    outbox: Option<&'a Path>,
+    /// Set from elsewhere when the pull should end early (a file is
+    /// wanted), as the pull budget would end it.
+    interrupt: Option<&'a AtomicBool>,
 }
 
 impl<'a, B: Backend> AccountSync<'a, B> {
@@ -370,7 +393,29 @@ impl<'a, B: Backend> AccountSync<'a, B> {
             account,
             backend,
             options,
+            outbox: None,
+            interrupt: None,
         }
+    }
+
+    /// Sends due outbox entries in every pass and flush (see
+    /// [`send_outbox`](AccountSync::send_outbox)); `dir` holds the built
+    /// messages (`<database>.outbox`).
+    pub fn with_outbox(mut self, dir: &'a Path) -> Self {
+        self.outbox = Some(dir);
+        self
+    }
+
+    /// Ends the pull after the page in flight whenever `flag` is set, as the
+    /// pull budget does (`PassReport::more`): something else is waiting
+    /// for the sync thread.
+    pub fn with_interrupt(mut self, flag: &'a AtomicBool) -> Self {
+        self.interrupt = Some(flag);
+        self
+    }
+
+    fn interrupted(&self) -> bool {
+        self.interrupt.is_some_and(|f| f.load(Ordering::SeqCst))
     }
 
     /// One full pass: push, mailboxes, pull, retry (see the module docs).
@@ -388,6 +433,7 @@ impl<'a, B: Backend> AccountSync<'a, B> {
             .map(|(id, error, _)| (id, error))
             .collect();
         self.push(&mut report).await?;
+        self.send_outbox(&mut report).await?;
         self.refresh_mailboxes().await?;
         self.pull(&mut report).await?;
         match self.retry_unfetched(&earlier, &mut report).await {
@@ -395,6 +441,7 @@ impl<'a, B: Backend> AccountSync<'a, B> {
             Err(SyncError::Backend(e)) => report.retry_error = Some(e.to_string()),
             Err(e) => return Err(e),
         }
+        self.refresh_identities().await?;
         report.duration = started.elapsed();
         Ok(report)
     }
@@ -689,7 +736,7 @@ impl<'a, B: Backend> AccountSync<'a, B> {
             if !changes.has_more {
                 break;
             }
-            if started.elapsed() >= self.options.pull_budget {
+            if started.elapsed() >= self.options.pull_budget || self.interrupted() {
                 report.more = true;
                 break;
             }

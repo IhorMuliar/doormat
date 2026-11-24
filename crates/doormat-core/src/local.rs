@@ -9,8 +9,9 @@ use std::time::Duration;
 use doormat_store::{AttachmentId, ListPosition, MessageId, Store, StoreError};
 
 use crate::api::{
-    AccountInfo, BoardList, CatchUpList, Draft, FileHit, FileView, LinkView, Location, MailList, Mark, MessageSummary,
-    MessageView, PagePosition, Person, SearchHit, SearchOptions, SearchPage, SenderChoices, SenderCount, UserAction,
+    AccountInfo, BoardList, CatchUpList, Draft, FileHit, FilePage, FileView, HitLink, LinkView, Location, MailList, Mark,
+    MessageSummary, MessageView, PagePosition, Person, SearchHit, SearchOptions, SearchPage, SenderChoices, SenderCount,
+    UserAction,
 };
 use crate::facade::{CoreError, CoreResult};
 use crate::syncer::sync_lock_path;
@@ -35,6 +36,9 @@ pub struct Local {
     window: Arc<WindowMark>,
     /// The store's identity, read once at open (see `Store::store_id`).
     store_id: String,
+    /// This store's file cache (see [`crate::files`]), shared with the
+    /// [`crate::Syncer`] made from this handle.
+    cache: Arc<Mutex<PathBuf>>,
 }
 
 /// What the window last read of the catch-up list: the limit it asked for
@@ -82,10 +86,59 @@ fn store_options(o: &SearchOptions) -> doormat_store::SearchOptions {
 /// How many senders the "Only from" chips show.
 const TOP_SENDERS: usize = 4;
 
-/// What a stub of the contract step answers (see
-/// `docs/contract-prototype-rest.md`).
-fn not_built(what: &str) -> crate::facade::CoreError {
-    CoreError::Invalid(format!("not built yet: {what}"))
+fn sender_counts(v: Vec<doormat_store::SenderCount>) -> Vec<SenderCount> {
+    v.into_iter()
+        .map(|c| SenderCount {
+            name: c.name,
+            email: c.email,
+            messages: c.messages,
+        })
+        .collect()
+}
+
+/// Labels of links that are never the one worth a chip.
+const NOT_USEFUL: &[&str] = &[
+    "unsubscribe", "відписатися", "отписаться", "privacy", "terms", "preferences", "manage", "view in browser",
+    "view online", "view this email", "web version", "browser", "facebook", "instagram", "twitter", "linkedin",
+    "youtube", "telegram", "tiktok", "help", "support", "contact", "app store", "google play", "download the app",
+];
+
+/// The message's one useful link, for a search result's chip: the only
+/// web link left once unsubscribe, settings, social and footer links are
+/// set aside, with its label (the host when the label is the address
+/// itself). `None` when there is not exactly one.
+pub(crate) fn useful_link(links: &[(String, String)]) -> Option<HitLink> {
+    let mut found: Vec<(&str, &str)> = Vec::new();
+    for (label, url) in links {
+        let lower_url = url.to_ascii_lowercase();
+        if !(lower_url.starts_with("https://") || lower_url.starts_with("http://")) {
+            continue;
+        }
+        let label_l = label.trim().to_lowercase();
+        if lower_url.contains("unsubscribe") || NOT_USEFUL.iter().any(|w| label_l.contains(w)) {
+            continue;
+        }
+        if label.trim().is_empty() {
+            continue;
+        }
+        if !found.iter().any(|(_, u)| *u == url.as_str()) {
+            found.push((label.trim(), url.as_str()));
+        }
+    }
+    let [(label, url)] = found.as_slice() else {
+        return None;
+    };
+    let host = reqwest_free_host(url);
+    let label = if label.contains("://") || label.chars().count() > 40 { host.clone()? } else { (*label).to_owned() };
+    Some(HitLink { label, url: (*url).to_owned() })
+}
+
+/// The host of an http(s) URL, without a URL parser.
+fn reqwest_free_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.rsplit('@').next()?.split(':').next()?;
+    (!host.is_empty()).then(|| host.trim_start_matches("www.").to_ascii_lowercase())
 }
 
 fn people(v: Vec<doormat_model::Address>) -> Vec<Person> {
@@ -140,13 +193,46 @@ impl Local {
             store.set_converter_version(doormat_text::CONVERTER_VERSION)?;
         }
         let store_id = store.store_id()?;
+        let cache = crate::files::cache_dir(&crate::files::default_caches_dir(), &store_id);
         Ok(Local {
             path,
             lock_path: sync_lock_path(&canonical),
             store: Mutex::new(store),
             window: Arc::default(),
             store_id,
+            cache: Arc::new(Mutex::new(cache)),
         })
+    }
+
+    /// Puts downloaded files under `caches` (the app's caches folder), in
+    /// `<caches>/files/<store id>/`, from now on, for this handle and the
+    /// sync side made from it. Refused for a folder inside the database's
+    /// own: the cache is thrown away freely, the database never.
+    pub fn set_caches_dir(&self, caches: impl AsRef<Path>) -> CoreResult<PathBuf> {
+        let caches = caches.as_ref();
+        std::fs::create_dir_all(caches)
+            .map_err(|e| CoreError::Invalid(format!("cannot create {}: {e}", caches.display())))?;
+        let real = std::fs::canonicalize(caches)
+            .map_err(|e| CoreError::Invalid(format!("cannot resolve {}: {e}", caches.display())))?;
+        let db_dir = std::fs::canonicalize(&self.path).ok().and_then(|p| p.parent().map(Path::to_path_buf));
+        if db_dir.is_some_and(|d| real.starts_with(&d)) {
+            return Err(CoreError::Invalid(format!(
+                "{} is inside the database's folder; give a caches folder elsewhere",
+                caches.display()
+            )));
+        }
+        let dir = crate::files::cache_dir(&real, &self.store_id);
+        *lock(&self.cache) = dir.clone();
+        Ok(dir)
+    }
+
+    /// The folder downloaded files go in.
+    pub fn cache_dir(&self) -> PathBuf {
+        lock(&self.cache).clone()
+    }
+
+    pub(crate) fn cache_handle(&self) -> Arc<Mutex<PathBuf>> {
+        self.cache.clone()
     }
 
     /// The store file, as given to [`open`](Local::open).
@@ -159,7 +245,7 @@ impl Local {
         &self.lock_path
     }
 
-    fn store(&self) -> MutexGuard<'_, Store> {
+    pub(crate) fn store(&self) -> MutexGuard<'_, Store> {
         lock(&self.store)
     }
 
@@ -365,7 +451,9 @@ impl Local {
     /// `CoreError::Store(StoreError::Busy)` and nothing applied. The server hears of it at the next
     /// sync or flush.
     pub fn apply(&self, id: i64, action: UserAction) -> CoreResult<()> {
-        match self.store().apply_action_list(&[MessageId(id)], &action.actions()) {
+        let mut store = self.store();
+        before_pinning(&mut store, action)?;
+        match store.apply_action_list(&[MessageId(id)], &action.actions()) {
             Ok(_) => Ok(()),
             Err(StoreError::UnknownMessage(_)) => Err(CoreError::UnknownMessage(id)),
             Err(e) => Err(e.into()),
@@ -376,7 +464,9 @@ impl Local {
     /// them, or none if any id is unknown or anything fails.
     pub fn apply_all(&self, ids: &[i64], action: UserAction) -> CoreResult<()> {
         let messages: Vec<MessageId> = ids.iter().copied().map(MessageId).collect();
-        match self.store().apply_action_list(&messages, &action.actions()) {
+        let mut store = self.store();
+        before_pinning(&mut store, action)?;
+        match store.apply_action_list(&messages, &action.actions()) {
             Ok(_) => Ok(()),
             Err(StoreError::UnknownMessage(m)) => Err(CoreError::UnknownMessage(m.0)),
             Err(e) => Err(e.into()),
@@ -436,12 +526,13 @@ impl Local {
     ) -> CoreResult<SearchPage> {
         let o = store_options(options);
         let store = self.store();
-        let (rows, lines, senders, accounts) = store.snapshot(|s| {
+        let (rows, lines, senders, accounts, links) = store.snapshot(|s| {
             let rows = s.search_with(query, &o, limit as usize, position(after))?;
             let ids: Vec<MessageId> = rows.iter().map(|r| r.id).collect();
             let lines = s.hit_lines(&ids, query)?;
             let senders = if after.is_none() { s.search_senders(query, &o, TOP_SENDERS)? } else { Vec::new() };
-            Ok((rows, lines, senders, s.accounts()?))
+            let links = s.links_of(&ids)?;
+            Ok((rows, lines, senders, s.accounts()?, links))
         })?;
         drop(store);
         let address = |id: i64| accounts.iter().find(|a| a.id.0 == id).map(|a| a.address.clone()).unwrap_or_default();
@@ -449,6 +540,7 @@ impl Local {
             .into_iter()
             .map(|r| {
                 let line = lines.iter().find(|l| l.id == r.id);
+                let link = links.iter().find(|(id, _)| *id == r.id).and_then(|(_, l)| useful_link(l));
                 let sender = r.sender_name.clone().filter(|n| !n.trim().is_empty()).or_else(|| r.sender_email.clone());
                 let summary = MessageSummary::from_row(r);
                 SearchHit {
@@ -457,20 +549,14 @@ impl Local {
                     hit_marks: line.map(|l| marks(l.marks.clone())).unwrap_or_default(),
                     subject_marks: marks(doormat_store::marks(&summary.subject, query)),
                     sender_marks: sender.map(|n| marks(doormat_store::marks(&n, query))).unwrap_or_default(),
+                    link,
                     summary,
                 }
             })
             .collect();
         Ok(SearchPage {
             hits,
-            senders: senders
-                .into_iter()
-                .map(|c| SenderCount {
-                    name: c.name,
-                    email: c.email,
-                    messages: c.messages,
-                })
-                .collect(),
+            senders: sender_counts(senders),
         })
     }
 
@@ -497,53 +583,93 @@ impl Local {
             .collect())
     }
 
-    /// A reply to message `id`: From is the address it was delivered to
-    /// (`from_is_arrival`), else the first To or Cc address the owner
-    /// sends from, else `None` (the window opens the picker); To is its
-    /// Reply-To, else its From; the subject gains one "Re: ".
-    pub fn reply_draft(&self, id: i64) -> CoreResult<Draft> {
-        // CONTRACT STUB (core)
-        let _ = id;
-        Err(not_built("reply_draft"))
+    /// Files mode under `options` with the top senders of every matching
+    /// file on the first page (`after` = `None`), as message search has
+    /// them: the "Only from" chips.
+    pub fn file_page(
+        &self,
+        query: &str,
+        options: &SearchOptions,
+        limit: u32,
+        after: Option<PagePosition>,
+    ) -> CoreResult<FilePage> {
+        let files = self.search_files_page(query, options, limit, after)?;
+        let senders = if after.is_none() {
+            let o = store_options(options);
+            sender_counts(self.store().search_file_senders(query, &o, TOP_SENDERS)?)
+        } else {
+            Vec::new()
+        };
+        Ok(FilePage { files, senders })
     }
 
-    /// The addresses and domains the owner can send from.
+    /// A reply to message `id`: From is the address it was delivered to
+    /// when the owner sends from it (`from_is_arrival`), else the first To
+    /// or Cc address the owner sends from, else `None` (the window opens
+    /// the picker); To is its Reply-To, else its From; the subject gains
+    /// one "Re: ". Unknown id: [`CoreError::UnknownMessage`].
+    pub fn reply_draft(&self, id: i64) -> CoreResult<Draft> {
+        crate::compose::reply_draft(&self.store(), id)
+    }
+
+    /// The addresses and domains the owner can send from: every account's
+    /// address, then the identities the provider lists (read by the sync,
+    /// at most daily), then the addresses on the owner's domains that mail
+    /// arrived at; no address twice. Domains are the accounts' wildcard
+    /// identities and `send_domains` settings; Gmail accounts offer only
+    /// their verified addresses.
     pub fn senders(&self) -> CoreResult<SenderChoices> {
-        // CONTRACT STUB (core)
-        Err(not_built("senders"))
+        crate::compose::senders(&self.store())
+    }
+
+    /// Sets the domains any name of which account `account` sends
+    /// (replacing those set before; none clears them). Returns them as
+    /// stored.
+    pub fn set_send_domains(&self, account: i64, domains: &[String]) -> CoreResult<Vec<String>> {
+        crate::compose::set_send_domains(&mut self.store(), account, domains)
     }
 
     /// Queues `draft` to be sent once `delay` has passed (the take-back
-    /// window); its files are copied into the outbox first. Returns the
-    /// outbox id, for `cancel_outgoing`.
+    /// window) and returns the outbox id, for `cancel_outgoing`. The
+    /// message is built now with its files, which are read once, and kept
+    /// beside the database (`<database>.outbox/`), so neither the window nor
+    /// a retry depends on the originals. Refused with the toast's sentence
+    /// ([`CoreError::Invalid`]) without a From the owner sends from, without
+    /// an address to send to, or with over 25 MB of files. It does not put
+    /// the replied letter away: the window does, as part of its take-back.
     pub fn queue_send(&self, draft: &Draft, delay: Duration) -> CoreResult<i64> {
-        // CONTRACT STUB (core)
-        let _ = (draft, delay);
-        Err(not_built("queue_send"))
+        crate::compose::queue_send(&self.path, || self.store(), draft, delay)
     }
 
-    /// Erases junk message `id` now and queues its one-click unsubscribe
-    /// for after `delay`. Returns the outbox id.
+    /// Erases junk message `id` now (queued for the server like any erase)
+    /// and queues its one-click unsubscribe for after `delay`, all or
+    /// nothing. Refused unless it is in Junk with a trustworthy
+    /// unsubscribe. Returns the outbox id. Taking it back is
+    /// `cancel_outgoing` and then `apply(Junk)`.
     pub fn queue_unsubscribe(&self, id: i64, delay: Duration) -> CoreResult<i64> {
-        // CONTRACT STUB (core)
-        let _ = (id, delay);
-        Err(not_built("queue_unsubscribe"))
+        crate::compose::queue_unsubscribe(&mut self.store(), id, delay)
     }
 
     /// Takes back a queued send or unsubscribe: true when it was still
-    /// waiting (it will not go), false when it is already on its way or
-    /// done.
+    /// waiting (it will not go, and its kept message is removed), false
+    /// when it is already on its way, done, or unknown.
     pub fn cancel_outgoing(&self, id: i64) -> CoreResult<bool> {
-        // CONTRACT STUB (core)
-        let _ = id;
-        Err(not_built("cancel_outgoing"))
+        crate::compose::cancel_outgoing(&self.path, &mut self.store(), id)
+    }
+
+    /// The outbox: every entry kept (finished ones for a week), oldest
+    /// first.
+    pub fn outbox(&self) -> CoreResult<Vec<doormat_store::OutboxEntry>> {
+        Ok(self.store().outbox()?)
     }
 
     /// The downloaded copy of attachment `id`, if one is in the cache.
     pub fn cached_file(&self, id: i64) -> CoreResult<Option<PathBuf>> {
-        // CONTRACT STUB (core)
-        let _ = AttachmentId(id);
-        Ok(None)
+        let Some(a) = self.store().attachment(AttachmentId(id))? else {
+            return Ok(None);
+        };
+        let path = crate::files::file_path(&self.cache_dir(), id, a.name.as_deref());
+        Ok(path.is_file().then_some(path))
     }
 
     /// Runs `f` on this handle's connection. For the measurement tools in
@@ -551,4 +677,17 @@ impl Local {
     pub(crate) fn with_store<R>(&self, f: impl FnOnce(&Store) -> R) -> R {
         f(&self.store())
     }
+}
+
+/// A pin (or a flag, which pins mail out of the inbox) brings the board's
+/// expiry check up to now first, in the same handle: a pin whose day is
+/// already over when it is made then lies before the check's mark, so it
+/// never comes down by itself (`Store::take_down_expired` takes down only
+/// days that end after its last run). Pins already due come down now, as
+/// the next check would have them. No schema needed.
+fn before_pinning(store: &mut Store, action: UserAction) -> CoreResult<()> {
+    if matches!(action, UserAction::Pin | UserAction::Keep) {
+        store.take_down_expired(crate::engine::system_now())?;
+    }
+    Ok(())
 }

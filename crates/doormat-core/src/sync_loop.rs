@@ -63,6 +63,19 @@
 //!   each pass pulls for at most `SyncOptions::pull_budget` and the next
 //!   starts at once, so new mail is announced and put-aways are sent
 //!   between passes instead of after hours.
+//! - **The outbox**: every pass and flush sends what is due (see
+//!   `engine::send`: never a message twice); the loop also wakes when the
+//!   next entry's take-back window ends, and reports each entry that ended
+//!   once, with [`SyncObserver::outgoing`]. An entry left overdue because
+//!   its account cannot sync is looked at again 30 s later, doubling to
+//!   5 min, so a failing account never makes the loop spin.
+//! - **Files**: [`SyncWaker::fetch_file`] ends a pull in progress after its
+//!   page, as the pull budget would, and the download runs before the next
+//!   pass; each file asked for is fetched once and reported with
+//!   [`SyncObserver::file_ready`].
+//! - **The board**: after every pass, and at the start of every UTC day
+//!   even without one, pins whose day is over are taken down
+//!   (`Store::take_down_expired`) and the change is sent.
 //! - **The network**: the push thread starts with the loop, so the
 //!   system's network-change notification is heard from the start; after a
 //!   failed pass, a change syncs at once instead of waiting out the
@@ -74,6 +87,7 @@
 //!   the sync lock and never delays a stop.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant, SystemTime};
@@ -250,12 +264,18 @@ struct Wake {
     kick: bool,
     /// Push news to hand to the observer, in order.
     notices: Vec<PushNotice>,
+    /// Attachments to download, each once however often asked.
+    files: BTreeSet<i64>,
 }
 
 struct Shared {
     wake: Mutex<Wake>,
     cv: Condvar,
     cancel: Arc<Cancel>,
+    /// Set while files wait: a pull in progress ends after its page, as
+    /// its budget would end it, so a file is not kept waiting behind a
+    /// long first sync.
+    interrupt: Arc<AtomicBool>,
     /// Set by the thread as the very last thing it does.
     done: Mutex<bool>,
     done_cv: Condvar,
@@ -307,8 +327,9 @@ impl SyncWaker {
     /// is reported at once; one asked for twice is fetched once. A pass in
     /// progress ends its pull early for it.
     pub fn fetch_file(&self, id: i64) {
-        // CONTRACT STUB (core)
-        let _ = id;
+        lock(&self.shared.wake).files.insert(id);
+        self.shared.interrupt.store(true, Ordering::SeqCst);
+        self.shared.cv.notify_one();
     }
 }
 
@@ -330,10 +351,13 @@ impl SyncLoop {
         let options = options.clamped();
         let cancel = Arc::new(Cancel::new());
         syncer.set_cancel(cancel.clone());
+        let interrupt = Arc::new(AtomicBool::new(false));
+        syncer.set_interrupt(interrupt.clone());
         let shared = Arc::new(Shared {
             wake: Mutex::new(Wake::default()),
             cv: Condvar::new(),
             cancel,
+            interrupt,
             done: Mutex::new(false),
             done_cv: Condvar::new(),
         });
@@ -423,6 +447,10 @@ enum Job {
     /// No network: hand push news to the observer, reconnect streams if
     /// asked, and set the timer again (push health may have changed).
     Relay { notices: Vec<PushNotice>, kick: bool },
+    /// Download these attachments into the cache.
+    Files(Vec<i64>),
+    /// No network: take down the pins whose day is over (the daily tick).
+    Board,
 }
 
 impl Job {
@@ -474,6 +502,64 @@ impl Reporter<'_> {
             self.observer.push(notice);
         }
     }
+
+    fn file_ready(&self, id: i64, result: Result<std::path::PathBuf, String>) {
+        if !self.shared.stopping() {
+            self.observer.file_ready(id, result);
+        }
+    }
+
+    fn outgoing(&self, id: i64, state: &crate::OutgoingState) {
+        if !self.shared.stopping() {
+            self.observer.outgoing(id, state);
+        }
+    }
+}
+
+/// When the loop next looks at the outbox, after a job: when its next
+/// entry is due, or, when one is overdue (its account could not be synced,
+/// so the job left it), 30 s later, doubling to 5 min while that lasts, so
+/// an account that keeps failing never makes the loop spin.
+fn outbox_wake<C: Connector>(syncer: &mut Syncer<C>, overdue: &mut u32) -> Option<Instant> {
+    let now = Instant::now();
+    match syncer.next_outgoing_time() {
+        Ok(Some(t)) => {
+            let wall = crate::engine::system_now();
+            if t < wall {
+                *overdue += 1;
+                let wait = Duration::from_secs(30)
+                    .saturating_mul(1 << (*overdue - 1).min(4))
+                    .min(Duration::from_secs(300));
+                Some(after(now, wait))
+            } else {
+                *overdue = 0;
+                Some(after(now, at_wall(t)))
+            }
+        }
+        Ok(None) => {
+            *overdue = 0;
+            None
+        }
+        Err(e) => {
+            log(&format!("reading the outbox: {e}"));
+            Some(after(now, Duration::from_secs(30)))
+        }
+    }
+}
+
+/// How long from now until the wall clock reads `t` (seconds), and a
+/// little more, so the wake never comes before the second has begun.
+fn at_wall(t: doormat_model::Timestamp) -> Duration {
+    let target = std::time::UNIX_EPOCH + Duration::from_secs(t.max(0) as u64);
+    target.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO) + Duration::from_millis(20)
+}
+
+/// Five seconds into the next UTC day: when pins whose day just ended come
+/// down even if no pass runs.
+fn next_board_tick() -> Instant {
+    let now = crate::engine::system_now();
+    let next = (now.div_euclid(doormat_text::DAY) + 1) * doormat_text::DAY + 5;
+    after(Instant::now(), at_wall(next))
 }
 
 /// Push notices kept for the loop to relay, at most: a stream reporting
@@ -504,7 +590,23 @@ fn queue_notice(notices: &mut Vec<PushNotice>, notice: PushNotice) {
 /// ready, so a steady stream of notices never starves a pass; a requested
 /// job waits for `blocked_until` (another process's sync); a timed pass
 /// waits for `next_pass`.
-fn next_job(shared: &Shared, next_pass: Instant, blocked_until: Option<Instant>, after_relay: bool) -> Option<Job> {
+/// When the times the loop keeps are due (see [`next_job`]).
+struct Timers {
+    next_pass: Instant,
+    blocked_until: Option<Instant>,
+    /// When an outbox entry is next due, if any.
+    next_outbox: Option<Instant>,
+    /// The daily board tick.
+    next_board: Instant,
+}
+
+fn next_job(shared: &Shared, timers: &Timers, after_relay: bool) -> Option<Job> {
+    let Timers {
+        next_pass,
+        blocked_until,
+        next_outbox,
+        next_board,
+    } = *timers;
     let mut wake = lock(&shared.wake);
     loop {
         if wake.stop {
@@ -512,15 +614,24 @@ fn next_job(shared: &Shared, next_pass: Instant, blocked_until: Option<Instant>,
         }
         let now = Instant::now();
         let blocked = blocked_until.filter(|t| *t > now);
-        let work_ready =
-            blocked.is_none() && (wake.pass || now >= next_pass || !wake.accounts.is_empty() || wake.flush);
+        let outbox_due = next_outbox.is_some_and(|t| now >= t);
+        let work_ready = blocked.is_none()
+            && (wake.pass || now >= next_pass || !wake.accounts.is_empty() || wake.flush || outbox_due || !wake.files.is_empty());
         if (!wake.notices.is_empty() || wake.kick) && !(after_relay && work_ready) {
             return Some(Job::Relay {
                 notices: std::mem::take(&mut wake.notices),
                 kick: std::mem::take(&mut wake.kick),
             });
         }
+        if now >= next_board {
+            return Some(Job::Board);
+        }
         if blocked.is_none() {
+            // A file first: the owner is waiting for it.
+            if !wake.files.is_empty() {
+                shared.interrupt.store(false, Ordering::SeqCst);
+                return Some(Job::Files(std::mem::take(&mut wake.files).into_iter().collect()));
+            }
             if wake.pass || now >= next_pass {
                 wake.pass = false;
                 // A pass pushes queued actions first, and covers every
@@ -532,12 +643,17 @@ fn next_job(shared: &Shared, next_pass: Instant, blocked_until: Option<Instant>,
             if !wake.accounts.is_empty() {
                 return Some(Job::Accounts(std::mem::take(&mut wake.accounts).into_iter().collect()));
             }
-            if wake.flush {
+            if wake.flush || outbox_due {
                 wake.flush = false;
                 return Some(Job::Flush);
             }
         }
-        let until = blocked.unwrap_or(next_pass);
+        // While another process holds the sync lock, only its retry and
+        // the board's tick (no network) can wake the loop.
+        let until = match blocked {
+            Some(t) => t.min(next_board),
+            None => next_pass.min(next_board).min(next_outbox.unwrap_or(next_pass)),
+        };
         wake = shared
             .cv
             .wait_timeout(wake, until.saturating_duration_since(now))
@@ -808,9 +924,66 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
     // Commits by other connections up to now are in what the window's
     // first read will show.
     let _ = syncer.foreign_change();
+    // What the outbox finished before now is not news.
+    if let Err(e) = syncer.finished_outgoing() {
+        log(&format!("reading the outbox: {e}"));
+    }
+    let mut overdue_outbox = 0u32;
+    let mut next_outbox = outbox_wake(&mut syncer, &mut overdue_outbox);
+    let mut next_board = next_board_tick();
     let mut after_relay = false;
-    while let Some(job) = next_job(&shared, next_pass, blocked_until, after_relay) {
+    loop {
+        let timers = Timers {
+            next_pass,
+            blocked_until,
+            next_outbox,
+            next_board,
+        };
+        let Some(job) = next_job(&shared, &timers, after_relay) else {
+            break;
+        };
         after_relay = matches!(job, Job::Relay { .. });
+        if job == Job::Board {
+            next_board = next_board_tick();
+            match syncer.take_down_expired() {
+                Ok(0) => {}
+                Ok(_) => {
+                    if syncer.take_list_changes().unwrap_or(true) {
+                        report.changed();
+                    }
+                    lock(&shared.wake).flush = true;
+                }
+                Err(e) => log(&format!("taking down expired pins: {e}")),
+            }
+            continue;
+        }
+        if let Job::Files(ids) = &job {
+            report.busy(true);
+            match syncer.fetch_files(ids) {
+                Ok(results) => {
+                    for (id, r) in results {
+                        report.file_ready(id, r);
+                    }
+                }
+                Err(CoreError::Stopped) => return,
+                Err(CoreError::Busy) => {
+                    lock(&shared.wake).files.extend(ids.iter().copied());
+                    shared.interrupt.store(true, Ordering::SeqCst);
+                    blocked_until = Some(after(Instant::now(), options.busy_retry));
+                    continue;
+                }
+                Err(e) => {
+                    log(&format!("downloading files: {e}"));
+                    let why = crate::files::failure_sentence(&e);
+                    for id in ids {
+                        report.file_ready(*id, Err(why.clone()));
+                    }
+                }
+            }
+            blocked_until = None;
+            report.busy(false);
+            continue;
+        }
         if let Job::Relay { notices, kick } = &job {
             for n in notices {
                 report.push(n);
@@ -873,8 +1046,17 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
             }
             Job::Accounts(ids) => syncer.sync_accounts(ids),
             Job::Flush => syncer.flush(),
-            Job::Relay { .. } => unreachable!("relayed above"),
+            Job::Relay { .. } | Job::Files(_) | Job::Board => unreachable!("handled above"),
         };
+        // After every pass, pins whose day is over come down (queued for
+        // the server, which the flush asked for here sends).
+        if job.is_pass() {
+            match syncer.take_down_expired() {
+                Ok(0) => {}
+                Ok(_) => lock(&shared.wake).flush = true,
+                Err(e) => log(&format!("taking down expired pins: {e}")),
+            }
+        }
         // Whatever the outcome, committed pages may have changed the lists;
         // and another process may have written meanwhile.
         changed |= syncer.take_list_changes().unwrap_or(false);
@@ -912,6 +1094,19 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
                 .sum()),
             Err(_) => Err(()),
         };
+        // Sends and unsubscribes that ended, once each; and when to look
+        // at the outbox next.
+        if !matches!(result, Err(CoreError::Stopped | CoreError::Busy)) {
+            match syncer.finished_outgoing() {
+                Ok(list) => {
+                    for (id, state) in list {
+                        report.outgoing(id, &state);
+                    }
+                }
+                Err(e) => log(&format!("reading the outbox: {e}")),
+            }
+            next_outbox = outbox_wake(&mut syncer, &mut overdue_outbox);
+        }
         match result {
             Err(CoreError::Stopped) => return,
             Err(CoreError::Busy) => {
@@ -921,7 +1116,7 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
                     Job::Pass => wake.pass = true,
                     Job::Accounts(ids) => wake.accounts.extend(ids.iter().copied()),
                     Job::Flush => wake.flush = true,
-                    Job::Relay { .. } => {}
+                    Job::Relay { .. } | Job::Files(_) | Job::Board => {}
                 }
                 blocked_until = Some(after(now, options.busy_retry));
                 continue;
@@ -945,7 +1140,7 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
                         retry_soon = Some(after(now, RETRY_PUSHED));
                         flush_if_pending(&mut syncer, &shared);
                     }
-                    Job::Flush | Job::Relay { .. } => flush_error = Some(c),
+                    Job::Flush | Job::Relay { .. } | Job::Files(_) | Job::Board => flush_error = Some(c),
                 }
             }
             Ok(outcomes) => {
@@ -986,7 +1181,7 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
                             flush_if_pending(&mut syncer, &shared);
                         }
                     }
-                    Job::Flush | Job::Relay { .. } => {
+                    Job::Flush | Job::Relay { .. } | Job::Files(_) | Job::Board => {
                         let captions: Vec<String> = outcomes.iter().filter_map(account_caption).collect();
                         flush_error = (!captions.is_empty()).then(|| captions.join(" · "));
                     }

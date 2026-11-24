@@ -208,6 +208,99 @@ impl Doormat {
         self.local.search_files(query, limit, after)
     }
 
+    /// The board, from one snapshot (see [`Local::board`]).
+    pub fn board(&self, limit: u32) -> CoreResult<crate::BoardList> {
+        self.local.board(limit)
+    }
+
+    /// A page of search results with hit lines and the top senders (see
+    /// [`Local::search_page`]).
+    pub fn search_page(
+        &self,
+        query: &str,
+        options: &crate::SearchOptions,
+        limit: u32,
+        after: Option<PagePosition>,
+    ) -> CoreResult<crate::SearchPage> {
+        self.local.search_page(query, options, limit, after)
+    }
+
+    /// A page of Files mode with the top senders (see [`Local::file_page`]).
+    pub fn file_page(
+        &self,
+        query: &str,
+        options: &crate::SearchOptions,
+        limit: u32,
+        after: Option<PagePosition>,
+    ) -> CoreResult<crate::FilePage> {
+        self.local.file_page(query, options, limit, after)
+    }
+
+    // ---- writing --------------------------------------------------------
+
+    /// A reply's draft (see [`Local::reply_draft`]).
+    pub fn reply_draft(&self, id: i64) -> CoreResult<crate::Draft> {
+        self.local.reply_draft(id)
+    }
+
+    /// Who the owner can send from (see [`Local::senders`]).
+    pub fn senders(&self) -> CoreResult<crate::SenderChoices> {
+        self.local.senders()
+    }
+
+    /// Sets an account's sending domains (see [`Local::set_send_domains`]).
+    pub fn set_send_domains(&self, account: i64, domains: &[String]) -> CoreResult<Vec<String>> {
+        self.local.set_send_domains(account, domains)
+    }
+
+    /// Queues a send (see [`Local::queue_send`]); a [`flush`](Doormat::flush)
+    /// or [`sync`](Doormat::sync) once `delay` has passed sends it.
+    pub fn queue_send(&self, draft: &crate::Draft, delay: std::time::Duration) -> CoreResult<i64> {
+        self.local.queue_send(draft, delay)
+    }
+
+    /// Erases a junk message and queues its unsubscribe (see
+    /// [`Local::queue_unsubscribe`]).
+    pub fn queue_unsubscribe(&self, id: i64, delay: std::time::Duration) -> CoreResult<i64> {
+        self.local.queue_unsubscribe(id, delay)
+    }
+
+    /// Takes back a queued send or unsubscribe (see
+    /// [`Local::cancel_outgoing`]).
+    pub fn cancel_outgoing(&self, id: i64) -> CoreResult<bool> {
+        self.local.cancel_outgoing(id)
+    }
+
+    /// Every outbox entry kept, oldest first.
+    pub fn outbox(&self) -> CoreResult<Vec<crate::OutboxEntry>> {
+        self.local.outbox()
+    }
+
+    // ---- files ----------------------------------------------------------
+
+    /// Puts downloaded files under this caches folder (see
+    /// [`Local::set_caches_dir`]).
+    pub fn set_caches_dir(&self, caches: impl AsRef<Path>) -> CoreResult<std::path::PathBuf> {
+        self.local.set_caches_dir(caches)
+    }
+
+    /// The cached copy of an attachment, if downloaded.
+    pub fn cached_file(&self, id: i64) -> CoreResult<Option<std::path::PathBuf>> {
+        self.local.cached_file(id)
+    }
+
+    /// Downloads an attachment into the cache now (or finds it there) and
+    /// returns where it is; a failure is [`CoreError::Invalid`] with the
+    /// sentence the window would show. Takes the sync lock.
+    pub fn fetch_file(&self, id: i64) -> CoreResult<std::path::PathBuf> {
+        let mut results = lock(&self.sync).fetch_files(&[id])?;
+        match results.pop() {
+            Some((_, Ok(path))) => Ok(path),
+            Some((_, Err(why))) => Err(CoreError::Invalid(why)),
+            None => Err(CoreError::Invalid("nothing was fetched".into())),
+        }
+    }
+
     // ---- acting ---------------------------------------------------------
 
     /// Applies an action locally and queues it for the server, in one
@@ -253,6 +346,12 @@ impl Doormat {
     /// Sends queued actions now, without pulling.
     pub fn flush(&self) -> CoreResult<Vec<SyncOutcome>> {
         lock(&self.sync).flush()
+    }
+
+    /// Takes down the pins whose day is over (see
+    /// [`Syncer::take_down_expired`]).
+    pub fn take_down_expired(&self) -> CoreResult<usize> {
+        lock(&self.sync).take_down_expired()
     }
 
     /// The verify pass for every account (see `AccountSync::verify`).

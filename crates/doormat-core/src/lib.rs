@@ -27,12 +27,15 @@
 //! (see the [`SyncLoop`] docs).
 
 pub mod api;
+mod compose;
 pub mod engine;
 mod facade;
+pub mod files;
 pub mod google;
 mod local;
 pub mod measure;
 mod netwatch;
+pub mod outbox;
 mod push;
 pub mod reconvert;
 pub mod secrets;
@@ -40,13 +43,15 @@ mod sync_loop;
 mod syncer;
 
 pub use api::{
-    AccountInfo, AccountSetup, Arrival, BoardList, CatchUpList, Draft, ErrorKind, FileHit, FileView, InstantMail,
+    AccountInfo, AccountSetup, Arrival, BoardList, CatchUpList, Draft, ErrorKind, FileHit, FilePage, FileView, HitLink,
+    InstantMail,
     LinkView, Location, MailList, Mark, MessageSummary, MessageView, OutcomeError, OutgoingState, PagePosition, Person,
     SearchHit, SearchOptions, SearchPage, SenderAddress, SenderChoices, SenderCount, SenderDomain, SenderKind,
     SyncOutcome, UserAction, VerifyOutcome,
 };
 pub use doormat_model::AccountKind;
-pub use doormat_store::StoreError;
+pub use compose::{ADD_TO, CHOOSE_FROM, FILES_TOO_LARGE, NO_UNSUBSCRIBE};
+pub use doormat_store::{OutboxEntry, OutboxKind, OutboxState, StoreError};
 pub use engine::{PassReport, SyncOptions, VerifyReport};
 pub use facade::{CoreError, CoreResult, Doormat, SecretSource};
 pub use local::Local;

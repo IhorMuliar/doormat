@@ -185,7 +185,7 @@ fn pins_junk_files_and_search_map_through() {
     let page = core.search("subject".into(), None, None, NativeInt(50)).unwrap();
     assert_eq!(page.hits.len(), 6);
     assert_eq!(page.hits[0].row.account, "me@doormat.test");
-    let files = core.search_files(String::new(), None, NativeInt(50)).unwrap();
+    let files = core.search_files(String::new(), None, NativeInt(50), None).unwrap();
     assert!(files.iter().all(|f| f.file.name == "label.pdf" && f.file.id > 0));
 
     // Unknown pieces are refused whole, as before.

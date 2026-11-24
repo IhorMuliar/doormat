@@ -398,6 +398,24 @@ pub struct SearchHit {
     pub subject_marks: Vec<Mark>,
     /// In the sender's display name, or the address when there is none.
     pub sender_marks: Vec<Mark>,
+    /// The message's one useful link (a "Track parcel" chip), when it has
+    /// exactly one worth offering.
+    pub link: Option<HitLink>,
+}
+
+/// A link worth a chip on a search result: its label and where it goes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HitLink {
+    pub label: String,
+    pub url: String,
+}
+
+/// A page of Files mode with the top senders of all the matching files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilePage {
+    pub files: Vec<FileHit>,
+    /// At most 4, most files first; empty after the first page.
+    pub senders: Vec<SenderCount>,
 }
 
 /// A sender among all the matches, for the "Only from" chips.

@@ -278,6 +278,17 @@ pub struct SearchHit {
     pub subject_marks: Vec<TextMark>,
     /// In `row.sender_name`.
     pub sender_marks: Vec<TextMark>,
+    /// The message's one useful link (a "Track parcel" chip), when it has
+    /// exactly one worth offering.
+    #[uniffi(default)]
+    pub link: Option<LinkChip>,
+}
+
+/// A link worth a chip: its label, and the URL it opens.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct LinkChip {
+    pub label: String,
+    pub url: String,
 }
 
 /// A sender among all the matches ("Only from" chips).
@@ -304,6 +315,14 @@ pub struct FileRow {
     pub row: MailRow,
     /// In `file.name`.
     pub name_marks: Vec<TextMark>,
+}
+
+/// A page of Files results, with the top senders of all the matching
+/// files on the first page (the "Only from" chips, as for messages).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct FilePage {
+    pub files: Vec<FileRow>,
+    pub senders: Vec<SenderCount>,
 }
 
 /// A reply or a new email being written.
@@ -567,6 +586,29 @@ fn address_of(addresses: &[(i64, String)], id: i64) -> String {
         .unwrap_or_default()
 }
 
+fn sender_counts(v: Vec<doormat_core::SenderCount>) -> Vec<SenderCount> {
+    v.into_iter()
+        .map(|c| SenderCount {
+            name: c.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| c.email.clone()),
+            email: c.email,
+            count: NativeInt::of(c.messages),
+        })
+        .collect()
+}
+
+fn file_rows(addresses: &[(i64, String)], hits: Vec<doormat_core::FileHit>) -> Vec<FileRow> {
+    hits.into_iter()
+        .map(|h| {
+            let account = address_of(addresses, h.message.account_id);
+            FileRow {
+                file: file(h.file),
+                row: row(h.message, account),
+                name_marks: marks(h.name_marks),
+            }
+        })
+        .collect()
+}
+
 fn file(f: doormat_core::FileView) -> MailFile {
     MailFile {
         id: f.id,
@@ -731,38 +773,56 @@ impl MailCore {
                     hit_marks: marks(h.hit_marks),
                     subject_marks: marks(h.subject_marks),
                     sender_marks: marks(h.sender_marks),
+                    link: h.link.map(|l| LinkChip { label: l.label, url: l.url }),
                 })
                 .collect(),
-            senders: p
-                .senders
-                .into_iter()
-                .map(|c| SenderCount {
-                    name: c.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| c.email.clone()),
-                    email: c.email,
-                    count: NativeInt::of(c.messages),
-                })
-                .collect(),
+            senders: sender_counts(p.senders),
         })
     }
 
     /// Files mode: files whose name, sender or subject match every typed
     /// word by prefix (all files for an empty query), erased mail left
-    /// out, newest first.
-    pub fn search_files(&self, query: String, after: Option<PageAfter>, limit: NativeInt) -> Result<Vec<FileRow>, MailError> {
+    /// out, newest first; only from `sender` when given.
+    #[uniffi::method(default(sender = None))]
+    pub fn search_files(
+        &self,
+        query: String,
+        after: Option<PageAfter>,
+        limit: NativeInt,
+        sender: Option<String>,
+    ) -> Result<Vec<FileRow>, MailError> {
         let addresses = self.local.account_addresses()?;
-        let options = doormat_core::SearchOptions::default();
+        let options = doormat_core::SearchOptions { include_trash: false, sender };
         let hits = self.local.search_files_page(&query, &options, self::limit(limit), page(after))?;
-        Ok(hits
-            .into_iter()
-            .map(|h| {
-                let account = address_of(&addresses, h.message.account_id);
-                FileRow {
-                    file: file(h.file),
-                    row: row(h.message, account),
-                    name_marks: marks(h.name_marks),
-                }
-            })
-            .collect())
+        Ok(file_rows(&addresses, hits))
+    }
+
+    /// [`search_files`](MailCore::search_files) with the top 4 senders of
+    /// every matching file on the first page (`after` nil), counted as for
+    /// messages: the "Only from" chips of Files mode.
+    pub fn search_files_page(
+        &self,
+        query: String,
+        sender: Option<String>,
+        after: Option<PageAfter>,
+        limit: NativeInt,
+    ) -> Result<FilePage, MailError> {
+        let addresses = self.local.account_addresses()?;
+        let options = doormat_core::SearchOptions { include_trash: false, sender };
+        let p = self.local.file_page(&query, &options, self::limit(limit), page(after))?;
+        Ok(FilePage {
+            files: file_rows(&addresses, p.files),
+            senders: sender_counts(p.senders),
+        })
+    }
+
+    /// Puts downloaded files under `path`, the app's caches folder (in
+    /// `<path>/files/<store id>/`), and returns that folder. Call it after
+    /// opening, before `start`; until then files go under
+    /// `~/Library/Caches/Doormat`. A folder inside the database's own is
+    /// refused: the cache is thrown away freely, the database never.
+    pub fn set_cache_directory(&self, path: String) -> Result<String, MailError> {
+        Ok(self.local.set_caches_dir(path)?.display().to_string())
     }
 
     /// Asks the sync thread to download attachment `id` into the cache;

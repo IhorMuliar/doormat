@@ -45,6 +45,10 @@ Accounts
                         instant mail is on (push connected, polling, or a
                         Gmail account that needs `account reauth` for it)
   account remove <id> [--forget-password]
+  account domains <id> [<domain>...]
+                        the domains any name of which the account sends
+                        (typed in the From picker as any-name@domain);
+                        none clears them. Not for Gmail accounts
   google-client import <file> [--name NAME] [--replace]
                         save a Google OAuth client (the JSON the Cloud console
                         downloads for a Desktop app client) in the Keychain,
@@ -72,15 +76,38 @@ Mail
                         --all rewrites even unchanged ones, which also
                         repairs a damaged search index
   list [inbox|junk|unseen-junk|kept|board] [-n N]
+  board [-n N]          the board: pins until a date (they come down by
+                        themselves after it), then pins until taken down
   show <id>             headers, readable text, numbered links
   dismiss <id>...       out of the inbox, kept forever (archive)
   trash <id>...         to Trash (the provider purges it)
   restore <id>...       back to the inbox (from Junk: tells the server it is not junk)
   junk <id>...          back to Junk (reported to the server as junk)
   keep <id>... / unkeep <id>...    flag / unflag (the Kept list)
-  pin <id>... / take-down <id>...  onto the board (flag, put away) / off it
+  pin <id>... / takedown <id>...   onto the board (flag, put away) / off it
   read <id>... / unread <id>...
-  search <words...> [--files] [-n N]
+  search <words...> [--files] [--trash] [--from ADDRESS] [-n N]
+  file <attachment-id>  download a file of a message (`show` lists their
+                        ids) into the cache and print where it is
+
+Writing
+  send --from A --to B [--to C]... [--subject S] [--file F]... [--delay S]
+                        send a new email; the text is read from stdin.
+                        After the delay (default 0) it goes at once and
+                        is never sent twice; until then `outbox cancel`
+                        takes it back
+  reply <id> [--from A] [--file F]... [--delay S]
+                        reply to a message (From: the address it was sent
+                        to, To: its sender, \"Re: \" subject); the text is
+                        read from stdin; a reply to mail on the mat puts
+                        it away
+  senders               the addresses and domains you can send from
+  outbox [cancel <entry>]
+                        sends and unsubscribes, waiting or done (kept a
+                        week); cancel takes one back while it waits
+  unsubscribe <id> [--delay S]
+                        one-click unsubscribe from a junk message's sender
+                        (only when trustworthy); the message is erased
 
 Measurement
   stats                 counts and store size, with and without originals
@@ -314,7 +341,143 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
             let ids = args.ids()?;
             show(&open()?, &ids)
         }
-        "dismiss" | "trash" | "restore" | "junk" | "keep" | "unkeep" | "pin" | "take-down" | "read" | "unread" => {
+        "board" => {
+            let n = args.number("-n", 50)?;
+            args.done()?;
+            board(&open()?, n)
+        }
+        "send" => {
+            let wait = !args.flag("--no-wait");
+            let from = args.value("--from")?;
+            let mut to = Vec::new();
+            while let Some(t) = args.value("--to")? {
+                to.push(t);
+            }
+            let subject = args.value("--subject")?.unwrap_or_default();
+            let files = file_args(args)?;
+            let delay = args.number("--delay", 0)?;
+            args.done()?;
+            let draft = doormat_core::Draft {
+                reply_to: None,
+                from,
+                from_is_arrival: false,
+                to,
+                subject,
+                text: read_text()?,
+                files,
+            };
+            let core = open()?;
+            let id = core.queue_send(&draft, std::time::Duration::from_secs(u64::from(delay)))?;
+            send_now(&core, id, delay, wait)
+        }
+        "reply" => {
+            let wait = !args.flag("--no-wait");
+            let from = args.value("--from")?;
+            let files = file_args(args)?;
+            let delay = args.number("--delay", 0)?;
+            let ids = args.ids()?;
+            let [id] = ids[..] else {
+                return Err(usage("reply to one message at a time"));
+            };
+            let core = open()?;
+            let mut draft = core.reply_draft(id)?;
+            if let Some(f) = from {
+                draft.from = Some(f);
+                draft.from_is_arrival = false;
+            }
+            let Some(sender) = draft.from.clone() else {
+                return Err(usage(
+                    "who is it from? none of its addresses is one you send from; give --from (see `doormat senders`)",
+                ));
+            };
+            draft.files = files;
+            draft.text = read_text()?;
+            eprintln!(
+                "From: {}{}\nTo: {}\nSubject: {}",
+                out::line(&sender),
+                if draft.from_is_arrival { " (the address it was sent to)" } else { "" },
+                out::line(&draft.to.join(", ")),
+                out::line(&draft.subject)
+            );
+            let entry = core.queue_send(&draft, std::time::Duration::from_secs(u64::from(delay)))?;
+            // As in the window: a reply to a letter on the mat puts it away.
+            if core.local().put_away_if_waiting(id)?.is_some() {
+                eprintln!("letter {id} put away");
+            }
+            send_now(&core, entry, delay, wait)
+        }
+        "senders" => {
+            args.done()?;
+            let c = open()?.senders()?;
+            for a in &c.addresses {
+                let kind = match a.kind {
+                    doormat_core::SenderKind::Account => "account",
+                    doormat_core::SenderKind::Identity => "identity",
+                    doormat_core::SenderKind::Arrival => "mail arrived at it",
+                };
+                println!("{}  ({kind}, sent by {})", out::line(&a.address), out::line(&a.account_address));
+            }
+            for d in &c.domains {
+                println!("any-name@{}  (account {})", out::line(&d.domain), d.account_id);
+            }
+            if c.addresses.is_empty() {
+                println!("no accounts yet");
+            }
+            Ok(())
+        }
+        "outbox" => {
+            let core = open()?;
+            match args.next().as_deref() {
+                None => {
+                    args.done()?;
+                    outbox(&core)
+                }
+                Some("cancel") => {
+                    let ids = args.ids()?;
+                    for id in ids {
+                        if core.cancel_outgoing(id)? {
+                            println!("outbox entry {id} taken back; nothing was sent");
+                        } else {
+                            println!("outbox entry {id} is already on its way or done; it cannot be taken back");
+                        }
+                    }
+                    Ok(())
+                }
+                Some(other) => Err(usage(format!("unknown outbox command {other:?}"))),
+            }
+        }
+        "unsubscribe" => {
+            let wait = !args.flag("--no-wait");
+            let delay = args.number("--delay", 0)?;
+            let ids = args.ids()?;
+            let [id] = ids[..] else {
+                return Err(usage("unsubscribe from one message's sender at a time"));
+            };
+            let core = open()?;
+            let entry = core.queue_unsubscribe(id, std::time::Duration::from_secs(u64::from(delay)))?;
+            eprintln!("message {id} erased");
+            send_now(&core, entry, delay, wait)
+        }
+        "file" => {
+            let wait = !args.flag("--no-wait");
+            let id: i64 = args
+                .next()
+                .and_then(|a| a.parse().ok())
+                .ok_or_else(|| usage("file needs an attachment id (`doormat show <message>` lists them)"))?;
+            args.done()?;
+            let core = open()?;
+            if let Some(dir) = std::env::var_os("DOORMAT_CACHES").filter(|d| !d.is_empty()) {
+                core.set_caches_dir(PathBuf::from(dir))?;
+            }
+            let path = waiting(wait, || match core.fetch_file(id) {
+                Err(doormat_core::CoreError::Invalid(why)) => Err(doormat_core::CoreError::Invalid(why)),
+                other => other,
+            })?;
+            println!("{}", path.display());
+            Ok(())
+        }
+        "dismiss" | "trash" | "restore" | "junk" | "keep" | "unkeep" | "pin" | "take-down" | "takedown" | "read"
+        | "unread" => {
             let action = match command {
                 "dismiss" => UserAction::Dismiss,
                 "trash" => UserAction::Trash,
@@ -323,7 +486,7 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
                 "keep" => UserAction::Keep,
                 "unkeep" => UserAction::Unkeep,
                 "pin" => UserAction::Pin,
-                "take-down" => UserAction::TakeDown,
+                "take-down" | "takedown" => UserAction::TakeDown,
                 "read" => UserAction::MarkSeen,
                 _ => UserAction::MarkUnseen,
             };
@@ -349,12 +512,15 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
         }
         "search" => {
             let files = args.flag("--files");
+            let trash = args.flag("--trash");
+            let from = args.value("--from")?;
             let n = args.number("-n", 50)?;
             let words: Vec<String> = args.rest.drain(..).collect();
             if words.is_empty() && !files {
                 return Err(usage("search for what?"));
             }
-            search(&open()?, &words.join(" "), files, n)
+            let options = doormat_core::SearchOptions { include_trash: trash, sender: from };
+            search(&open()?, &words.join(" "), files, &options, n)
         }
         "stats" => {
             args.done()?;
@@ -641,6 +807,20 @@ fn account(args: &mut Args, core: &Doormat, wait: bool) -> Res {
             }
             Ok(())
         }
+        Some("domains") => {
+            let id: i64 = args
+                .next()
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| usage("account domains needs an account id"))?;
+            let domains: Vec<String> = args.rest.drain(..).collect();
+            let set = core.set_send_domains(id, &domains)?;
+            if set.is_empty() {
+                println!("account {id} sends from its own addresses only");
+            } else {
+                println!("account {id} sends any name at: {}", out::line(&set.join(", ")));
+            }
+            Ok(())
+        }
         Some("remove") => {
             let forget = args.flag("--forget-password");
             let id: i64 = args
@@ -826,29 +1006,167 @@ fn list_cmd(core: &Doormat, list: MailList, n: u32) -> Res {
     Ok(())
 }
 
-fn search(core: &Doormat, query: &str, files: bool, n: u32) -> Res {
+fn search(core: &Doormat, query: &str, files: bool, options: &doormat_core::SearchOptions, n: u32) -> Res {
     let stdout = std::io::stdout();
     let mut w = BufWriter::new(stdout.lock());
     let width = out::width();
     let now = now();
-    if files {
-        let hits = core.search_files(query, n, None)?;
-        let idw = out::id_width(hits.iter().map(|h| h.message.id));
-        for h in &hits {
-            writeln!(w, "{}", out::file_row(h, idw, now, width))?;
+    let senders = if files {
+        let page = core.file_page(query, options, n, None)?;
+        let idw = out::id_width(page.files.iter().map(|h| h.message.id));
+        for h in &page.files {
+            writeln!(w, "{}  [file {}]", out::file_row(h, idw, now, width), h.file.id)?;
         }
-        if hits.is_empty() {
+        if page.files.is_empty() {
             writeln!(w, "no files match")?;
         }
+        page.senders
     } else {
-        let rows = core.search(query, n, None)?;
-        let idw = out::id_width(rows.iter().map(|r| r.id));
-        for r in &rows {
-            writeln!(w, "{}", out::row(r, idw, now, width, true))?;
+        let page = core.search_page(query, options, n, None)?;
+        let idw = out::id_width(page.hits.iter().map(|h| h.summary.id));
+        for h in &page.hits {
+            writeln!(w, "{}", out::row(&h.summary, idw, now, width, true))?;
+            if !h.hit_line.is_empty() {
+                writeln!(w, "{:idw$}  {}", "", out::cut(&out::line(&h.hit_line), width.unwrap_or(100).saturating_sub(idw + 2)))?;
+            }
+            if let Some(l) = &h.link {
+                writeln!(w, "{:idw$}  {} -> {}", "", out::line(&l.label), out::line(&l.url))?;
+            }
         }
-        if rows.is_empty() {
-            writeln!(w, "nothing matches")?;
+        if page.hits.is_empty() {
+            writeln!(w, "nothing matches; the start of a word is enough")?;
         }
+        page.senders
+    };
+    if senders.len() >= 2 && options.sender.is_none() {
+        let chips: Vec<String> = senders
+            .iter()
+            .map(|c| format!("{} {}", out::line(c.name.as_deref().unwrap_or(&c.email)), c.messages))
+            .collect();
+        writeln!(w, "only from (--from): {}", chips.join(" · "))?;
+    }
+    w.flush()?;
+    Ok(())
+}
+
+/// `--file F`, as often as given.
+fn file_args(args: &mut Args) -> Res<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    while let Some(f) = args.value("--file")? {
+        files.push(PathBuf::from(f));
+    }
+    Ok(files)
+}
+
+/// A message's text from standard input (nothing on a terminal: an empty
+/// text is fine).
+fn read_text() -> Res<String> {
+    if std::io::stdin().is_terminal() {
+        eprintln!("type the text, then Ctrl-D");
+    }
+    let mut text = String::new();
+    std::io::stdin().read_to_string(&mut text)?;
+    Ok(text.replace("\r\n", "\n"))
+}
+
+/// Waits out the take-back window, then sends outbox entry `id` now (a
+/// flush) and says how it went.
+fn send_now(core: &Doormat, id: i64, delay: u32, wait: bool) -> Res {
+    if delay > 0 {
+        eprintln!("outbox entry {id}: going in {delay} s; `doormat outbox cancel {id}` takes it back until then");
+        std::thread::sleep(std::time::Duration::from_secs(u64::from(delay)) + std::time::Duration::from_millis(200));
+    }
+    let outcomes = waiting(wait, || core.flush())?;
+    let entry = core.outbox()?.into_iter().find(|e| e.id.0 == id);
+    let account_error = outcomes
+        .iter()
+        .find_map(|o| o.result.as_ref().err().map(|e| format!("{}: {}", o.address, e.message)));
+    match entry.map(|e| (e.state, e.last_error)) {
+        Some((doormat_core::OutboxState::Sent, _)) => {
+            println!("outbox entry {id}: sent");
+            Ok(())
+        }
+        Some((doormat_core::OutboxState::Failed, why)) => {
+            Err(Fail::from(format!("outbox entry {id}: not sent: {}", why.unwrap_or_default())))
+        }
+        Some((doormat_core::OutboxState::Cancelled, _)) => {
+            println!("outbox entry {id}: taken back, nothing was sent");
+            Ok(())
+        }
+        Some((_, why)) => {
+            let why = why.or(account_error).unwrap_or_else(|| "not due yet".into());
+            println!(
+                "outbox entry {id}: not sent yet ({}); the app's sync or `doormat flush` tries again, and never sends it twice",
+                out::line(&why)
+            );
+            Ok(())
+        }
+        None => Err(Fail::from(format!("outbox entry {id} is gone"))),
+    }
+}
+
+fn outbox(core: &Doormat) -> Res {
+    let entries = core.outbox()?;
+    if entries.is_empty() {
+        println!("the outbox is empty");
+    }
+    for e in entries {
+        let state = match e.state {
+            doormat_core::OutboxState::Queued => "waiting",
+            doormat_core::OutboxState::Sending => "sending (asks the server before any retry)",
+            doormat_core::OutboxState::Sent => "sent",
+            doormat_core::OutboxState::Failed => "failed",
+            doormat_core::OutboxState::Cancelled => "taken back",
+        };
+        let what = match e.kind {
+            doormat_core::OutboxKind::Send => {
+                let v: serde_json::Value = serde_json::from_str(&e.payload).unwrap_or_default();
+                format!(
+                    "send from {} to {}: {}",
+                    v["from"].as_str().unwrap_or("?"),
+                    v["to"].as_array().map(|t| t.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+                    v["subject"].as_str().unwrap_or("")
+                )
+            }
+            doormat_core::OutboxKind::Unsubscribe => {
+                let v: serde_json::Value = serde_json::from_str(&e.payload).unwrap_or_default();
+                format!("unsubscribe {}", v["url"].as_str().unwrap_or("?"))
+            }
+        };
+        let mut line = format!("{:>4}  {}  {state}, {} attempt(s), due {}", e.id.0, out::line(&what), e.attempts, out::long_date(e.not_before));
+        if let Some(err) = e.last_error.filter(|_| e.state != doormat_core::OutboxState::Sent) {
+            line.push_str(&format!("; last: {}", out::line(&err)));
+        }
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn board(core: &Doormat, n: u32) -> Res {
+    let b = core.board(n)?;
+    let stdout = std::io::stdout();
+    let mut w = BufWriter::new(stdout.lock());
+    let width = out::width();
+    let now = now();
+    let idw = out::id_width(b.dated.iter().chain(&b.undated).map(|r| r.id));
+    if b.dated.is_empty() && b.undated.is_empty() {
+        writeln!(w, "Nothing pinned.")?;
+    }
+    if !b.dated.is_empty() {
+        writeln!(w, "Until a date · comes down by itself")?;
+        for r in &b.dated {
+            let until = r.until.map(|u| format!("  until {}", out::long_date(u).split(' ').take(3).collect::<Vec<_>>().join(" "))).unwrap_or_default();
+            writeln!(w, "{}{until}", out::row(r, idw, now, width.map(|x| x.saturating_sub(until.len())), false))?;
+        }
+    }
+    if !b.undated.is_empty() {
+        writeln!(w, "Until you take it down")?;
+        for r in &b.undated {
+            writeln!(w, "{}", out::row(r, idw, now, width, false))?;
+        }
+    }
+    if b.inbox_count > 0 {
+        writeln!(w, "({} on the mat)", b.inbox_count)?;
     }
     w.flush()?;
     Ok(())
@@ -917,13 +1235,30 @@ fn show(core: &Doormat, ids: &[i64]) -> Res {
             .files
             .iter()
             .filter(|f| !f.inline)
-            .map(|f| format!("{} ({})", f.name.as_deref().map_or_else(|| "(unnamed)".to_owned(), out::line), out::size(f.size)))
+            .map(|f| {
+                format!(
+                    "{} ({}, file {})",
+                    f.name.as_deref().map_or_else(|| "(unnamed)".to_owned(), out::line),
+                    out::size(f.size),
+                    f.id
+                )
+            })
             .collect();
         if !files.is_empty() {
             writeln!(w, "Files:    {}", files.join(", "))?;
         }
-        if m.list_unsubscribe.is_some() {
-            writeln!(w, "Unsubscribe: offered by the sender")?;
+        if m.unsubscribe.is_some() {
+            writeln!(w, "Unsubscribe: trustworthy one-click (`doormat unsubscribe {id}`)")?;
+        } else if m.list_unsubscribe.is_some() {
+            writeln!(w, "Unsubscribe: offered by the sender, not trustworthy")?;
+        }
+        if !m.reasons.is_empty() {
+            writeln!(
+                w,
+                "Junk:     {}{}",
+                m.reason_source.as_deref().map(|s| format!("{}: ", out::line(s))).unwrap_or_default(),
+                out::line(&m.reasons.join("; "))
+            )?;
         }
         if let (doormat_core::Location::Junk, Some(r)) = (m.summary.location, &m.spam_report) {
             writeln!(w, "Spam report: {}", out::cut(&out::line(r.trim()), 300))?;
