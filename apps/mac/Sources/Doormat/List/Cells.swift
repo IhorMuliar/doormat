@@ -3,6 +3,9 @@ import DoormatKit
 
 /// One mail row: sender, account, attachment mark, one-time code and time
 /// on the first line; subject and the first line of the text on the second.
+/// A junk row has its sender in a lighter weight, the "can unsubscribe" tag
+/// when its sender has a trustworthy unsubscribe, and a third line with the
+/// reason it is junk ("Gmail: SPF pass").
 ///
 /// Plain labels with system colours, laid out by hand in `layout()` (no Auto
 /// Layout on a reused cell): the labels' colours follow the table's
@@ -10,12 +13,12 @@ import DoormatKit
 final class RowCell: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("row")
     static let height: CGFloat = 44
+    /// What a junk row's reason line adds.
+    static let reasonHeight: CGFloat = 16
 
-    /// A row's height (a junk row with a reason line may be taller).
+    /// A row's height (a junk row with a reason line is taller).
     static func height(for row: MailRow) -> CGFloat {
-        // CONTRACT STUB (junk): the reason line's height for junk rows.
-        _ = row
-        return height
+        JunkText.reasonLine(for: row) == nil ? height : height + reasonHeight
     }
 
     private let sender = RowCell.label(size: NSFont.systemFontSize, color: .labelColor)
@@ -26,7 +29,12 @@ final class RowCell: NSTableCellView {
     private let clip = NSImageView()
     /// The code C copies, in the accent colour (the prototype's code chip).
     private let code = RowCell.label(size: NSFont.smallSystemFontSize, color: .controlAccentColor)
-    private var seen: Bool?
+    /// Junk: "can unsubscribe", and the reason line.
+    private let unsubscribeTag = RowCell.label(size: NSFont.smallSystemFontSize, color: .systemOrange)
+    private let why = RowCell.label(size: NSFont.smallSystemFontSize, color: .systemOrange)
+    /// The tag's text never changes: measured once.
+    private var tagWidth: CGFloat = 0
+    private var weight: NSFont.Weight?
 
     init() {
         super.init(frame: .zero)
@@ -36,7 +44,11 @@ final class RowCell: NSTableCellView {
         clip.contentTintColor = .secondaryLabelColor
         time.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
         code.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
-        for view in [sender, account, time, subject, preview, clip, code] { addSubview(view) }
+        unsubscribeTag.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize - 1, weight: .regular)
+        unsubscribeTag.stringValue = JunkText.canUnsubscribe
+        why.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        tagWidth = Self.fit(unsubscribeTag)
+        for view in [sender, account, time, subject, preview, clip, code, unsubscribeTag, why] { addSubview(view) }
     }
 
     required init?(coder: NSCoder) { fatalError("RowCell is built in code") }
@@ -45,9 +57,11 @@ final class RowCell: NSTableCellView {
 
     func show(_ row: MailRow) {
         sender.stringValue = row.senderName
-        if seen != row.seen {
-            seen = row.seen
-            sender.font = .systemFont(ofSize: NSFont.systemFontSize, weight: row.seen ? .regular : .semibold)
+        // Unseen mail in bold; junk a step lighter than mail on the mat.
+        let weight: NSFont.Weight = row.seen ? .regular : row.place == .junk ? .medium : .semibold
+        if self.weight != weight {
+            self.weight = weight
+            sender.font = .systemFont(ofSize: NSFont.systemFontSize, weight: weight)
         }
         account.stringValue = row.account
         time.stringValue = TimeLabel.string(for: row.receivedAt)
@@ -56,6 +70,10 @@ final class RowCell: NSTableCellView {
         clip.isHidden = !row.hasAttachment
         code.stringValue = row.code ?? ""
         code.isHidden = row.code == nil
+        unsubscribeTag.isHidden = JunkText.tag(for: row) == nil
+        let reason = JunkText.reasonLine(for: row)
+        why.stringValue = reason ?? ""
+        why.isHidden = reason == nil
         needsLayout = true
     }
 
@@ -72,16 +90,20 @@ final class RowCell: NSTableCellView {
         x += senderW + gap
         let clipW: CGFloat = clip.isHidden ? 0 : 14
         let codeW: CGFloat = code.isHidden ? 0 : Self.fit(code) + gap
-        let accountW = max(0, min(Self.fit(account), timeX - gap - x - clipW - codeW))
+        let tagW: CGFloat = unsubscribeTag.isHidden ? 0 : tagWidth + gap
+        let accountW = max(0, min(Self.fit(account), timeX - gap - x - clipW - codeW - tagW))
         account.frame = NSRect(x: x, y: line1 + 2, width: accountW, height: 15)
         x += accountW + (clip.isHidden ? 0 : 4)
         clip.frame = NSRect(x: x, y: line1 + 2, width: 12, height: 14)
         x += clipW + gap
         code.frame = NSRect(x: x, y: line1 + 2, width: max(0, min(codeW - gap, timeX - gap - x)), height: 15)
+        x += codeW
+        unsubscribeTag.frame = NSRect(x: x, y: line1 + 2, width: max(0, min(tagW - gap, timeX - gap - x)), height: 15)
         let subjectW = min(Self.fit(subject), w - 2 * pad)
         subject.frame = NSRect(x: pad, y: line2, width: subjectW, height: 17)
         let previewX = pad + subjectW + 4
         preview.frame = NSRect(x: previewX, y: line2, width: max(0, w - pad - previewX), height: 17)
+        why.frame = NSRect(x: pad, y: line2 + 19, width: max(0, w - 2 * pad), height: 15)
     }
 
     /// The width a label needs to draw its text whole. Its intrinsic width
@@ -101,7 +123,7 @@ final class RowCell: NSTableCellView {
     }
 }
 
-/// "Junk · 2   look once, then it goes by itself."
+/// "Junk · 2 · look once, then it goes by itself"
 final class HeadingCell: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("heading")
     static let height: CGFloat = 30
@@ -119,11 +141,12 @@ final class HeadingCell: NSTableCellView {
     override var isFlipped: Bool { true }
 
     func show(count: Int) {
-        let text = NSMutableAttributedString(string: "Junk · \(count)", attributes: [
+        let heading = JunkText.heading(count: count)
+        let text = NSMutableAttributedString(string: heading.title, attributes: [
             .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold),
             .foregroundColor: NSColor.secondaryLabelColor,
         ])
-        text.append(NSAttributedString(string: "   look once, then it goes by itself", attributes: [
+        text.append(NSAttributedString(string: heading.note, attributes: [
             .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
             .foregroundColor: NSColor.secondaryLabelColor,
         ]))
@@ -139,7 +162,8 @@ final class HeadingCell: NSTableCellView {
 /// The open letter under its row: who it came from and was sent to, a note
 /// when the mail is made of pictures, the readable text in a read-only
 /// `NSTextView` (the system's selection, ⌘C through the Edit menu, links that
-/// open in the default browser), and the attached files' names. A one-time
+/// open in the default browser), for junk every reason it is junk, and the
+/// attached files' names. A one-time
 /// code is shown large above the text, as in the prototype's letter.
 ///
 /// Links open only for http, https and mailto; anything else a mail can
@@ -151,6 +175,8 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
     private let code = RowCell.label(size: 22, color: .labelColor)
     private let note = NSTextField(wrappingLabelWithString: "")
     private let files = NSTextField(wrappingLabelWithString: "")
+    /// Junk: every reason it is junk, one per line, under the text.
+    private let reasons = NSTextField(wrappingLabelWithString: "")
     private let rule = RuleView()
     private let text: NSTextView
     private var shown: (id: Int64, state: CatchUpModel.LetterState?)?
@@ -189,8 +215,10 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
             label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
             label.textColor = .secondaryLabelColor
         }
+        reasons.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        reasons.textColor = .systemOrange
         code.font = .monospacedSystemFont(ofSize: 22, weight: .medium)
-        for view in [rule, meta, code, note, text, files] as [NSView] { addSubview(view) }
+        for view in [rule, meta, code, note, text, reasons, files] as [NSView] { addSubview(view) }
     }
 
     required init?(coder: NSCoder) { fatalError("LetterCell is built in code") }
@@ -209,11 +237,13 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
             files.stringValue = letter.files
                 .map { "\($0.name) · \(ByteCountFormatter.string(fromByteCount: $0.size, countStyle: .file))" }
                 .joined(separator: "\n")
+            reasons.stringValue = JunkText.reasons(for: row, in: letter).map { "• \($0)" }.joined(separator: "\n")
         case .failed(let problem):
             meta.stringValue = row.senderEmail
             note.stringValue = ""
             text.textStorage?.setAttributedString(Self.plain(problem, color: .secondaryLabelColor))
             files.stringValue = ""
+            reasons.stringValue = ""
         case .loading, nil:
             // Only for the moment before the text arrives; usually it was
             // prefetched when the row was selected.
@@ -221,11 +251,13 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
             note.stringValue = ""
             text.textStorage?.setAttributedString(Self.plain(row.preview, color: .secondaryLabelColor))
             files.stringValue = ""
+            reasons.stringValue = ""
         }
         code.stringValue = row.code ?? ""
         code.isHidden = row.code == nil
         note.isHidden = note.stringValue.isEmpty
         files.isHidden = files.stringValue.isEmpty
+        reasons.isHidden = reasons.stringValue.isEmpty
         needsLayout = true
     }
 
@@ -242,6 +274,7 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
         var h: CGFloat = 4 + 15 + Self.gap + textHeight
         if !code.isHidden { h += Self.codeHeight + Self.gap }
         if !note.isHidden { h += Self.gap + labelHeight(note, inner) }
+        if !reasons.isHidden { h += Self.gap + labelHeight(reasons, inner) }
         if !files.isHidden { h += Self.gap + labelHeight(files, inner) }
         h += 12
         measured = (width, h, textHeight)
@@ -268,6 +301,12 @@ final class LetterCell: NSTableCellView, NSTextViewDelegate {
         let textHeight = measured?.text ?? 0
         text.frame = NSRect(x: Self.left, y: y, width: inner, height: textHeight)
         y += textHeight
+        if !reasons.isHidden {
+            y += Self.gap
+            let h = labelHeight(reasons, inner)
+            reasons.frame = NSRect(x: Self.left, y: y, width: inner, height: h)
+            y += h
+        }
         if !files.isHidden {
             y += Self.gap
             let h = labelHeight(files, inner)
