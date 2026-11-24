@@ -267,6 +267,12 @@ pub enum BackendError {
     /// the account is fine: the action is retried later and the others go.
     #[error("refused: {0}")]
     Refused(String),
+    /// For [`Backend::send`] only: the request that hands the message over
+    /// was never written (the sign-in or its token refresh failed, the
+    /// name did not resolve, no connection was made, a rate limit answered
+    /// before the upload). Nothing left this Mac; trying again is safe.
+    #[error("nothing was sent: {0}")]
+    NotSent(String),
 }
 
 pub type BackendResult<T> = Result<T, BackendError>;
@@ -367,12 +373,16 @@ pub trait Backend: Send + Sync {
     /// `$seen`, then `EmailSubmission/set`; Gmail: `messages.send`, which
     /// files it itself). Returns the provider's id of the sent copy.
     ///
-    /// Not idempotent: the caller never calls it twice for one message
-    /// without asking [`find_sent`](Backend::find_sent) first, unless the
-    /// earlier attempt ended in an answer that says nothing was sent
-    /// ([`BackendError::Refused`], [`BackendError::Auth`],
-    /// [`BackendError::Config`]). A [`BackendError::Network`] or
-    /// [`BackendError::Protocol`] error means the outcome is unknown.
+    /// Not idempotent: the caller calls it again for one message only when
+    /// the earlier attempt is certain to have sent nothing:
+    /// [`BackendError::NotSent`] (the request was never written),
+    /// [`BackendError::RateLimited`], [`BackendError::Auth`] or
+    /// [`BackendError::Config`]. [`BackendError::Refused`] is the server
+    /// reading the message and saying no. Anything else (a
+    /// [`BackendError::Network`] or [`BackendError::Protocol`] error after
+    /// the request started going out) means the outcome is unknown: the
+    /// caller then only asks [`find_sent`](Backend::find_sent), never sends
+    /// again.
     fn send(&self, message: &Outgoing) -> impl Future<Output = BackendResult<RemoteId>> + Send {
         let _ = message;
         std::future::ready(Err(BackendError::Refused("this backend cannot send mail".into())))

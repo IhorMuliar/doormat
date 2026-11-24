@@ -75,7 +75,7 @@ pub enum SendFailure {
 /// `Unknown`, which costs a question to the server, never a second copy.
 pub fn classify_send_error(e: &BackendError) -> SendFailure {
     match e {
-        BackendError::RateLimited => SendFailure::NothingSent,
+        BackendError::RateLimited | BackendError::NotSent(_) => SendFailure::NothingSent,
         BackendError::Auth(_) | BackendError::Config(_) => SendFailure::Account,
         BackendError::Refused(m) => match m.find(NOTHING_SENT) {
             Some(i) => {

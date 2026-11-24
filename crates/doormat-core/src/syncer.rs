@@ -504,7 +504,7 @@ impl<C: Connector> Drop for Syncer<C> {
 pub fn error_kind(e: &CoreError) -> ErrorKind {
     match e {
         CoreError::Backend { source, .. } => match source {
-            BackendError::Network(_) => ErrorKind::Offline,
+            BackendError::Network(_) | BackendError::NotSent(_) => ErrorKind::Offline,
             BackendError::Auth(_) => ErrorKind::PasswordRefused,
             BackendError::RateLimited => ErrorKind::ServerBusy,
             BackendError::Config(_) => ErrorKind::Settings,
