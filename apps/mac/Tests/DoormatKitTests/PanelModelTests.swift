@@ -269,6 +269,38 @@ struct CallbackThreadTests {
     }
 }
 
+/// Every call that reads files or writes the outbox goes through the app's
+/// worker, never the main thread.
+@MainActor
+struct WorkerThreadTests {
+    @Test func sendingDraftsAndFilesNeverTouchTheCoreFromTheMainThread() async throws {
+        let core = FakeMailCore(sample: .desk, now: Date(), storeID: "worker-\(UUID().uuidString)")
+        let worker = SerialCoreWorker()
+        let list = CatchUpModel(core: core, worker: worker, toastDuration: .seconds(3600))
+        let panel = PanelModel(list: list)
+        list.start()
+        #expect(worker.waitUntilIdle(timeout: .seconds(5)))
+        panel.handle(.write)
+        panel.compose.choose("me@gmail.example")
+        panel.compose.setTo("friend@example.org")
+        panel.compose.setText("Hello")
+        panel.handle(.send)
+        try await wait { core.outgoingState(1) == nil && worker.waitUntilIdle(timeout: .seconds(1)) }
+        DispatchQueue.global().async { core.failOutgoing(1, "Offline.") }
+        try await wait { panel.compose.text == "Hello" }
+        panel.handle(.send)
+        try await wait { core.isDiscarded(1) }
+        #expect(core.isDiscarded(1))
+        #expect(core.mainThreadCalls.isEmpty, "\(core.mainThreadCalls)")
+        core.stop()
+    }
+
+    private func wait(_ done: @MainActor () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(5)
+        while !done(), Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+    }
+}
+
 /// The list's hooks that other parts call to show a row or end the
 /// notification's letter.
 @MainActor

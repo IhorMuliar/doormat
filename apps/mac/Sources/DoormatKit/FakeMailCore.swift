@@ -55,6 +55,8 @@ public final class FakeMailCore: MailCore {
         var kind: Kind
         var due: Date
         var state: OutgoingState?
+        /// The window has the draft of this failed or taken-back send back.
+        var discarded = false
     }
 
     struct State: Sendable {
@@ -85,6 +87,9 @@ public final class FakeMailCore: MailCore {
         /// Downloaded files, by attachment id.
         var cached: [Int64: URL] = [:]
         var fetches: [Int64] = []
+        /// Calls that read files or write the outbox made on the main
+        /// thread (there must be none).
+        var mainThreadCalls: [String] = []
     }
 
     let state = Mutex(State())

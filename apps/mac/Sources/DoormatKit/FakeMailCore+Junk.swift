@@ -5,6 +5,7 @@ import Foundation
 // cancelled (taking it back is `cancelOutgoing` and then `apply(.junk)`).
 extension FakeMailCore {
     public func unsubscribe(id: Int64, delay: TimeInterval) throws -> Int64 {
+        noteMainThread("unsubscribe")
         try state.withLock { s in
             if s.refuseNext {
                 s.refuseNext = false

@@ -183,6 +183,7 @@ public final class PanelModel {
     public func panelShown() {
         isShown = true
         partShown()
+        compose.panelShown()
     }
 
     /// The part on screen may have changed while the panel is shown (the

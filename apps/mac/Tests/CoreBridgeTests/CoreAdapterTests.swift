@@ -61,6 +61,16 @@ struct ConvertTests {
         #expect(LinkRanges.nsRange(of: letter.links[0], in: letter.text).map { (letter.text as NSString).substring(with: $0) } == "Track parcel")
     }
 
+    @Test func draftsKeepTheirSendingAccountBothWays() {
+        let kit = DoormatKit.Draft.make(replyTo: 4, from: "me@doormat.test", fromIsArrival: true, to: ["a@x.example"],
+                                        subject: "Re: s", text: "t", files: [URL(fileURLWithPath: "/tmp/a.pdf")],
+                                        account: "owner@gmail.example")
+        let core = Convert.draft(kit)
+        #expect(core.account == "owner@gmail.example")
+        #expect(Convert.draft(core) == kit)
+        #expect(Convert.draft(Convert.draft(DoormatKit.Draft.new)).account == nil)
+    }
+
     @Test func snapshotsKeepRowsAndCountsTogether() {
         let snapshot = Convert.catchUp(DoormatCore.CatchUp(rows: [coreRow()], counts: DoormatCore.Counts(inbox: 1, junkUnseen: 0)))
         #expect(snapshot.rows == [Convert.row(coreRow())])

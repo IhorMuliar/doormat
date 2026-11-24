@@ -43,6 +43,9 @@ public final class UnavailableCore: MailCore {
     public func send(_ draft: Draft, delay: TimeInterval) throws -> Int64 { throw Unavailable(reason: reason) }
     public func unsubscribe(id: Int64, delay: TimeInterval) throws -> Int64 { throw Unavailable(reason: reason) }
     public func cancelOutgoing(id: Int64) throws -> Bool { throw Unavailable(reason: reason) }
+    public func unfinishedDrafts() throws -> [UnfinishedDraft] { throw Unavailable(reason: reason) }
+    public func discardOutgoing(id: Int64) throws -> Bool { throw Unavailable(reason: reason) }
+    public func sendingAccount(from: String, preferring: String?) throws -> String? { throw Unavailable(reason: reason) }
 
     /// Nothing ever arrives without a store; only the state is reported.
     public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (SyncState) -> Void,

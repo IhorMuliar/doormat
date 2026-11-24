@@ -17,7 +17,8 @@ public struct Toast: Equatable, Sendable {
 public final class Toaster {
     public private(set) var toast: Toast?
 
-    @ObservationIgnored private let duration: Duration
+    /// How long a toast, and the "Take back" it offers, stays.
+    @ObservationIgnored public let duration: Duration
     @ObservationIgnored private var serial = 0
     @ObservationIgnored private var task: Task<Void, Never>?
 

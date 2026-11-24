@@ -424,6 +424,144 @@ struct ComposeModelTests {
         #expect(compose.to == "first@example.org")
     }
 
+    // MARK: A draft is never lost
+
+    @Test func aFailedSendsDraftIsLetGoOnlyOnceItIsSentAgain() throws {
+        panel.handle(.write)
+        compose.choose("me@gmail.example")
+        compose.setTo("friend@example.org")
+        compose.setText("Friday?")
+        panel.handle(.send)
+        worker.drain()
+        core.failOutgoing(1, "It may not have been sent. Look in Sent before sending it again.")
+        worker.drain()
+        #expect(toast == "Not sent: It may not have been sent. Look in Sent before sending it again.")
+        #expect(compose.text == "Friday?")
+        #expect(!core.isDiscarded(1), "kept by the core while the draft is on screen")
+        panel.handle(.send)
+        worker.drain()
+        #expect(core.isDiscarded(1), "sent again: let go")
+        core.releaseOutgoing()
+        #expect(core.sentDrafts.map(\.text) == ["Friday?"])
+    }
+
+    @Test func aSendTakenBackKeepsItsDraftUntilItIsSentAgain() {
+        replyToMeta()
+        compose.setText("Wait.")
+        panel.handle(.send)
+        worker.drain()
+        panel.handle(.takeBack)
+        worker.drain()
+        #expect(core.outgoingState(1) == .cancelled)
+        #expect(!core.isDiscarded(1))
+        #expect(compose.text == "Wait.")
+        panel.handle(.send)
+        worker.drain()
+        #expect(core.isDiscarded(1))
+    }
+
+    @Test func aSendQueuedBeforeTheAppStartedThatFailsNowComesBackAtOnce() throws {
+        let draft = Draft(replyTo: nil, from: "me@gmail.example", fromIsArrival: false, to: ["friend@example.org"],
+                          subject: "Lunch", text: "Friday?", files: [], account: "me@gmail.example")
+        let id = try core.send(draft, delay: 3600)
+        core.failOutgoing(id, "The server refused the message.")
+        worker.drain()
+        #expect(toast == "Not sent: The server refused the message.")
+        #expect(panel.view == .write)
+        #expect(compose.from == "me@gmail.example")
+        #expect(compose.to == "friend@example.org")
+        #expect(compose.subject == "Lunch")
+        #expect(compose.text == "Friday?")
+        // Heard twice: it comes back once.
+        list.say("Other.", canTakeBack: false)
+        list.feed.outgoing(id, .failed("Again."))
+        worker.drain()
+        #expect(toast == "Other.")
+    }
+
+    @Test func draftsLeftFromBeforeTheAppStartedWaitForThePanelThenTheNewestOpens() throws {
+        let core = FakeMailCore(sample: .desk, now: now)
+        let older = try core.send(Draft(replyTo: nil, from: "me@gmail.example", fromIsArrival: false,
+                                        to: ["a@example.org"], subject: "Older", text: "One.", files: []), delay: 3600)
+        let newer = try core.send(Draft(replyTo: nil, from: "me@work.example", fromIsArrival: false,
+                                        to: ["b@example.org"], subject: "Newer", text: "Two.", files: []), delay: 3600)
+        core.failOutgoing(older, "It may not have been sent. Look in Sent before sending it again.")
+        _ = try core.cancelOutgoing(id: newer)
+        let worker = ManualWorker()
+        let list = CatchUpModel(core: core, worker: worker, toastDuration: .seconds(3600))
+        let panel = PanelModel(list: list)
+        list.start()
+        worker.drain()
+        #expect(panel.compose.draft == nil, "quiet until the panel is shown")
+        #expect(panel.compose.leftOverCount == 2)
+        panel.panelShown()
+        #expect(panel.compose.text == "Two.", "the newest first")
+        #expect(list.toast?.text == "Back in your draft. Nothing was sent.")
+        #expect(panel.view == .write)
+        panel.handle(.send)
+        worker.drain()
+        #expect(core.isDiscarded(newer))
+        #expect(panel.compose.text == "One.", "then the next")
+        #expect(list.toast?.text == "Not sent: It may not have been sent. Look in Sent before sending it again.")
+        #expect(!core.isDiscarded(older))
+        panel.panelShown()
+        #expect(panel.compose.text == "One.", "shown again: nothing new opens")
+    }
+
+    @Test func aKeptDraftClosedIsLetGoOnlyAfterItsTakeBackWindow() async throws {
+        let core = FakeMailCore(sample: .desk, now: now)
+        let worker = ManualWorker()
+        let list = CatchUpModel(core: core, worker: worker, toastDuration: .milliseconds(100))
+        let panel = PanelModel(list: list)
+        list.start()
+        worker.drain()
+        for id in [Int64(1), 2] {
+            _ = try core.send(Draft(replyTo: nil, from: "me@gmail.example", fromIsArrival: false,
+                                    to: ["a@example.org"], subject: "S\(id)", text: "", files: []), delay: 3600)
+            core.failOutgoing(id, "Offline.")
+            worker.drain()
+        }
+        #expect(panel.compose.subject == "S1")
+        // Closed even with nothing written: it can be taken back.
+        panel.handle(.escape)
+        #expect(panel.compose.subject == "S2", "the next one opens")
+        #expect(list.toast?.text == "Not sent: Offline.", "saying why it is back")
+        panel.handle(.escape)
+        #expect(panel.handle(.takeBack), "Z brings S2 back within its window")
+        try await Task.sleep(for: .milliseconds(400))
+        worker.drain()
+        #expect(core.isDiscarded(1), "S1's window passed")
+        #expect(!core.isDiscarded(2), "S2 was taken back")
+        #expect(panel.compose.subject == "S2")
+        panel.handle(.escape)
+        let depth = list.undoDepth
+        try await Task.sleep(for: .milliseconds(400))
+        worker.drain()
+        #expect(core.isDiscarded(2))
+        #expect(list.undoDepth == depth - 1, "no longer offered by Z")
+    }
+
+    // MARK: Which account sends a reply
+
+    @Test func aReplyMovesToTheAccountThatCanSendItsFromAndSaysSo() throws {
+        replyToMeta()
+        #expect(compose.account == Sample.own, "the account that received it")
+        compose.togglePicker()
+        compose.choose("me@work.example")
+        worker.drain()
+        #expect(compose.account == "me@work.example")
+        #expect(toast == "This reply goes through me@work.example: me@mydomain.example cannot send as me@work.example.")
+        compose.togglePicker()
+        compose.choose("facebook@mydomain.example")
+        worker.drain()
+        #expect(compose.account == Sample.own, "back to the receiving account, which can")
+        compose.setText("Hi.")
+        panel.handle(.send)
+        worker.drain()
+        core.releaseOutgoing()
+        #expect(core.sentDrafts.first?.account == Sample.own)
+    }
+
     // MARK: Esc
 
     @Test func escClosesAnEmptyDraftQuietly() {

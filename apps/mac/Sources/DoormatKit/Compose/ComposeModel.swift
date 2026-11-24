@@ -16,6 +16,18 @@ import Synchronization
 /// letter leaves the screen moves to the write sheet. A draft that comes
 /// back while another is open waits and opens when that one is done.
 ///
+/// A draft whose send did not go out (failed, may not have been sent, taken
+/// back) is kept by the core, files and all, until this model says it has
+/// it back (`discardOutgoing`): only once the draft was on screen and was
+/// then sent again, or closed by the owner and its "Draft closed." take-back
+/// window passed. A failure reported while the app runs brings its draft
+/// back at once; drafts left from before the app started wait quietly and
+/// the newest opens when the owner next opens the panel.
+///
+/// A reply goes through the account that received the letter. When the
+/// owner picks or types a From that account cannot send as, the reply moves
+/// to the account that can, and the toast says so.
+///
 /// A reply is written in place while its letter is on screen (the list's
 /// open row, the letter a notification opened, a letter the board or
 /// search opened); when the letter leaves the screen (a sync moved it, the
@@ -81,6 +93,13 @@ public final class ComposeModel: PanelPart {
         var alias: String
         var arrival: String?
         var picking: Bool
+        /// The outbox entry whose kept draft this is: discarded once the
+        /// draft is sent again or closed for good.
+        var entry: Int64? = nil
+        /// A reply's receiving account.
+        var receiving: String? = nil
+        /// Why it came back, said when it opens from the queue.
+        var reason: String? = nil
     }
 
     /// A send in the outbox: its take-back entry and the draft it was.
@@ -94,12 +113,22 @@ public final class ComposeModel: PanelPart {
     /// Sends this part queued and has not heard the end of, by outbox id.
     @ObservationIgnored private var queued: [Int64: Queued] = [:]
     @ObservationIgnored private var serial = 0
+    /// The open draft's kept outbox entry and its receiving account (see `Kept`).
+    @ObservationIgnored private var entry: Int64?
+    @ObservationIgnored private var receiving: String?
+    /// Outbox entries whose drafts this model has (open, waiting, closed
+    /// within their take-back window), so none comes back twice.
+    @ObservationIgnored private var known: Set<Int64> = []
+    /// Drafts left from before the app started, newest first, until the
+    /// panel is next shown.
+    @ObservationIgnored private var leftOver: [Kept] = []
 
     public init(core: any MailCore, worker: any CoreWorker, list: CatchUpModel) {
         self.core = core
         self.worker = worker
         self.list = list
         list.feed.onOutgoing { [weak self] id, state in self?.outgoing(id, state) }
+        loadUnfinished()
     }
 
     // MARK: Derived
@@ -163,6 +192,13 @@ public final class ComposeModel: PanelPart {
     /// The domains any name can be sent from.
     public var domains: [String] { choices?.domains ?? [] }
 
+    /// The account the draft goes through, when known.
+    public var account: String? { base?.account }
+
+    /// Drafts of sends that did not go out, from before the app started,
+    /// waiting for the panel to be shown.
+    public var leftOverCount: Int { leftOver.count }
+
     // MARK: Opening
 
     /// `w` or the Write button.
@@ -183,8 +219,9 @@ public final class ComposeModel: PanelPart {
         // To and the subject follow from the core.
         let subject = row.subject.lowercased().hasPrefix("re:") ? row.subject : "Re: \(row.subject)"
         let provisional = Draft(replyTo: row.id, from: nil, fromIsArrival: false, to: [row.senderEmail],
-                                subject: subject, text: "", files: [])
-        open(Kept(base: provisional, to: "", subject: subject, text: "", alias: "", arrival: nil, picking: false))
+                                subject: subject, text: "", files: [], account: row.account)
+        open(Kept(base: provisional, to: "", subject: subject, text: "", alias: "", arrival: nil, picking: false,
+                  receiving: row.account))
         if list.single?.id != row.id, panel?.partLetter?.row.id != row.id { list.show(row.id) }
         loading = true
         requestFocus(.text)
@@ -198,6 +235,7 @@ public final class ComposeModel: PanelPart {
                 guard var b = self.base else { return }
                 b.from = made.from
                 b.fromIsArrival = made.fromIsArrival
+                b.account = made.account ?? row.account
                 b.to = made.to
                 b.subject = made.subject
                 self.base = b
@@ -245,6 +283,7 @@ public final class ComposeModel: PanelPart {
         base = b
         picking = false
         requestFocus(afterFrom)
+        resolveAccount(address)
     }
 
     /// "Use" (or Enter in the name field): any name at one of the owner's
@@ -263,6 +302,25 @@ public final class ComposeModel: PanelPart {
         base = b
         picking = false
         requestFocus(afterFrom)
+        resolveAccount("\(name)@\(domain)")
+    }
+
+    /// A reply's From changed: the account that received the letter sends
+    /// it when it can; otherwise it moves to the account that can, and the
+    /// toast says so, so it never moves silently. New mail goes through
+    /// whichever account sends its From.
+    private func resolveAccount(_ address: String) {
+        guard isReply, let receiving else { return }
+        let core = self.core
+        let asked = serial
+        worker.submit({ (try? core.sendingAccount(from: address, preferring: receiving)) ?? nil }) { [weak self] got in
+            guard let self, self.serial == asked, var b = self.base, b.from == address else { return }
+            b.account = got ?? receiving
+            self.base = b
+            if let got, got.caseInsensitiveCompare(receiving) != .orderedSame {
+                self.say("This reply goes through \(got): \(receiving) cannot send as \(address).")
+            }
+        }
     }
 
     /// "Attach a file": the files chosen join the draft, unless they would
@@ -324,6 +382,10 @@ public final class ComposeModel: PanelPart {
         out.subject = isNew ? subject : base.subject
         out.text = text
         let kept = keep()
+        // The kept draft this was reopened from: let go once this send is queued.
+        let previous = kept.entry
+        var queuedKept = kept
+        queuedKept.entry = nil
 
         // The letter replied to: put away with the send when it is on the mat.
         let id = base.replyTo
@@ -341,7 +403,7 @@ public final class ComposeModel: PanelPart {
 
         let record = SendRecord()
         let entry = list.takeBack.push(outcome: ActionOutcome()) { [weak self] entry in
-            self?.takeBackSend(entry, record, kept, back) ?? false
+            self?.takeBackSend(entry, record, queuedKept, back) ?? false
         }
         say("Sent from \(from).\(putsAway ? " Letter put away." : "")", canTakeBack: true)
         let core = self.core
@@ -358,6 +420,8 @@ public final class ComposeModel: PanelPart {
             }
             record.id = outboxID
             outcome.record(true)
+            // Sent again: the draft it came back as is let go.
+            if let previous { _ = try? core.discardOutgoing(id: previous) }
             guard putsAway else { return .queued(outboxID, nil) }
             do {
                 try core.apply(.putAway, to: ids)
@@ -371,7 +435,8 @@ public final class ComposeModel: PanelPart {
             guard let self else { return }
             switch result {
             case .queued(let outboxID, let problem):
-                self.queued[outboxID] = Queued(entry: entry, kept: kept)
+                if let previous { self.known.remove(previous) }
+                self.queued[outboxID] = Queued(entry: entry, kept: queuedKept)
                 self.list.takeBack.trim()
                 if let problem {
                     self.say("Not done: \(problem)")
@@ -404,12 +469,15 @@ public final class ComposeModel: PanelPart {
             } catch {
                 return .failed(CatchUpModel.describe(error))
             }
-            guard record.putAway.succeeded == true else { return .cancelled(id, nil) }
+            // The core keeps the draft, its files copied; the copies are
+            // what comes back.
+            let files = (try? core.unfinishedDrafts())?.first { $0.id == id }?.draft.files
+            guard record.putAway.succeeded == true else { return .cancelled(id, nil, files) }
             do {
                 try core.apply(.restore, to: ids)
-                return .cancelled(id, nil)
+                return .cancelled(id, nil, files)
             } catch {
-                return .cancelled(id, CatchUpModel.describe(error))
+                return .cancelled(id, CatchUpModel.describe(error), files)
             }
         }) { [weak self] result in
             guard let self else { return }
@@ -423,9 +491,12 @@ public final class ComposeModel: PanelPart {
             case .failed(let why):
                 self.list.takeBack.restore(entry)
                 self.say("Not taken back: \(why)")
-            case .cancelled(let id, let problem):
+            case .cancelled(let id, let problem, let files):
                 self.queued[id] = nil
                 if let back { self.list.putBack(back) }
+                var kept = kept
+                kept.entry = id
+                if let files { kept.base.files = files }
                 self.reopen(kept)
                 if let problem {
                     self.say("Not done: \(problem)")
@@ -438,15 +509,92 @@ public final class ComposeModel: PanelPart {
         return true
     }
 
-    /// The core's word on a queued send. Only sends this part queued; a
-    /// failed one brings its draft back.
+    /// The core's word on a send. A failed one brings its draft back at
+    /// once: one this part queued as it was (its files then replaced by the
+    /// copies the core kept), one queued before the app started as the core
+    /// kept it. Anything else (an unsubscribe, a send that went) is not
+    /// this part's.
     private func outgoing(_ id: Int64, _ state: OutgoingState) {
-        guard let sent = queued[id] else { return }
-        queued[id] = nil
-        guard case .failed(let why) = state else { return }
-        list.takeBack.remove(sent.entry)
-        reopen(sent.kept)
-        say("Not sent: \(why)")
+        if let sent = queued[id] {
+            queued[id] = nil
+            guard case .failed(let why) = state else { return }
+            list.takeBack.remove(sent.entry)
+            var kept = sent.kept
+            kept.entry = id
+            reopen(kept)
+            say("Not sent: \(why)")
+            if !kept.base.files.isEmpty { useKeptFiles(of: id) }
+            return
+        }
+        guard case .failed = state, !known.contains(id) else { return }
+        known.insert(id)
+        let core = self.core
+        worker.submit({ (try? core.unfinishedDrafts())?.first { $0.id == id } }) { [weak self] found in
+            guard let self else { return }
+            guard let found else {
+                self.known.remove(id)
+                return
+            }
+            self.reopen(Self.kept(found))
+            self.say("Not sent: \(found.reason ?? "It could not be sent.")")
+        }
+    }
+
+    /// The files of the draft kept for outbox entry `id` become the copies
+    /// the core kept, wherever the draft is now.
+    private func useKeptFiles(of id: Int64) {
+        let core = self.core
+        worker.submit({ (try? core.unfinishedDrafts())?.first { $0.id == id }?.draft.files }) { [weak self] files in
+            guard let self, let files else { return }
+            if self.entry == id, var b = self.base {
+                b.files = files
+                self.base = b
+            }
+            for i in self.waiting.indices where self.waiting[i].entry == id { self.waiting[i].base.files = files }
+        }
+    }
+
+    /// Drafts of sends that did not go out before the app started: kept
+    /// quietly, newest first, until the panel is next shown.
+    private func loadUnfinished() {
+        let core = self.core
+        worker.submit({ (try? core.unfinishedDrafts()) ?? [] }) { [weak self] drafts in
+            guard let self else { return }
+            for d in drafts.reversed() where !self.known.contains(d.id) {
+                self.known.insert(d.id)
+                self.leftOver.append(Self.kept(d))
+            }
+        }
+    }
+
+    /// The panel was shown: the newest draft left from before the app
+    /// started opens (unless one is open), the rest wait their turn.
+    public func panelShown() {
+        guard !leftOver.isEmpty else { return }
+        let drafts = leftOver
+        leftOver = []
+        guard base == nil else {
+            waiting.append(contentsOf: drafts)
+            return
+        }
+        waiting.append(contentsOf: drafts.dropFirst())
+        present(drafts[0])
+        requestFocus(naturalFocus)
+        sayWhyBack(drafts[0])
+    }
+
+    /// A draft the core kept, ready to open.
+    private static func kept(_ u: UnfinishedDraft) -> Kept {
+        let d = u.draft
+        return Kept(base: d, to: d.replyTo == nil ? d.to.joined(separator: ", ") : "", subject: d.subject, text: d.text,
+                    alias: "", arrival: d.fromIsArrival ? d.from : nil, picking: d.from == nil, entry: u.id,
+                    receiving: d.replyTo == nil ? nil : d.account, reason: u.reason ?? "")
+    }
+
+    /// Why a kept draft is back, when it opens from the queue.
+    private func sayWhyBack(_ kept: Kept) {
+        guard let reason = kept.reason else { return }
+        say(reason.isEmpty ? "Back in your draft. Nothing was sent." : "Not sent: \(reason)")
     }
 
     // MARK: Closing
@@ -458,26 +606,46 @@ public final class ComposeModel: PanelPart {
         shut()
         let wrote = !kept.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || (kept.base.replyTo == nil && !kept.to.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            || kept.entry != nil
         if wrote {
             let outcome = ActionOutcome()
             outcome.record(true)
-            list.takeBack.push(outcome: outcome) { [weak self] _ in
+            let closed = ClosedDraft()
+            let pushed = list.takeBack.push(outcome: outcome) { [weak self] _ in
                 guard let self else { return false }
+                closed.takenBack = true
                 self.reopen(kept)
                 self.say("Back in your draft. Nothing was sent.")
                 return true
             }
             list.takeBack.trim()
             say("Draft closed.", canTakeBack: true)
+            if let id = kept.entry { discardWhenClosed(id, pushed, closed) }
         }
         openWaiting()
         return true
     }
 
+    /// A kept draft closed by the owner: once its take-back window has
+    /// passed without Z, it can no longer come back, and the core lets its
+    /// files go.
+    private func discardWhenClosed(_ id: Int64, _ pushed: TakeBack.Entry, _ closed: ClosedDraft) {
+        let window = list.toaster.duration
+        let core = self.core
+        Task { [weak self] in
+            try? await Task.sleep(for: window)
+            guard let self, !closed.takenBack else { return }
+            self.list.takeBack.remove(pushed)
+            self.known.remove(id)
+            self.worker.submit({ _ = try? core.discardOutgoing(id: id) }) { _ in }
+        }
+    }
+
     // MARK: Helpers
 
     private func keep() -> Kept {
-        Kept(base: base ?? .new, to: to, subject: subject, text: text, alias: alias, arrival: arrival, picking: picking)
+        Kept(base: base ?? .new, to: to, subject: subject, text: text, alias: alias, arrival: arrival, picking: picking,
+             entry: entry, receiving: receiving)
     }
 
     private func open(_ kept: Kept) {
@@ -489,6 +657,9 @@ public final class ComposeModel: PanelPart {
         alias = kept.alias
         arrival = kept.arrival
         picking = kept.picking
+        entry = kept.entry
+        receiving = kept.receiving
+        if let id = kept.entry { known.insert(id) }
         loading = false
         opened += 1
         loadChoices()
@@ -501,6 +672,8 @@ public final class ComposeModel: PanelPart {
         loading = false
         picking = false
         arrival = nil
+        entry = nil
+        receiving = nil
         to = ""
         subject = ""
         text = ""
@@ -524,6 +697,7 @@ public final class ComposeModel: PanelPart {
 
     /// A draft comes back: now, or after the one open.
     private func reopen(_ kept: Kept) {
+        if let id = kept.entry { known.insert(id) }
         if base != nil {
             waiting.append(kept)
             return
@@ -534,8 +708,10 @@ public final class ComposeModel: PanelPart {
 
     private func openWaiting() {
         guard base == nil, !waiting.isEmpty else { return }
-        present(waiting.removeFirst())
+        let next = waiting.removeFirst()
+        present(next)
         requestFocus(naturalFocus)
+        sayWhyBack(next)
     }
 
     /// After sending a reply to a letter that is not on the mat: the letter
@@ -600,7 +776,15 @@ private enum SendResult: Sendable {
 private enum CancelResult: Sendable {
     case notQueued, alreadySent
     case failed(String)
-    case cancelled(Int64, String?)
+    /// Taken back: the entry, a problem putting the letter back, and the
+    /// copies of the files the core kept.
+    case cancelled(Int64, String?, [URL]?)
+}
+
+/// A kept draft closed with Esc, and whether Z brought it back.
+@MainActor
+private final class ClosedDraft {
+    var takenBack = false
 }
 
 /// A send's outbox id and whether its letter was put away, written on the

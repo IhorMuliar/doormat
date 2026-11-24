@@ -5,6 +5,7 @@ import Foundation
 // would, on its own queue.
 extension FakeMailCore {
     public func fetchFile(id: Int64) {
+        noteMainThread("fetchFile")
         queue.async { [weak self] in
             guard let self else { return }
             let (file, onFile) = self.state.withLock { s -> (MailFile?, (@Sendable (Int64, FileOutcome) -> Void)?) in
@@ -31,7 +32,8 @@ extension FakeMailCore {
     }
 
     public func cachedFile(id: Int64) throws -> URL? {
-        state.withLock { $0.cached[id] }
+        noteMainThread("cachedFile")
+        return state.withLock { $0.cached[id] }
     }
 
     /// Every attachment id asked for with `fetchFile`, in order.

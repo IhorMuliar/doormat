@@ -118,13 +118,19 @@ extension FileRow {
 
 extension Draft {
     public static func make(replyTo: Int64?, from: String?, fromIsArrival: Bool, to: [String], subject: String,
-                            text: String, files: [URL]) -> Draft {
+                            text: String, files: [URL], account: String? = nil) -> Draft {
         Draft(replyTo: replyTo, from: from, fromIsArrival: fromIsArrival, to: to, subject: subject, text: text,
-              files: files)
+              files: files, account: account)
     }
 
     /// A new email: no sender yet, nobody to send it to.
     public static let new = Draft(replyTo: nil, from: nil, fromIsArrival: false, to: [], subject: "", text: "", files: [])
+}
+
+extension UnfinishedDraft {
+    public static func make(id: Int64, draft: Draft, reason: String?) -> UnfinishedDraft {
+        UnfinishedDraft(id: id, draft: draft, reason: reason)
+    }
 }
 
 extension SenderAddress {

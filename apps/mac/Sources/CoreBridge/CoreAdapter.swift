@@ -135,6 +135,18 @@ public final class CoreAdapter: DoormatKit.MailCore {
         try call { try $0.cancelOutgoing(id: id) }
     }
 
+    public func unfinishedDrafts() throws -> [DoormatKit.UnfinishedDraft] {
+        try call { try $0.unfinishedDrafts().map { .make(id: $0.id, draft: Convert.draft($0.draft), reason: $0.reason) } }
+    }
+
+    public func discardOutgoing(id: Int64) throws -> Bool {
+        try call { try $0.discardOutgoing(id: id) }
+    }
+
+    public func sendingAccount(from: String, preferring: String?) throws -> String? {
+        try call { try $0.sendingAccount(from: from, preferred: preferring) }
+    }
+
     public func start(onChange: @escaping @Sendable () -> Void, onState: @escaping @Sendable (DoormatKit.SyncState) -> Void,
                       onArrival: @escaping @Sendable ([DoormatKit.MailRow]) -> Void,
                       onFile: @escaping @Sendable (Int64, DoormatKit.FileOutcome) -> Void,
@@ -316,11 +328,11 @@ public enum Convert {
 
     public static func draft(_ d: DoormatCore.Draft) -> DoormatKit.Draft {
         .make(replyTo: d.replyTo, from: d.from, fromIsArrival: d.fromIsArrival, to: d.to, subject: d.subject,
-              text: d.text, files: d.files.map { URL(fileURLWithPath: $0) })
+              text: d.text, files: d.files.map { URL(fileURLWithPath: $0) }, account: d.account)
     }
 
     public static func draft(_ d: DoormatKit.Draft) -> DoormatCore.Draft {
-        DoormatCore.Draft(replyTo: d.replyTo, from: d.from, fromIsArrival: d.fromIsArrival, to: d.to,
+        DoormatCore.Draft(replyTo: d.replyTo, from: d.from, fromIsArrival: d.fromIsArrival, account: d.account, to: d.to,
                           subject: d.subject, text: d.text, files: d.files.map(\.path))
     }
 

@@ -71,7 +71,11 @@ public struct Draft: Equatable, Sendable {
   public var subject: String
   public var text: String
   public var files: [URL]           // attached files, by path
+  public var account: String? = nil // the sending account's address: a reply's receiving account unless it cannot send as from; nil: whichever sends from
 }
+// A send that did not go out (failed, may not have been sent, taken back) whose draft the window has not taken back:
+// the draft as queued (its files are copies kept in the outbox), and why (nil when taken back).
+public struct UnfinishedDraft: Equatable, Sendable { public var id: Int64; public var draft: Draft; public var reason: String? }
 public enum SenderKind: Equatable, Sendable { case account, identity, arrival }
 public struct SenderAddress: Equatable, Sendable { public var address: String; public var account: String; public var kind: SenderKind }
 public struct SenderChoices: Equatable, Sendable { public var addresses: [SenderAddress]; public var domains: [String] }  // any name @ a domain
@@ -99,7 +103,10 @@ public protocol MailCore: AnyObject, Sendable {
   func senders() throws -> SenderChoices
   func send(_ draft: Draft, delay: TimeInterval) throws -> Int64   // queued for after `delay`; the outbox id
   func unsubscribe(id: Int64, delay: TimeInterval) throws -> Int64  // erases the junk now, unsubscribes after `delay`
-  func cancelOutgoing(id: Int64) throws -> Bool   // false: already on its way or done
+  func cancelOutgoing(id: Int64) throws -> Bool   // false: already on its way or done; a send's draft is kept until discardOutgoing
+  func unfinishedDrafts() throws -> [UnfinishedDraft]   // oldest first; reads the outbox folder
+  func discardOutgoing(id: Int64) throws -> Bool   // the unfinished draft is back on screen and was sent again or closed: its kept files go
+  func sendingAccount(from: String, preferring: String?) throws -> String?   // the account that sends `from`: `preferring` when it can
   // Callbacks arrive on a background thread. onArrival: mail that reached the
   // inbox and deserves announcing, after a pass, newest first, all of a pass in
   // one call (an account's first sync reports its recent unread inbox mail as
