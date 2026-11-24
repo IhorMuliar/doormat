@@ -40,13 +40,29 @@
 //! human to check. `--misses` adds the messages without a code whose subject
 //! or text uses a code word (code, OTP, PIN, password, verification, код,
 //! пароль, kodas, …), with the line that uses it, to look for codes missed.
+//!
+//! `--until` reviews until dates ([`doormat_text::find_until`]) the same
+//! way, for messages with a `received_at` (Unix seconds): one line per date
+//! found with the lines that hold its day, and with `--misses` the
+//! messages without one whose text uses an until word next to a digit.
+//!
+//! `--junk` reviews junk reasons and unsubscribe links
+//! ([`doormat_text::junk`]) for messages with a `provider` (`gmail`,
+//! `jmap`, `microsoft`): the row line and whether (and to which host) one
+//! click would unsubscribe. Its optional fields are the stored headers:
+//! `list_unsubscribe`, `list_unsubscribe_post`, `authentication_results`,
+//! `spam_report`, `spam_score`, `dkim_signatures` (a list), `sender_email`.
+//!
+//! A message may carry `text`, text already converted (as a store holds
+//! it); it is then used as is instead of converting the parts.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Write as _};
 use std::time::Instant;
 
-use doormat_text::{Flags, Readable, Source, assess, find_code, readable};
+use doormat_text::junk::{Provider, reasons, unsubscribe};
+use doormat_text::{DAY, Flags, Readable, Source, assess, find_code, find_until, readable};
 
 #[derive(serde::Deserialize)]
 struct Msg {
@@ -61,6 +77,26 @@ struct Msg {
     html: Option<String>,
     #[serde(default)]
     source: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    received_at: Option<i64>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    list_unsubscribe: Option<String>,
+    #[serde(default)]
+    list_unsubscribe_post: Option<String>,
+    #[serde(default)]
+    authentication_results: Option<String>,
+    #[serde(default)]
+    spam_report: Option<String>,
+    #[serde(default)]
+    spam_score: Option<String>,
+    #[serde(default)]
+    dkim_signatures: Vec<String>,
+    #[serde(default)]
+    sender_email: Option<String>,
 }
 
 struct Result {
@@ -79,6 +115,8 @@ struct Args {
     show: Option<String>,
     part: Option<Source>,
     codes: bool,
+    until: bool,
+    junk: bool,
     misses: bool,
 }
 
@@ -93,6 +131,8 @@ fn parse_args() -> std::result::Result<Args, String> {
         show: None,
         part: None,
         codes: false,
+        until: false,
+        junk: false,
         misses: false,
     };
     let num = |v: Option<String>, name: &str| -> std::result::Result<usize, String> {
@@ -114,6 +154,8 @@ fn parse_args() -> std::result::Result<Args, String> {
                 }
             }
             "--codes" => a.codes = true,
+            "--until" => a.until = true,
+            "--junk" => a.junk = true,
             "--misses" => a.misses = true,
             "-h" | "--help" => return Err(String::new()),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
@@ -134,7 +176,7 @@ fn main() {
                 eprintln!("error: {e}");
             }
             eprintln!(
-                "usage: eval MAIL.jsonl [--report out.html] [--report-limit N] [--worst N] [--repeat N] [--show ID] [--part html|plain] [--codes [--misses]]"
+                "usage: eval MAIL.jsonl [--report out.html] [--report-limit N] [--worst N] [--repeat N] [--show ID] [--part html|plain] [--codes|--until [--misses]] [--junk]"
             );
             std::process::exit(2);
         }
@@ -176,7 +218,11 @@ fn main() {
             + msg.text_plain.as_deref().map_or(0, str::len);
         let mut best = f64::MAX;
         let mut out = Readable::default();
-        for _ in 0..args.repeat {
+        if let Some(text) = &msg.text {
+            out.text.clone_from(text);
+            best = 0.0;
+        }
+        for _ in 0..if msg.text.is_some() { 0 } else { args.repeat } {
             let t = Instant::now();
             out = match args.part {
                 None | Some(Source::Empty) => readable(msg.text_plain.as_deref(), msg.html.as_deref()),
@@ -207,6 +253,14 @@ fn main() {
 
     if args.codes {
         codes(&results, args.repeat, args.misses);
+        return;
+    }
+    if args.until {
+        until(&results, args.repeat, args.misses);
+        return;
+    }
+    if args.junk {
+        junk(&results);
         return;
     }
     summary(&results, bad_lines, input_bytes, args.worst);
@@ -613,4 +667,120 @@ fn code_like(line: &str) -> bool {
             && w.chars().any(|c| c.is_ascii_digit())
             && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     })
+}
+
+/// A day as `YYYY-MM-DD`, from Unix seconds.
+fn ymd(t: i64) -> String {
+    let z = t.div_euclid(DAY) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Words that suggest a message names an until date.
+fn until_word(s: &str) -> bool {
+    let l = s.to_lowercase();
+    const WORDS: &[&str] = &[
+        "until", "valid", "expire", "check-out", "check out", "checkout", "departure", "flight", "due",
+        "deadline", "до ", "дійсн", "діє", "термін", "виліт", "рейс", "виїзд", "срок", "действ", "вылет",
+        "выезд", "iki ",
+    ];
+    WORDS.iter().any(|w| l.contains(w))
+}
+
+fn until(results: &[Result], repeat: usize, misses: bool) {
+    let mut times = Vec::new();
+    let mut hits = Vec::new();
+    for r in results {
+        let Some(at) = r.msg.received_at else { continue };
+        let subject = r.msg.subject.as_deref().unwrap_or("");
+        let mut best = f64::MAX;
+        let mut got = None;
+        for _ in 0..repeat {
+            let t = Instant::now();
+            got = find_until(subject, &r.out.text, at);
+            best = best.min(t.elapsed().as_secs_f64() * 1e6);
+        }
+        times.push(best);
+        hits.push((r, at, got));
+    }
+    let n = hits.len();
+    let with = hits.iter().filter(|h| h.2.is_some()).count();
+    let (p50, p95, p99, max, mean) = quantiles(times);
+    println!("messages with received_at  {n}");
+    println!("with an until date         {with}   ({:.1}%)", pct(with, n));
+    println!("find_until µs              p50 {p50:.1}   p95 {p95:.1}   p99 {p99:.1}   max {max:.1}   mean {mean:.1}");
+    println!("\nuntil dates found (id, until, received, subject, then the lines with its day)");
+    for (r, at, got) in &hits {
+        let Some(u) = got else { continue };
+        let subject = r.msg.subject.as_deref().unwrap_or("");
+        println!("  {}\t{}\t{}\t{}", r.msg.id, ymd(*u), ymd(*at), excerpt(subject));
+        let day = ymd(*u)[8..].trim_start_matches('0').to_owned();
+        let has_day = |l: &str| l.split(|c: char| !c.is_ascii_digit()).any(|w| w.trim_start_matches('0') == day);
+        for l in r.out.text.lines().filter(|l| has_day(l) && !l.trim_start().starts_with('>')).take(3) {
+            println!("      {}", excerpt(l));
+        }
+    }
+    if !misses {
+        return;
+    }
+    println!("\nno until date, but an until word on a line with a digit (id, received, subject, then the lines)");
+    for (r, at, got) in &hits {
+        if got.is_some() {
+            continue;
+        }
+        let shown: Vec<String> = r
+            .out
+            .text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('>') && l.bytes().any(|b| b.is_ascii_digit()) && until_word(l))
+            .take(3)
+            .map(excerpt)
+            .collect();
+        if shown.is_empty() {
+            continue;
+        }
+        println!("  {}\t{}\t{}", r.msg.id, ymd(*at), excerpt(r.msg.subject.as_deref().unwrap_or("")));
+        for l in shown {
+            println!("      {l}");
+        }
+    }
+}
+
+fn junk(results: &[Result]) {
+    let mut n = 0;
+    let mut with_reasons = 0;
+    let mut offered = 0;
+    let mut one_click = 0;
+    println!("id\tprovider\treason line\tunsubscribe host");
+    for r in results {
+        let m = &r.msg;
+        let provider = match m.provider.as_deref() {
+            Some("gmail") => Provider::Gmail,
+            Some("jmap") => Provider::Jmap,
+            Some("microsoft" | "graph") => Provider::Microsoft,
+            _ => continue,
+        };
+        n += 1;
+        let why = reasons(provider, m.spam_report.as_deref(), m.spam_score.as_deref(), m.authentication_results.as_deref());
+        let url = unsubscribe(
+            m.list_unsubscribe.as_deref(),
+            m.list_unsubscribe_post.as_deref(),
+            m.authentication_results.as_deref(),
+            &m.dkim_signatures,
+            m.sender_email.as_deref().unwrap_or(""),
+        );
+        with_reasons += usize::from(why.is_some());
+        offered += usize::from(url.is_some());
+        one_click += usize::from(m.list_unsubscribe_post.as_deref().is_some_and(|p| p.contains("One-Click")));
+        let host = url.as_deref().map_or("-", |u| u[8..].split(['/', '?', '#']).next().unwrap_or(""));
+        println!("  {}\t{:?}\t{}\t{host}", m.id, provider, why.map_or_else(|| "-".to_owned(), |w| w.row_line()));
+    }
+    println!("\nmessages {n}   with reasons {with_reasons}   one-click header {one_click}   unsubscribe offered {offered}");
 }
