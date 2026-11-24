@@ -4,8 +4,8 @@
 [env]
 # The bundled SQLite (libsqlite3-sys's `bundled`) without the parts nothing
 # in Doormat uses: FTS3 and its tokenizers (the store's search is FTS5), the
-# R*Tree, STAT4 (nothing runs ANALYZE), SOUNDEX, the JSON functions, column
-# metadata and loadable extensions; about 250 KB of code in the Mac app.
+# R*Tree, STAT4 (nothing runs ANALYZE), SOUNDEX, column metadata and loadable
+# extensions. The JSON functions stay: schema migrations use them.
 # FTS5, everything the store's SQL uses and the dbstat table (the CLI's
 # `stats` breakdown) stay.
-LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX -USQLITE_ENABLE_COLUMN_METADATA -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION -DSQLITE_OMIT_JSON"
+LIBSQLITE3_FLAGS = "-USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_STAT4 -USQLITE_SOUNDEX -USQLITE_ENABLE_COLUMN_METADATA -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION"
