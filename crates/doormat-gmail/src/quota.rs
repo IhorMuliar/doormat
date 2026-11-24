@@ -4,7 +4,8 @@
 //! Google meters each user of a Cloud project in quota units per minute
 //! (6,000 at the time of writing), and each method has a price
 //! (`messages.get` in `full` format 60 units, `messages.list` 5,
-//! `history.list` 2, `messages.modify` 5). Going over brings 403 or 429
+//! `history.list` 2, `messages.modify` 5, `messages.send` 100,
+//! `settings.sendAs.list` 1). Going over brings 403 or 429
 //! answers and backoff, so every request first takes its units from this
 //! bucket: it holds up to a small burst and refills continuously. A request
 //! that would overdraw it waits in turn (callers queue by reserving, so a
@@ -38,6 +39,8 @@ pub(crate) mod cost {
     pub const MESSAGES_MODIFY: u32 = 5;
     pub const MESSAGES_TRASH: u32 = 20;
     pub const MESSAGES_UNTRASH: u32 = 5;
+    pub const MESSAGES_SEND: u32 = 100;
+    pub const SEND_AS_LIST: u32 = 1;
 }
 
 /// A token bucket in quota units.

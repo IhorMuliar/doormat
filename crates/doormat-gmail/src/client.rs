@@ -9,6 +9,7 @@
 //! | 403 `domainPolicy` | `Config`: the Workspace admin blocks the app |
 //! | other 403 | handed to the caller: on an account-wide call `Auth` (the grant lacks the scope), on one message's call a refusal of that action |
 //! | 5xx, transport failures | retried twice (1 s, 2 s), then `Network` |
+//! | 5xx, timeout, connection lost, for `messages.send` ([`Repeat::Once`]) | `Network` at once, never repeated: Google may have sent the message, so the outcome is unknown and the caller asks `find_sent` before trying again; only a connection never made is retried |
 //! | 404, 400 | handed to the caller, who knows what they mean there |
 
 use std::time::Duration;
@@ -35,6 +36,111 @@ const SERVER_RETRIES: u32 = 2;
 /// Gmail's quota is per minute, so a minute.
 pub(crate) const QUOTA_PAUSE: Duration = Duration::from_secs(60);
 
+/// The largest answer read by default: far above any JSON Gmail sends
+/// for the calls that use it, and only a guard against an endless body.
+pub(crate) const DEFAULT_LIMIT: usize = 256 << 20;
+
+/// Which tree of the API a call goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Root {
+    /// `gmail/v1/users/me/`: every method.
+    Api,
+    /// `upload/gmail/v1/users/me/`: the media upload of `messages.send`.
+    Upload,
+}
+
+impl Root {
+    pub(crate) fn prefix(self) -> &'static str {
+        match self {
+            Root::Api => "gmail/v1/users/me/",
+            Root::Upload => "upload/gmail/v1/users/me/",
+        }
+    }
+}
+
+/// What a failed call may do again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Repeat {
+    /// Reads and idempotent changes: a server error or a broken
+    /// connection is retried, as Google's error guide advises.
+    Safe,
+    /// A request that must never reach Google twice (`messages.send`):
+    /// repeated only after an answer that says it was not carried out (a
+    /// 401 before the refresh, a rate refusal) or when no connection was
+    /// made. A server error, a timeout or a connection lost after the
+    /// request went out is [`BackendError::Network`] at once: the outcome
+    /// is unknown.
+    Once,
+}
+
+/// A request body.
+#[derive(Debug, Clone)]
+pub(crate) enum Payload {
+    None,
+    Json(Value),
+    /// Bytes sent as they are, with their content type.
+    Raw { content_type: String, bytes: Vec<u8> },
+}
+
+/// One call's settings.
+#[derive(Debug, Clone)]
+pub(crate) struct Call<'a> {
+    pub method: Method,
+    pub root: Root,
+    /// Relative to the root's prefix.
+    pub path: &'a str,
+    pub query: &'a [(&'a str, &'a str)],
+    pub payload: Payload,
+    /// Quota units, taken from the bucket before each attempt.
+    pub cost: u32,
+    pub repeat: Repeat,
+    /// The most bytes of answer read.
+    pub limit: usize,
+    /// Replaces the client's timeout for this call (a large transfer).
+    pub timeout: Option<Duration>,
+}
+
+impl<'a> Call<'a> {
+    pub(crate) fn new(method: Method, root: Root, path: &'a str, cost: u32) -> Self {
+        Call {
+            method,
+            root,
+            path,
+            query: &[],
+            payload: Payload::None,
+            cost,
+            repeat: Repeat::Safe,
+            limit: DEFAULT_LIMIT,
+            timeout: None,
+        }
+    }
+
+    pub(crate) fn query(mut self, query: &'a [(&'a str, &'a str)]) -> Self {
+        self.query = query;
+        self
+    }
+
+    pub(crate) fn payload(mut self, payload: Payload) -> Self {
+        self.payload = payload;
+        self
+    }
+
+    pub(crate) fn once(mut self) -> Self {
+        self.repeat = Repeat::Once;
+        self
+    }
+
+    pub(crate) fn limit(mut self, limit: usize) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    pub(crate) fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+}
+
 /// A failure the caller interprets: a status it must decide about, or an
 /// error already mapped.
 #[derive(Debug)]
@@ -48,6 +154,8 @@ pub(crate) enum Failure {
     Forbidden(String),
     /// Other client errors.
     Refused(String),
+    /// The answer was larger than the call allows; it was not read.
+    TooLarge(String),
     Backend(BackendError),
 }
 
@@ -66,6 +174,7 @@ impl Failure {
             Failure::NotFound(m) => BackendError::Protocol(format!("not found: {m}")),
             Failure::BadRequest(m) | Failure::Refused(m) => BackendError::Protocol(m),
             Failure::Forbidden(m) => BackendError::Auth(format!("Gmail refused access: {m}")),
+            Failure::TooLarge(m) => BackendError::Protocol(m),
             Failure::Backend(e) => e,
         }
     }
@@ -99,54 +208,67 @@ impl Api {
 
     /// `GET` `path` (relative to `gmail/v1/users/me/`) with a query.
     pub(crate) async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, &str)], cost: u32) -> Result<T, Failure> {
-        let bytes = self.send(Method::GET, path, query, None, cost).await?;
+        let bytes = self.call(Call::new(Method::GET, Root::Api, path, cost).query(query)).await?;
         parse(&bytes, path)
     }
 
     /// `POST` `path` with a JSON body (or none).
     pub(crate) async fn post<T: DeserializeOwned>(&self, path: &str, body: Option<Value>, cost: u32) -> Result<T, Failure> {
-        let bytes = self.send(Method::POST, path, &[], body, cost).await?;
+        let payload = body.map_or(Payload::None, Payload::Json);
+        let bytes = self.call(Call::new(Method::POST, Root::Api, path, cost).payload(payload)).await?;
         parse(&bytes, path)
     }
 
-    fn url(&self, path: &str, query: &[(&str, &str)]) -> BackendResult<Url> {
+    /// The address of `path` under `root`, with a query. Every address
+    /// the backend builds stays under the API's own base, in one of the two
+    /// trees [`crate::endpoints::within_api`] allows.
+    fn url(&self, root: Root, path: &str, query: &[(&str, &str)]) -> BackendResult<Url> {
         let mut url = self
             .base
-            .join(&format!("gmail/v1/users/me/{path}"))
+            .join(&format!("{}{path}", root.prefix()))
             .map_err(|e| BackendError::Config(format!("bad Gmail API address: {e}")))?;
+        if !crate::endpoints::within_api(&self.base, &url) {
+            return Err(BackendError::Config(format!("{path:?} is not a Gmail API path")));
+        }
         if !query.is_empty() {
             url.query_pairs_mut().extend_pairs(query);
         }
         Ok(url)
     }
 
-    async fn send(
-        &self,
-        method: Method,
-        path: &str,
-        query: &[(&str, &str)],
-        body: Option<Value>,
-        cost: u32,
-    ) -> Result<Vec<u8>, Failure> {
-        let url = self.url(path, query)?;
+    /// Makes one call, retrying what [`Call::repeat`] allows, and returns
+    /// the answer's body (at most [`Call::limit`] bytes).
+    pub(crate) async fn call(&self, call: Call<'_>) -> Result<Vec<u8>, Failure> {
+        let url = self.url(call.root, call.path, call.query)?;
+        let once = call.repeat == Repeat::Once;
         let mut refreshed = false;
         let mut rate_tries = 0;
         let mut server_tries = 0;
         loop {
             self.wait_out_block().await?;
-            self.bucket.take(cost).await;
+            self.bucket.take(call.cost).await;
             let token = self.tokens.access().await?;
-            let mut request = self.http.request(method.clone(), url.clone()).bearer_auth(&token);
-            request = match &body {
-                Some(b) => request.json(b),
-                None if method == Method::POST => request.header(reqwest::header::CONTENT_LENGTH, "0"),
-                None => request,
+            let mut request = self.http.request(call.method.clone(), url.clone()).bearer_auth(&token);
+            if let Some(t) = call.timeout {
+                request = request.timeout(t);
+            }
+            request = match &call.payload {
+                Payload::Json(b) => request.json(b),
+                Payload::Raw { content_type, bytes } => request
+                    .header(reqwest::header::CONTENT_TYPE, content_type.as_str())
+                    .body(bytes.clone()),
+                Payload::None if call.method == Method::POST => request.header(reqwest::header::CONTENT_LENGTH, "0"),
+                Payload::None => request,
             };
-            let response = match request.send().await {
+            let mut response = match request.send().await {
                 Ok(r) => r,
                 Err(e) => {
+                    // A request that must not reach Google twice is sent
+                    // again only when no connection was ever made: any
+                    // later failure may come after Google acted on it.
+                    let retry = if once { e.is_connect() } else { true };
                     let mapped = doormat_net::transport_error(e);
-                    if matches!(mapped, BackendError::Network(_)) && server_tries < SERVER_RETRIES {
+                    if retry && matches!(mapped, BackendError::Network(_)) && server_tries < SERVER_RETRIES {
                         server_tries += 1;
                         tokio::time::sleep(self.backoff * server_tries).await;
                         continue;
@@ -156,9 +278,9 @@ impl Api {
             };
             let status = response.status();
             let retry_after = retry_after(response.headers());
-            let bytes = response.bytes().await.map_err(doormat_net::transport_error)?;
+            let bytes = read_limited(&mut response, call.limit).await?;
             if status.is_success() {
-                return Ok(Vec::from(bytes));
+                return Ok(bytes);
             }
             let detail: ErrorBody = serde_json::from_slice(&bytes).unwrap_or_default();
             let reason = detail.error.errors.first().map(|e| e.reason.clone()).unwrap_or_default();
@@ -168,6 +290,8 @@ impl Api {
                 detail.error.message.clone()
             };
             match status {
+                // Refused before anything was done: safe to repeat even
+                // for a request that must not reach Google twice.
                 StatusCode::UNAUTHORIZED if !refreshed => {
                     refreshed = true;
                     self.tokens.invalidate(&token).await;
@@ -201,8 +325,11 @@ impl Api {
                     let status_name = detail.error.status.unwrap_or_default();
                     return Err(Failure::BadRequest(format!("Gmail: 400 {status_name} {reason}: {message}")));
                 }
+                // A server error says nothing about whether the request
+                // was carried out: one that must not reach Google twice
+                // is never repeated, and its outcome is unknown.
                 s if s.is_server_error() => {
-                    if server_tries < SERVER_RETRIES {
+                    if !once && server_tries < SERVER_RETRIES {
                         server_tries += 1;
                         tokio::time::sleep(self.backoff * server_tries).await;
                         continue;
@@ -256,7 +383,24 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     v.trim().parse::<u64>().ok().map(Duration::from_secs)
 }
 
-fn parse<T: DeserializeOwned>(bytes: &[u8], path: &str) -> Result<T, Failure> {
+/// The answer's body, refused unread past `limit` bytes. A body cut off
+/// is a transport failure.
+async fn read_limited(response: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>, Failure> {
+    let too_large = || Failure::TooLarge(format!("Gmail's answer is larger than {limit} bytes"));
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(doormat_net::transport_error)? {
+        if body.len() + chunk.len() > limit {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+pub(crate) fn parse<T: DeserializeOwned>(bytes: &[u8], path: &str) -> Result<T, Failure> {
     serde_json::from_slice(bytes).map_err(|e| {
         let what = path.split('/').next().unwrap_or(path);
         Failure::Backend(BackendError::Protocol(format!("malformed {what} response: {e}")))

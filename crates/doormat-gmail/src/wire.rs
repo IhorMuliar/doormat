@@ -139,6 +139,40 @@ pub(crate) struct PartBody {
     pub data: Option<String>,
 }
 
+/// `users.messages.send`: the sent message (its id, thread and labels).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Sent {
+    #[serde(default)]
+    pub id: String,
+}
+
+/// `users.settings.sendAs.list`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SendAsList {
+    #[serde(default)]
+    pub send_as: Vec<SendAs>,
+}
+
+/// One send-as address
+/// (<https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.settings.sendAs>).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SendAs {
+    #[serde(default)]
+    pub send_as_email: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// The address the account signs in with; it has no verification
+    /// status (that "only applies to custom from aliases").
+    #[serde(default)]
+    pub is_primary: bool,
+    /// `accepted` (ready to use) or `pending` (awaiting verification).
+    #[serde(default)]
+    pub verification_status: Option<String>,
+}
+
 /// An error response: `{"error": {"code", "message", "status", "errors": [{"reason"}]}}`.
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct ErrorBody {

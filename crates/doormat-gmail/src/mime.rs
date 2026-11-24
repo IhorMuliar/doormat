@@ -277,6 +277,22 @@ fn walk(part: &Part, out: &mut Layout, depth: usize) {
     });
 }
 
+/// The part whose `partId` is `id` (`""` is the root, a message that is
+/// one file), searched depth first. Gmail documents the part id as
+/// immutable, unlike the attachment id.
+pub(crate) fn find_part<'a>(root: &'a Part, id: &str) -> Option<&'a Part> {
+    fn go<'a>(p: &'a Part, id: &str, depth: usize) -> Option<&'a Part> {
+        if p.part_id.as_deref().unwrap_or_default() == id {
+            return Some(p);
+        }
+        if depth >= MAX_DEPTH {
+            return None;
+        }
+        p.parts.iter().find_map(|c| go(c, id, depth + 1))
+    }
+    go(root, id, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

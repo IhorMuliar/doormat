@@ -9,6 +9,15 @@
 //! and a page token that is malformed or another listing's is refused
 //! with 400. Every fake issues its own tokens and accepts only those.
 //!
+//! Sending goes through the upload address only, as Google serves it:
+//! `uploadType=media` with a `message/*` body, or `uploadType=multipart`
+//! with `multipart/related` (the JSON resource, then the message); the
+//! sent message is stored under `SENT` with the raw message's headers, and
+//! the history records it. `messages.list` understands `labelIds` and the
+//! one search the backend makes, `rfc822msgid:`; any other `q` is refused
+//! rather than ignored. [`Lose`] makes the fake carry a request out and
+//! then lose its answer (Google sent the mail, the client never heard).
+//!
 //! Starting one lets the Gmail crate accept loopback addresses in place of
 //! Google's (`endpoints::allow_loopback_for_tests`, debug builds only).
 //!
@@ -69,6 +78,27 @@ pub struct Scripted {
     pub body: Value,
 }
 
+/// What happens to the answer of a request after it was carried out.
+#[derive(Debug, Clone, Copy)]
+pub enum Lose {
+    /// The connection is closed without an answer.
+    Drop,
+    /// The answer is held this long, then the connection closed.
+    Stall(std::time::Duration),
+}
+
+/// One message as `messages.send` received it.
+#[derive(Debug, Clone)]
+pub struct Upload {
+    /// `media` or `multipart`.
+    pub upload_type: String,
+    /// The JSON resource of a multipart upload.
+    pub metadata: Option<Value>,
+    pub raw: Vec<u8>,
+    /// The id the sent message got.
+    pub id: String,
+}
+
 /// Everything the fake knows; tests read and change it between calls.
 pub struct State {
     pub email: String,
@@ -102,6 +132,14 @@ pub struct State {
     /// Run just before answering the next request whose path ends with the
     /// text, once: a change that lands while that request is served.
     pub before: VecDeque<(String, Before)>,
+    /// Carry out the next request whose path ends with the text, then lose
+    /// its answer as given; once each.
+    pub lose: VecDeque<(String, Lose)>,
+    /// Every message `messages.send` took, in order.
+    pub uploads: Vec<Upload>,
+    /// `settings.sendAs` entries (JSON as Gmail returns them). Starts with
+    /// the primary address, which has no verification status.
+    pub send_as: Vec<Value>,
     /// This fake's number among the process's, part of its tokens.
     instance: u64,
     counter: u64,
@@ -206,6 +244,32 @@ impl State {
         v
     }
 
+    /// Gives a file of message `id` a new attachment id, as Gmail hands out
+    /// a different one on every read: the old one is refused from now on.
+    pub fn rotate_attachment_id(&mut self, id: &str, old: &str, new: &str) {
+        let m = self.messages.iter_mut().find(|m| m.id == id).expect("message");
+        let bytes = m.attachments.remove(old).expect("attachment");
+        m.attachments.insert(new.to_owned(), bytes);
+        fn walk(p: &mut Value, old: &str, new: &str) {
+            if let Some(aid) = p.get_mut("body").and_then(|b| b.get_mut("attachmentId")).filter(|a| *a == old) {
+                *aid = json!(new);
+            }
+            if let Some(parts) = p.get_mut("parts").and_then(Value::as_array_mut) {
+                parts.iter_mut().for_each(|c| walk(c, old, new));
+            }
+        }
+        walk(&mut m.payload, old, new);
+    }
+
+    /// The `Message-ID` of a stored message, without angle brackets.
+    fn message_id_of(m: &Msg) -> Option<String> {
+        m.payload["headers"].as_array()?.iter().find_map(|h| {
+            h["name"].as_str()?.eq_ignore_ascii_case("Message-ID").then(|| {
+                h["value"].as_str().unwrap_or_default().trim().trim_start_matches('<').trim_end_matches('>').to_owned()
+            })
+        })
+    }
+
     /// What Google's authorization page would do once the owner allows
     /// access: checks the request and returns the address the browser is
     /// sent to (the loopback redirect with a fresh code).
@@ -268,6 +332,10 @@ impl Fake {
             other_clients: HashMap::new(),
             rotate_refresh_tokens: false,
             before: VecDeque::new(),
+            lose: VecDeque::new(),
+            uploads: Vec::new(),
+            send_as: vec![json!({"sendAsEmail": email, "displayName": "", "replyToAddress": "", "signature": "",
+                                 "isPrimary": true, "isDefault": true})],
             instance,
             counter: 0,
         }));
@@ -392,15 +460,28 @@ async fn serve(mut sock: tokio::net::TcpStream, state: Arc<Mutex<State>>) {
         let mut parts = request_line.split_whitespace();
         let method = parts.next().unwrap_or_default().to_owned();
         let target = parts.next().unwrap_or_default().to_owned();
-        let (status, extra, payload) = {
+        let (status, extra, payload, lose) = {
             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-            handle(&mut s, &method, &target, &headers, &body)
+            let (status, extra, payload) = handle(&mut s, &method, &target, &headers, &body);
+            let path = target.split('?').next().unwrap_or_default().to_owned();
+            let lose = s.lose.iter().position(|(p, _)| path.ends_with(p.as_str())).map(|i| s.lose.remove(i).unwrap().1);
+            (status, extra, payload, lose)
         };
+        match lose {
+            Some(Lose::Drop) => return,
+            Some(Lose::Stall(t)) => {
+                tokio::time::sleep(t).await;
+                return;
+            }
+            None => {}
+        }
         let text = payload.to_string();
         let reason = match status {
             200 => "OK",
             400 => "Bad Request",
             401 => "Unauthorized",
+            500 => "Internal Server Error",
+            503 => "Service Unavailable",
             403 => "Forbidden",
             404 => "Not Found",
             429 => "Too Many Requests",
@@ -452,6 +533,16 @@ fn handle(
     if path == "/token" {
         return token(s, body);
     }
+    if path.starts_with("/upload/") {
+        let bearer = headers.get("authorization").and_then(|a| a.strip_prefix("Bearer ")).unwrap_or_default();
+        if !s.open && !s.access_tokens.contains(bearer) {
+            return error(401, "authError", "Invalid Credentials");
+        }
+        if method != "POST" || path != "/upload/gmail/v1/users/me/messages/send" {
+            return error(404, "notFound", "no such upload endpoint");
+        }
+        return upload_send(s, &q, headers, body);
+    }
     let Some(rest) = path.strip_prefix("/gmail/v1/users/me/") else {
         return error(404, "notFound", "no such endpoint");
     };
@@ -472,8 +563,19 @@ fn handle(
             vec![],
             json!({"labels": s.labels.iter().map(|(id, name, kind)| json!({"id": id, "name": name, "type": kind})).collect::<Vec<_>>()}),
         ),
+        ("GET", ["settings", "sendAs"]) => (200, vec![], json!({"sendAs": s.send_as})),
+        ("POST", ["messages", "send"]) => error(400, "badRequest", "this fake takes messages.send only through the upload address"),
         ("GET", ["messages"]) => {
             let max: usize = q.get("maxResults").and_then(|m| m.parse().ok()).unwrap_or(100);
+            let label_ids: Vec<String> =
+                url.query_pairs().filter(|(k, _)| k == "labelIds").map(|(_, v)| v.into_owned()).collect();
+            let wanted_id = match q.get("q") {
+                None => None,
+                Some(query) => match query.strip_prefix("rfc822msgid:") {
+                    Some(id) if !id.is_empty() && !id.contains(char::is_whitespace) => Some(id.to_owned()),
+                    _ => return error(400, "invalidArgument", "this fake understands only q=rfc822msgid:<id>"),
+                },
+            };
             let offset = match q.get("pageToken") {
                 None => 0,
                 Some(t) => match s.list_offset(t) {
@@ -482,7 +584,12 @@ fn handle(
                 },
             };
             let next_token = s.list_token(offset + max);
-            let listed = s.listed(q.get("includeSpamTrash").is_some_and(|v| v == "true"));
+            let listed: Vec<&Msg> = s
+                .listed(q.get("includeSpamTrash").is_some_and(|v| v == "true"))
+                .into_iter()
+                .filter(|m| label_ids.iter().all(|l| m.labels.contains(l)))
+                .filter(|m| wanted_id.is_none() || State::message_id_of(m) == wanted_id)
+                .collect();
             let page: Vec<Value> = listed
                 .iter()
                 .skip(offset)
@@ -602,6 +709,102 @@ fn handle(
         }
         _ => error(404, "notFound", "no such endpoint"),
     }
+}
+
+/// `messages.send` through the upload address.
+fn upload_send(
+    s: &mut State,
+    q: &HashMap<String, String>,
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> (u16, Vec<(String, String)>, Value) {
+    let content_type = headers.get("content-type").cloned().unwrap_or_default();
+    let upload_type = q.get("uploadType").cloned().unwrap_or_default();
+    let (metadata, raw) = match upload_type.as_str() {
+        "media" => {
+            if !content_type.to_ascii_lowercase().starts_with("message/") {
+                return error(400, "badContent", &format!("Media type '{content_type}' is not supported."));
+            }
+            (None, body.to_vec())
+        }
+        "multipart" => {
+            let Some(boundary) = content_type
+                .strip_prefix("multipart/related; boundary=")
+                .map(|b| b.trim_matches('"').to_owned())
+            else {
+                return error(400, "badContent", "a multipart upload must be multipart/related");
+            };
+            match split_related(body, &boundary) {
+                Some((meta, raw)) => (Some(meta), raw),
+                None => return error(400, "badContent", "malformed multipart/related body"),
+            }
+        }
+        _ => return error(400, "invalidArgument", "uploadType must be media or multipart here"),
+    };
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, rest) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let unfolded = head.replace("\r\n ", " ").replace("\r\n\t", "\t");
+    let fields: Vec<(String, String)> = unfolded
+        .split("\r\n")
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        .collect();
+    if !fields.iter().any(|(k, _)| ["to", "cc", "bcc"].contains(&k.to_ascii_lowercase().as_str())) {
+        return error(400, "invalidArgument", "Recipient address required");
+    }
+    let thread = metadata
+        .as_ref()
+        .and_then(|m| m["threadId"].as_str().map(str::to_owned))
+        .filter(|t| !t.is_empty());
+    let id = format!("{:016x}", 0x5e00_0000_0000u64 + s.uploads.len() as u64 + 1);
+    let m = Msg {
+        id: id.clone(),
+        thread_id: thread.unwrap_or_else(|| format!("t{id}")),
+        labels: ["SENT".to_string()].into_iter().collect(),
+        internal_date: 1_800_000_000_000 + s.uploads.len() as i64,
+        payload: json!({
+            "partId": "", "mimeType": "text/plain", "filename": "",
+            "headers": fields.iter().map(|(k, v)| json!({"name": k, "value": v})).collect::<Vec<_>>(),
+            "body": {"size": rest.len(), "data": URL_SAFE_NO_PAD.encode(rest)}
+        }),
+        size: raw.len() as u64,
+        attachments: HashMap::new(),
+    };
+    let answer = json!({"id": m.id, "threadId": m.thread_id, "labelIds": ["SENT"]});
+    s.uploads.push(Upload { upload_type, metadata, raw, id });
+    s.add(m);
+    (200, vec![], answer)
+}
+
+/// The two parts of a `multipart/related` upload: the JSON resource and
+/// the `message/*` media, each with its own `Content-Type`.
+fn split_related(body: &[u8], boundary: &str) -> Option<(Value, Vec<u8>)> {
+    let delimiter = format!("--{boundary}");
+    let text = body;
+    let find = |from: usize, needle: &[u8]| text[from..].windows(needle.len()).position(|w| w == needle).map(|p| p + from);
+    let first = find(0, delimiter.as_bytes())?;
+    let mut parts = Vec::new();
+    let mut at = first + delimiter.len();
+    loop {
+        if text[at..].starts_with(b"--") {
+            break;
+        }
+        let start = at + 2; // CRLF after the delimiter
+        let next = find(start, format!("\r\n{delimiter}").as_bytes())?;
+        parts.push(&text[start..next]);
+        at = next + 2 + delimiter.len();
+    }
+    let [meta, media] = parts.as_slice() else { return None };
+    let split = |p: &[u8]| -> Option<(String, Vec<u8>)> {
+        let end = p.windows(4).position(|w| w == b"\r\n\r\n")?;
+        Some((String::from_utf8_lossy(&p[..end]).to_ascii_lowercase(), p[end + 4..].to_vec()))
+    };
+    let (meta_head, meta_body) = split(meta)?;
+    let (media_head, media_body) = split(media)?;
+    if !meta_head.contains("content-type: application/json") || !media_head.contains("content-type: message/") {
+        return None;
+    }
+    Some((serde_json::from_slice(&meta_body).ok()?, media_body))
 }
 
 fn token(s: &mut State, body: &[u8]) -> (u16, Vec<(String, String)>, Value) {

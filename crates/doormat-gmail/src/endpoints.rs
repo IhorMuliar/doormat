@@ -12,6 +12,12 @@
 //! for another API address is refused when it is built, so a tampered
 //! client file or account row cannot send the owner's tokens elsewhere.
 //!
+//! Under the pinned API address, the backend builds request addresses in
+//! two trees only ([`within_api`]): `gmail/v1/users/me/` for every method,
+//! and `upload/gmail/v1/users/me/` for the media upload of
+//! `messages.send`, which Google serves on the same host
+//! (<https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/send>).
+//!
 //! The instant-mail connection ([`crate::push`]) is pinned the same way:
 //! [`IMAP_HOST`] on [`IMAP_PORT`], TLS with the system's certificate
 //! verification for that name, and nothing else; it exists only for an
@@ -102,6 +108,24 @@ pub(crate) fn google_endpoint(url: &Url, kind: Endpoint) -> bool {
         && kind.allowed().iter().any(|(h, p)| host.eq_ignore_ascii_case(h) && url.path() == *p)
 }
 
+/// True when `url`, built from the pinned API address `base`, is still on
+/// its origin and under one of the two trees the backend calls: the
+/// methods (`gmail/v1/users/me/`) and the media upload
+/// (`upload/gmail/v1/users/me/`). A path that would climb out of them
+/// (`..`, an encoded slash) is refused before any token is attached.
+pub(crate) fn within_api(base: &Url, url: &Url) -> bool {
+    let path = url.path();
+    let Some(rest) = path.strip_prefix(base.path()) else { return false };
+    url.scheme() == base.scheme()
+        && url.host_str() == base.host_str()
+        && url.port_or_known_default() == base.port_or_known_default()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && ["gmail/v1/users/me/", "upload/gmail/v1/users/me/"].iter().any(|tree| rest.starts_with(tree))
+        && !rest.split('/').any(|s| s == ".." || s == "." || s.contains('%'))
+}
+
 pub(crate) fn loopback_host(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -172,6 +196,30 @@ mod tests {
             (Token, ""),
         ] {
             assert!(check(bad, kind, "x").is_err(), "{kind:?} {bad}");
+        }
+    }
+
+    #[test]
+    fn requests_stay_in_the_method_and_upload_trees() {
+        let base = check("https://gmail.googleapis.com/", Endpoint::Api, "x").unwrap();
+        for ok in [
+            "gmail/v1/users/me/messages",
+            "gmail/v1/users/me/settings/sendAs",
+            "upload/gmail/v1/users/me/messages/send?uploadType=media",
+        ] {
+            assert!(within_api(&base, &base.join(ok).unwrap()), "{ok}");
+        }
+        for bad in [
+            "gmail/v1/users/other/messages",
+            "upload/storage/v1/b/bucket/o",
+            "gmail/v1/users/me/../../../upload/storage/v1/b/x",
+            "gmail/v1/users/me/messages%2F..%2Fx",
+            "https://www.googleapis.com/upload/gmail/v1/users/me/messages/send",
+            "https://gmail.googleapis.com:444/gmail/v1/users/me/messages",
+            "//evil.example/gmail/v1/users/me/messages",
+            "resumable/upload/gmail/v1/users/me/messages/send",
+        ] {
+            assert!(!within_api(&base, &base.join(bad).unwrap()), "{bad}");
         }
     }
 }

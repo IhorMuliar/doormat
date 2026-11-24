@@ -60,11 +60,19 @@ pub(crate) fn message(m: Message, fetched: &HashMap<String, Vec<u8>>, account: &
         // Gmail exposes no spam verdict header; the junk list shows the
         // authentication results instead.
         spam_report: None,
-        // CONTRACT STUB (gmail): the DKIM-Signature headers are not read yet.
+        // Gmail has no spam score header either.
         spam_score: None,
-        dkim_signatures: Vec::new(),
+        // Every signature, topmost first, unfolded: the junk list checks
+        // that a passing one covers the List-Unsubscribe headers.
+        dkim_signatures: headers_named(h, "DKIM-Signature").map(unfold).filter(|v| !v.is_empty()).collect(),
         remote_id: m.id,
     })
+}
+
+/// A header value with its line folds removed (RFC 5322 section 2.2.3:
+/// the CRLF goes, the white space after it stays), trimmed.
+fn unfold(value: &str) -> String {
+    value.replace("\r\n", "").replace(['\r', '\n'], "").trim().to_owned()
 }
 
 fn h_addresses(h: &[crate::wire::Header], name: &str) -> Vec<Address> {

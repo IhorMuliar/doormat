@@ -19,6 +19,9 @@
 //!   code back).
 //! - [`quota`]: why requests are paced, and at what rate.
 //! - [`endpoints`]: requests and tokens go to Google over HTTPS only.
+//! - Sending, finding sent mail and send-as addresses: see
+//!   [`GmailBackend`]'s `send`, `find_sent` and `identities`; files are
+//!   downloaded by part id and attachment id (`download`).
 //! - [`push`]: instant mail, an IMAP connection in IDLE on the inbox used
 //!   only to wake the sync (`imap` holds its wire format).
 //!
@@ -32,11 +35,13 @@ mod charset;
 mod client;
 mod convert;
 mod cursor;
+mod files;
 pub mod endpoints;
 mod headers;
 mod imap;
 pub mod labels;
 mod mime;
+mod outgoing;
 pub mod oauth;
 pub mod push;
 pub mod quota;
@@ -44,5 +49,7 @@ mod wire;
 
 pub use auth::{AUTH_URI, CLIENT_OWNER_ONLY, GoogleClient, RotationHook, TOKEN_URI};
 pub use backend::{API_BASE, GmailBackend, GmailBuilder};
+pub use files::MAX_DOWNLOAD;
+pub use outgoing::MAX_SEND;
 pub use oauth::{Grant, MODIFY_SCOPE, Mode, PasteReader, SCOPE, SignIn, sign_in};
 pub use push::ImapTiming;

@@ -4,7 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use doormat_model::{
-    Action, Backend, BackendError, BackendResult, Changes, Cursor, FetchedMessage, Mailbox, PushStream, RemoteId,
+    Action, Backend, BackendError, BackendResult, Changes, Cursor, FetchedMessage, Identity, Mailbox, Outgoing,
+    PushStream, RemoteId,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -48,6 +49,8 @@ pub struct GmailBuilder {
     scope: Option<String>,
     push_address: Option<String>,
     imap_timing: Option<ImapTiming>,
+    transfer_timeout: Duration,
+    max_download: usize,
 }
 
 impl std::fmt::Debug for GmailBuilder {
@@ -139,6 +142,21 @@ impl GmailBuilder {
         self
     }
 
+    /// Timeout for one send or one file download, the transfer included
+    /// (default 5 minutes: a 35 MB upload on a slow line). Tests shorten it.
+    #[doc(hidden)]
+    pub fn transfer_timeout(mut self, t: Duration) -> Self {
+        self.transfer_timeout = t;
+        self
+    }
+
+    /// The largest file [`Backend::download`] returns, in bytes (default
+    /// [`crate::MAX_DOWNLOAD`]); a larger one is refused unread.
+    pub fn max_download(mut self, bytes: usize) -> Self {
+        self.max_download = bytes;
+        self
+    }
+
     /// The IMAP connection's timings (default [`ImapTiming::default`]).
     /// For tests.
     #[doc(hidden)]
@@ -182,6 +200,8 @@ impl GmailBuilder {
             api: Api::new(http, base, tokens, self.per_minute, self.backoff),
             page: self.page_size,
             concurrency: self.concurrency,
+            transfer_timeout: self.transfer_timeout,
+            max_download: self.max_download,
             profile: Mutex::new(None),
             held: std::sync::Mutex::new(HashMap::new()),
         })
@@ -209,6 +229,8 @@ pub struct GmailBackend {
     imap: Option<ImapSettings>,
     page: usize,
     concurrency: usize,
+    transfer_timeout: Duration,
+    max_download: usize,
     /// The account's address, read once per backend.
     profile: Mutex<Option<String>>,
     /// Messages of a batch that failed because of another message in it,
@@ -235,6 +257,8 @@ impl GmailBackend {
             scope: None,
             push_address: None,
             imap_timing: None,
+            transfer_timeout: crate::outgoing::TRANSFER_TIMEOUT,
+            max_download: crate::files::MAX_DOWNLOAD,
         }
     }
 
@@ -418,6 +442,7 @@ impl GmailBackend {
             Ok(_) => Ok(()),
             Err(Failure::NotFound(_)) => Err(BackendError::NotFound(id.clone())),
             Err(Failure::BadRequest(m) | Failure::Forbidden(m) | Failure::Refused(m)) => Err(BackendError::Refused(m)),
+            Err(Failure::TooLarge(m)) => Err(BackendError::Protocol(m)),
             Err(Failure::Backend(e)) => Err(e),
         }
     }
@@ -425,7 +450,7 @@ impl GmailBackend {
 
 /// Gmail ids are hexadecimal; anything else cannot name a message and is
 /// never put into a URL.
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
@@ -701,6 +726,35 @@ impl Backend for GmailBackend {
     /// The address `users.getProfile` names.
     async fn account_address(&self) -> BackendResult<Option<String>> {
         Ok(Some(self.address().await?))
+    }
+
+    /// `messages.send` through the upload address, with the `threadId`
+    /// for a reply (see [`crate::outgoing`]). Gmail files the copy under
+    /// `SENT`. A refusal is [`BackendError::Refused`]; a server error, a
+    /// timeout or a lost answer is [`BackendError::Network`] (or
+    /// `Protocol` for an answer that cannot be read): the message may have
+    /// gone, so it is never sent again here.
+    async fn send(&self, message: &Outgoing) -> BackendResult<RemoteId> {
+        crate::outgoing::send(&self.api, message, self.transfer_timeout).await
+    }
+
+    /// `messages.list` with `q=rfc822msgid:<id>` among sent mail, Spam and
+    /// Trash included.
+    async fn find_sent(&self, message_id: &str) -> BackendResult<Option<RemoteId>> {
+        crate::outgoing::find_sent(&self.api, message_id).await
+    }
+
+    /// `messages.attachments.get` by the stored reference, finding the
+    /// part again by its part id when Gmail refuses the attachment id (see
+    /// [`crate::files`]).
+    async fn download(&self, message: &RemoteId, remote_ref: &str) -> BackendResult<Vec<u8>> {
+        crate::files::download(&self.api, message, remote_ref, self.max_download, self.transfer_timeout).await
+    }
+
+    /// The verified `sendAs` addresses: the primary one and accepted
+    /// aliases.
+    async fn identities(&self) -> BackendResult<Vec<Identity>> {
+        crate::outgoing::identities(&self.api).await
     }
 
     /// An IMAP IDLE stream on the inbox (see [`crate::push`]), when the
