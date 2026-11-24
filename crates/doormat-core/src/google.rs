@@ -385,15 +385,36 @@ pub(crate) fn pairing(
 
 /// A hook that stores a refresh token Google issued in place of the old
 /// one, under `address`, for `client`, with the scopes recorded for the
-/// old one (a renewal does not change the grant). A failure to store is
-/// logged, not fatal: the old token keeps working until Google retires it.
+/// old one (a renewal does not change the grant), but only while the
+/// stored item still holds the token the refresh was made with, for that
+/// client. Otherwise a sign-in has replaced it meanwhile (in this process
+/// or another) and the renewed token of the old grant is dropped: the new
+/// sign-in wins. Reading and writing the Keychain are two steps, so a
+/// sign-in landing between them can still lose; the window is the length
+/// of one `security` call. A failure to store is logged, not fatal: the old
+/// token keeps working until Google retires it.
 pub(crate) fn rotation_hook(
     secrets: Arc<dyn SecretStore>,
     address: String,
     client: String,
     scope: Option<String>,
 ) -> doormat_gmail::RotationHook {
-    Arc::new(move |token: &str| {
+    Arc::new(move |replaced: &str, token: &str| {
+        let current = match secrets.get(&address) {
+            Ok(item) => item,
+            Err(e) => {
+                eprintln!("doormat-sync: {address}: reading the Google sign-in before storing its renewal failed: {e}");
+                return;
+            }
+        };
+        let still = current.as_ref().and_then(unwrap_refresh_token).is_some_and(|(stored, named)| {
+            stored == replaced && named.as_deref().is_none_or(|n| n == client)
+        });
+        if !still {
+            eprintln!("doormat-sync: {address}: a newer sign-in is stored; the renewed token of the old one is dropped");
+            return;
+        }
+        let scope = current.as_ref().and_then(stored_scope).or_else(|| scope.clone());
         if let Err(e) = secrets.set(&address, &wrap_refresh_token(token, &client, scope.as_deref())) {
             eprintln!("doormat-sync: {address}: storing the renewed Google sign-in failed: {e}");
         }
@@ -528,6 +549,33 @@ mod tests {
         let with_project = GoogleClient::from_google_json(FILE).unwrap();
         secrets.set(LEGACY_CLIENT_ITEM, &Secret::new(with_project.to_json())).unwrap();
         assert_eq!(choose_client(&secrets, None).unwrap().name, "mail-me");
+    }
+
+    #[test]
+    fn a_renewed_token_replaces_only_the_token_it_renews() {
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+        let me = "me@gmail.com";
+        let hook = rotation_hook(secrets.clone(), me.into(), "mail-me".into(), Some(doormat_gmail::SCOPE.into()));
+        secrets.set(me, &wrap_refresh_token("rt-old", "mail-me", Some(doormat_gmail::SCOPE))).unwrap();
+        hook("rt-old", "rt-renewed");
+        let stored = secrets.get(me).unwrap().unwrap();
+        assert_eq!(unwrap_refresh_token(&stored), Some(("rt-renewed".into(), Some("mail-me".into()))));
+        assert!(grants_imap(&stored), "the scope is kept");
+        // A re-sign-in stored a new grant while a refresh of the old one
+        // was in flight: the old one's renewal must not overwrite it.
+        let newer = wrap_refresh_token("rt-new-sign-in", "mail-me", Some(doormat_gmail::MODIFY_SCOPE));
+        secrets.set(me, &newer).unwrap();
+        hook("rt-renewed", "rt-renewed-again");
+        assert_eq!(secrets.get(me).unwrap().unwrap(), newer);
+        // The same token under another client is another sign-in too.
+        let other = wrap_refresh_token("rt-renewed", "work", None);
+        secrets.set(me, &other).unwrap();
+        hook("rt-renewed", "rt-x");
+        assert_eq!(secrets.get(me).unwrap().unwrap(), other);
+        // Nothing stored any more (the account was removed): nothing written.
+        secrets.delete(me).unwrap();
+        hook("rt-renewed", "rt-y");
+        assert_eq!(secrets.get(me).unwrap(), None);
     }
 
     #[test]

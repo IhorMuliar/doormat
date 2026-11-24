@@ -4,7 +4,7 @@ title: Doormat is a Rust core with a native AppKit window on the Mac
 description: Sync, storage and search live in one Rust core shared by every device and the relay; the Mac window is a native AppKit panel whose list is an AppKit table with small SwiftUI views around it, not a GPU renderer of our own, because custom drawing gains no visible speed for this window and costs memory, text handling and the iPhone.
 tags: [stack, rust, appkit, swiftui, sqlite, decision]
 status: stable
-generated: { by: claude-code/fable-5-2, at: "2026-11-23T17:30:00Z" }
+generated: { by: claude-code/fable-5-2, at: "2026-11-24T12:30:00Z" }
 sources:
   - id: options
     resource: /research/stack-options.md
@@ -27,6 +27,9 @@ sources:
   - id: gpuiios
     resource: https://github.com/zed-industries/zed/issues/43206
     title: gpui iOS support issue
+  - id: push
+    resource: /decisions/push-and-arrivals.md
+    title: Push and arrivals - how new mail reaches the app and is announced once
   - id: macwindow
     resource: /decisions/mac-window.md
     title: The Mac window - panel, hotkey and list structure, with measurements
@@ -44,7 +47,7 @@ sources:
 | Mac window | Native: AppKit owns the panel, the global hotkey, notifications and the list (an `NSTableView`); SwiftUI draws the small views around the list |
 | Bridge between the two | UniFFI |
 | Local store and search | SQLite with FTS5, one file |
-| Topology | Each device syncs with the mail providers directly; a small relay on the owner's VPS only announces new mail |
+| Topology | Each device syncs with the mail providers directly. The Mac holds its own push connections (JMAP EventSource for Stalwart, IMAP IDLE for Gmail), so it needs no server; a small relay on the owner's VPS is needed only to wake the iPhone |
 
 The owner asked for this to be decided on arguments rather than by building
 both windows.[^owner]
@@ -89,6 +92,9 @@ Reversing this decision later replaces only the window.
   ecosystem lacks usable JMAP, IMAP and Graph libraries.[^options]
 - SQLite with FTS5: one file, ranked search in about 15 ms over 250,000
   messages in a comparable client.[^options]
+- No relay for the Mac: Gmail's own push needs Cloud Pub/Sub, which needs
+  billing enabled on every Google project, so the Mac wakes on an IMAP IDLE
+  connection instead.[^push]
 - Direct sync with a relay: a full sync server means two-way reconciliation
   with each provider, mail credentials on the server, and a mirror of the
   university mailbox that its policy forbids.[^topology]
@@ -100,5 +106,6 @@ Reversing this decision later replaces only the window.
 [^rammenubar]: Memory of an AppKit menu-bar panel app
 [^guisurvey]: Rust GUI survey 2026
 [^gpuiios]: gpui iOS support issue
+[^push]: Push and arrivals - how new mail reaches the app and is announced once
 [^macwindow]: The Mac window - panel, hotkey and list structure, with measurements
 [^owner]: Owner's instruction in the design session of 2026-11-23

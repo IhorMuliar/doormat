@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use doormat_core::{
     AccountKind, AccountSetup, Arrival, CoreError, Doormat, InstantMail, Local, LoopOptions, MemorySecrets,
-    PushNotice, PushNoticeKind, Secret, SecretSource, SecretStore, SyncLoop, SyncObserver, SyncOptions, SyncState,
-    Syncer,
+    PushNotice, PushNoticeKind, PushOffer, Secret, SecretSource, SecretStore, SyncLoop, SyncObserver, SyncOptions,
+    SyncState, Syncer,
 };
 use doormat_gmail::{ImapTiming, MODIFY_SCOPE, SCOPE};
 use fake::imap::{INVALID_CREDENTIALS, ImapFake};
@@ -343,4 +343,75 @@ fn a_loop_that_is_not_running_is_reported_as_such() {
     assert_eq!(w.core().instant_mail().unwrap(), [(me, InstantMail::NotRunning)]);
     let path: &Path = &w.db;
     assert!(path.exists());
+}
+
+/// A sign-in another process completes after this side's last pass: the
+/// cached backend is older than the account, so it offers no stream
+/// labelled as the new sign-in; a pass makes a current one, whose stream
+/// carries the new mark.
+#[test]
+fn a_stream_is_never_labelled_with_a_sign_in_newer_than_its_backend() {
+    let a = Fake::start(ME);
+    let w = World::new(&[&a]);
+    let me = w.add(&a, "rt-initial");
+    let local = Local::open(&w.db).unwrap();
+    let mut syncer = Syncer::new(&local, Arc::new(Shared(w.secrets.clone())), SyncOptions::default());
+    syncer.sync_account(me).unwrap();
+    assert!(matches!(syncer.push_offer(me), PushOffer::Stream(_, None)));
+    a.state().refresh_tokens.insert("rt-again".into());
+    w.core().sign_in_again(me, Secret::new("rt-again"), None).unwrap();
+    let mark = syncer.sign_in_mark(me);
+    assert!(mark.is_some());
+    assert!(matches!(syncer.push_offer(me), PushOffer::Stale), "the old backend offers nothing");
+    syncer.sync_account(me).unwrap();
+    match syncer.push_offer(me) {
+        PushOffer::Stream(_, made_under) => assert_eq!(made_under, mark),
+        _ => panic!("a current backend offers a stream"),
+    }
+}
+
+/// A re-sign-in that granted only gmail.modify, made by another process
+/// while the loop holds a connection: the loop's next pass rebuilds the
+/// backend, which cannot push, and the old connection is dropped, so the
+/// timer is back to its interval.
+#[test]
+fn a_new_sign_in_without_the_imap_scope_ends_the_old_connection() {
+    let a = Fake::start(ME);
+    let mut w = World::new(&[&a]);
+    let me = w.add(&a, "rt-initial");
+    w.start(Duration::from_secs(1));
+    w.connected(me);
+    w.during(Duration::from_millis(300));
+    assert_eq!(w.imap.idling(ME), 1);
+    a.state().granted_scope = MODIFY_SCOPE.into();
+    a.state().refresh_tokens.insert("rt-narrow".into());
+    let other = w.core();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match other.sign_in_again(me, Secret::new("rt-narrow"), None) {
+            Ok(_) => break,
+            Err(CoreError::Busy) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!("{e}"),
+        }
+    }
+    // The relaxed timer would wait an hour: a change on the old connection
+    // brings the pass that notices the new sign-in.
+    w.imap.send(ME, b"* 3 EXISTS\r\n");
+    assert!(w.imap.wait_for(Duration::from_secs(5), |s| s.connections == 1) && wait_until(|| w.imap.idling(ME) == 0));
+    let passes = a.count("/labels");
+    w.during(Duration::from_millis(2500));
+    assert!(a.count("/labels") >= passes + 2, "polled on the 1 s timer again");
+    assert_eq!(w.imap.state().connections, 1, "no new connection for a grant without IMAP");
+    assert_eq!(other.instant_mail().unwrap(), [(me, InstantMail::NeedsSignIn)]);
+}
+
+fn wait_until(what: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if what() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    what()
 }

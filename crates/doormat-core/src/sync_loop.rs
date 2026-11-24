@@ -82,7 +82,7 @@ use crate::api::{AccountInfo, ErrorKind};
 use crate::push::{PushHub, PushNotice, PushNoticeKind, PushStatus, gave_up_wait};
 use crate::facade::{CoreError, CoreResult};
 use crate::local::lock;
-use crate::syncer::{Cancel, Connector, Syncer};
+use crate::syncer::{Cancel, Connector, PushOffer, Syncer};
 
 /// How the sync is doing, as the window shows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -450,23 +450,50 @@ impl Reporter<'_> {
     }
 }
 
+/// Push notices kept for the loop to relay, at most: a stream reporting
+/// changes faster than they are relayed keeps one pending `Changed` per
+/// account (the pass it asks for is already in `accounts`), and past this
+/// bound the oldest notice goes, a `Changed` first.
+const MAX_NOTICES: usize = 64;
+
+/// Adds a push notice to those waiting to be relayed, coalesced and
+/// bounded (see [`MAX_NOTICES`]).
+fn queue_notice(notices: &mut Vec<PushNotice>, notice: PushNotice) {
+    let repeat = matches!(
+        notice.kind,
+        PushNoticeKind::Changed | PushNoticeKind::Kicked | PushNoticeKind::NetworkChanged
+    ) && notices.iter().any(|n| n.account_id == notice.account_id && n.kind == notice.kind);
+    if repeat {
+        return;
+    }
+    if notices.len() >= MAX_NOTICES {
+        let drop = notices.iter().position(|n| n.kind == PushNoticeKind::Changed).unwrap_or(0);
+        notices.remove(drop);
+    }
+    notices.push(notice);
+}
+
 /// Waits until there is a job, or `None` when the loop is to stop. Push
-/// news is relayed at once; a requested job waits for `blocked_until`
-/// (another process's sync); a timed pass waits for `next_pass`.
-fn next_job(shared: &Shared, next_pass: Instant, blocked_until: Option<Instant>) -> Option<Job> {
+/// news is relayed at once, except right after a relay when other work is
+/// ready, so a steady stream of notices never starves a pass; a requested
+/// job waits for `blocked_until` (another process's sync); a timed pass
+/// waits for `next_pass`.
+fn next_job(shared: &Shared, next_pass: Instant, blocked_until: Option<Instant>, after_relay: bool) -> Option<Job> {
     let mut wake = lock(&shared.wake);
     loop {
         if wake.stop {
             return None;
         }
-        if !wake.notices.is_empty() || wake.kick {
+        let now = Instant::now();
+        let blocked = blocked_until.filter(|t| *t > now);
+        let work_ready =
+            blocked.is_none() && (wake.pass || now >= next_pass || !wake.accounts.is_empty() || wake.flush);
+        if (!wake.notices.is_empty() || wake.kick) && !(after_relay && work_ready) {
             return Some(Job::Relay {
                 notices: std::mem::take(&mut wake.notices),
                 kick: std::mem::take(&mut wake.kick),
             });
         }
-        let now = Instant::now();
-        let blocked = blocked_until.filter(|t| *t > now);
         if blocked.is_none() {
             if wake.pass || now >= next_pass {
                 wake.pass = false;
@@ -583,31 +610,69 @@ fn push_covers(push: &PushHub, accounts: &[AccountInfo]) -> bool {
 /// is replaced only after a pass of that account succeeded (`ok`), so a
 /// wrong password is never retried by push; one that gave up for another
 /// reason (no push on the server, Gmail refusing the IMAP sign-in), after
-/// [`gave_up_wait`]: 30 minutes, doubling while it keeps happening. An
-/// account whose address, server or sign-in changed gets a new stream at
-/// once.
-fn refresh_push<C: Connector>(push: &mut PushHub, syncer: &mut Syncer<C>, accounts: &[AccountInfo], ok: &[i64]) {
+/// [`gave_up_wait`]: 30 minutes, doubling while it keeps happening.
+///
+/// An account whose address, server or sign-in changed since its stream
+/// was made gets a new stream at once, labelled with the sign-in of the
+/// backend that made it (never with one read separately, which a sign-in
+/// landing in between could make newer than the backend). If that backend
+/// is older than the account (a sign-in another process made after the
+/// last pass), the old stream ends and the account is returned, to be
+/// synced now, which makes a current backend. If the current backend
+/// cannot push (a new sign-in that granted no IMAP), the old stream ends:
+/// it neither lingers nor counts as connected for the timer.
+fn refresh_push<C: Connector>(
+    push: &mut PushHub,
+    syncer: &mut Syncer<C>,
+    accounts: &[AccountInfo],
+    ok: &[i64],
+) -> Vec<i64> {
     let entries = push.entries();
     for e in &entries {
         if !accounts.iter().any(|a| a.id == e.id) {
             push.unwatch(e.id);
         }
     }
+    let mut resync = Vec::new();
     for a in accounts {
         let identity = (a.address.clone(), a.server_url.clone(), syncer.sign_in_mark(a.id));
-        let want = match entries.iter().find(|e| e.id == a.id) {
+        let entry = entries.iter().find(|e| e.id == a.id);
+        let changed = entry.is_some_and(|e| e.made_for != identity);
+        let want = match entry {
             None => true,
-            Some(e) if e.made_for != identity => true,
+            Some(_) if changed => true,
             Some(e) => match e.status {
                 PushStatus::GaveUp { auth: true, .. } => ok.contains(&a.id),
                 PushStatus::GaveUp { auth: false, at } => at.elapsed() >= gave_up_wait(e.ends),
                 _ => false,
             },
         };
-        if want && let Some(stream) = syncer.push_stream(a.id) {
-            push.watch(a.id, identity, stream);
+        if !want {
+            continue;
+        }
+        match syncer.push_offer(a.id) {
+            PushOffer::Stream(stream, made_under) => {
+                push.watch(a.id, (a.address.clone(), a.server_url.clone(), made_under), stream);
+            }
+            PushOffer::NoPush => {
+                if entry.is_some() {
+                    push.unwatch(a.id);
+                }
+            }
+            PushOffer::Stale => {
+                if entry.is_some() {
+                    push.unwatch(a.id);
+                }
+                resync.push(a.id);
+            }
+            PushOffer::NoBackend => {
+                if changed {
+                    push.unwatch(a.id);
+                }
+            }
         }
     }
+    resync
 }
 
 /// The account setting a running loop records its push state in.
@@ -703,7 +768,7 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
             if matches!(notice.kind, PushNoticeKind::Connected | PushNoticeKind::Changed) {
                 wake.accounts.insert(notice.account_id);
             }
-            wake.notices.push(notice);
+            queue_notice(&mut wake.notices, notice);
             drop(wake);
             theirs.cv.notify_one();
         }),
@@ -717,7 +782,9 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
     // Commits by other connections up to now are in what the window's
     // first read will show.
     let _ = syncer.foreign_change();
-    while let Some(job) = next_job(&shared, next_pass, blocked_until) {
+    let mut after_relay = false;
+    while let Some(job) = next_job(&shared, next_pass, blocked_until, after_relay) {
+        after_relay = matches!(job, Job::Relay { .. });
         if let Job::Relay { notices, kick } = &job {
             for n in notices {
                 report.push(n);
@@ -927,7 +994,10 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
                 Err(e) => log(&format!("reading the accounts: {e}")),
             }
             if options.push {
-                refresh_push(&mut push, &mut syncer, &accounts, &ok);
+                let resync = refresh_push(&mut push, &mut syncer, &accounts, &ok);
+                if !resync.is_empty() {
+                    lock(&shared.wake).accounts.extend(resync);
+                }
             }
             record_push(&mut syncer, &push, &accounts, options.push, &push_reasons, &mut push_recorded);
             // Errors of accounts that are gone go with them.
@@ -1017,6 +1087,34 @@ mod tests {
         let now = Instant::now();
         assert!(after(now, wild.backoff(u32::MAX)) > now);
         assert!(after(now, Duration::MAX) > now);
+    }
+
+    #[test]
+    fn push_notices_are_coalesced_per_account_and_bounded() {
+        let n = |account_id, kind| PushNotice {
+            account_id,
+            at: SystemTime::now(),
+            kind,
+        };
+        let mut q = Vec::new();
+        for _ in 0..1000 {
+            queue_notice(&mut q, n(1, PushNoticeKind::Changed));
+            queue_notice(&mut q, n(2, PushNoticeKind::Changed));
+            queue_notice(&mut q, n(0, PushNoticeKind::Kicked));
+        }
+        assert_eq!(q.len(), 3, "one of each per account");
+        for i in 0..200 {
+            queue_notice(
+                &mut q,
+                n(3, PushNoticeKind::Lost {
+                    reason: format!("{i}"),
+                    retry_in: Duration::from_secs(1),
+                }),
+            );
+        }
+        assert_eq!(q.len(), MAX_NOTICES);
+        assert!(!q.iter().any(|x| x.kind == PushNoticeKind::Changed), "changes go first");
+        assert!(matches!(&q.last().unwrap().kind, PushNoticeKind::Lost { reason, .. } if reason == "199"));
     }
 
     #[test]

@@ -75,6 +75,19 @@ pub struct ImapState {
     pub endless_challenge: bool,
     /// Bytes sent right after the next `+ idling`, once.
     pub after_idle: Option<Vec<u8>>,
+    /// Answer a sign-in with `* BYE` and close, instead of anything else.
+    pub bye_on_login: Option<String>,
+    /// Send an untagged `* OK` before every `+` it sends.
+    pub chatty: bool,
+    /// Answer `EXAMINE` with an untagged line every 50 ms and never the
+    /// tagged completion.
+    pub trickle_examine: bool,
+    /// Report `* 7 EXISTS` between `DONE` and its `OK`.
+    pub exists_after_done: bool,
+    /// Refuse every `IDLE` from now on with `NO`.
+    pub refuse_idle: bool,
+    /// Answer `DONE` this much later.
+    pub slow_done: Option<Duration>,
     /// Every line clients sent, prefixed with their connection number.
     pub log: Vec<(u64, String)>,
     pub connections: u64,
@@ -203,6 +216,7 @@ async fn serve(sock: tokio::net::TcpStream, state: Arc<Mutex<ImapState>>) {
     let (read, mut write) = sock.into_split();
     let mut lines = BufReader::new(read).lines();
     let (tx, mut rx) = unbounded_channel::<Vec<u8>>();
+    let later_tx = tx.clone();
     let (id, silent) = {
         let mut s = lock();
         s.connections += 1;
@@ -237,19 +251,63 @@ async fn serve(sock: tokio::net::TcpStream, state: Arc<Mutex<ImapState>>) {
                 continue;
             }
         };
-        let out = {
+        let reply = {
             let mut s = lock();
             s.log.push((id, line.clone()));
             respond(&mut s, id, &mut mode, &line)
         };
-        if write.write_all(&out).await.is_err() {
+        if let Some((after, bytes)) = reply.later {
+            let tx = later_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                let _ = tx.send(bytes);
+            });
+        }
+        if reply.trickle {
+            let tx = later_tx.clone();
+            tokio::spawn(async move {
+                while tx.send(b"* OK [UNSEEN 1] still opening\r\n".to_vec()).is_ok() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+        }
+        if write.write_all(&reply.now).await.is_err() {
+            break;
+        }
+        if reply.close {
             break;
         }
     }
     forget(&state);
 }
 
-fn respond(s: &mut ImapState, id: u64, mode: &mut Mode, line: &str) -> Vec<u8> {
+/// What to send for one client line: now, later, as a trickle; and
+/// whether to close after.
+#[derive(Default)]
+struct Reply {
+    now: Vec<u8>,
+    later: Option<(Duration, Vec<u8>)>,
+    trickle: bool,
+    close: bool,
+}
+
+impl From<Vec<u8>> for Reply {
+    fn from(now: Vec<u8>) -> Self {
+        Reply { now, ..Reply::default() }
+    }
+}
+
+/// `+ text`, after an untagged line when the fake is chatty.
+fn plus(s: &ImapState, text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    if s.chatty {
+        out.extend_from_slice(b"* OK [ALERT] chatty fake\r\n");
+    }
+    out.extend_from_slice(format!("+ {text}\r\n").as_bytes());
+    out
+}
+
+fn respond(s: &mut ImapState, id: u64, mode: &mut Mode, line: &str) -> Reply {
     let set_idling = |s: &mut ImapState, on: bool| {
         if let Some(c) = s.conns.iter_mut().find(|c| c.id == id) {
             c.idling = on;
@@ -258,25 +316,36 @@ fn respond(s: &mut ImapState, id: u64, mode: &mut Mode, line: &str) -> Vec<u8> {
     match mode.clone() {
         Mode::Idle(tag) => {
             if line != "DONE" {
-                return b"* BAD expected DONE\r\n".to_vec();
+                return b"* BAD expected DONE\r\n".to_vec().into();
             }
             s.dones += 1;
             set_idling(s, false);
             *mode = Mode::Command;
             if s.silent_done {
-                return Vec::new();
+                return Reply::default();
             }
-            return format!("{tag} OK IDLE terminated (Success)\r\n").into_bytes();
+            let mut out = Vec::new();
+            if s.exists_after_done {
+                out.extend_from_slice(b"* 7 EXISTS\r\n");
+            }
+            out.extend_from_slice(format!("{tag} OK IDLE terminated (Success)\r\n").as_bytes());
+            if let Some(after) = s.slow_done {
+                return Reply {
+                    later: Some((after, out)),
+                    ..Reply::default()
+                };
+            }
+            return out.into();
         }
         Mode::Challenged(tag, text) => {
             if s.endless_challenge {
-                return format!("+ {ERROR_CHALLENGE}\r\n").into_bytes();
+                return plus(s, ERROR_CHALLENGE).into();
             }
             *mode = Mode::Command;
             if !line.is_empty() {
-                return format!("{tag} BAD expected an empty response\r\n").into_bytes();
+                return format!("{tag} BAD expected an empty response\r\n").into_bytes().into();
             }
-            return format!("{tag} NO {text}\r\n").into_bytes();
+            return format!("{tag} NO {text}\r\n").into_bytes().into();
         }
         Mode::Initial(tag) => {
             *mode = Mode::Command;
@@ -296,43 +365,57 @@ fn respond(s: &mut ImapState, id: u64, mode: &mut Mode, line: &str) -> Vec<u8> {
                 "* CAPABILITY IMAP4rev1 UNSELECT IDLE NAMESPACE QUOTA ID XLIST CHILDREN X-GM-EXT-1 XYZZY{ir} AUTH=XOAUTH2 AUTH=PLAIN AUTH=PLAIN-CLIENTTOKEN AUTH=OAUTHBEARER AUTH=XOAUTH\r\n{tag} OK Thats all she wrote! fake\r\n"
             )
             .into_bytes()
+            .into()
         }
         "AUTHENTICATE" => {
             let mut args = rest.split_whitespace();
             if !args.next().is_some_and(|m| m.eq_ignore_ascii_case("XOAUTH2")) {
-                return format!("{tag} NO unsupported mechanism\r\n").into_bytes();
+                return format!("{tag} NO unsupported mechanism\r\n").into_bytes().into();
             }
             match args.next() {
                 Some(ir) => sign_in(s, id, mode, &tag, ir),
                 None => {
                     *mode = Mode::Initial(tag);
-                    b"+ \r\n".to_vec()
+                    plus(s, "").into()
                 }
             }
         }
+        "EXAMINE" if signed_in && s.trickle_examine => Reply {
+            trickle: true,
+            ..Reply::default()
+        },
         "EXAMINE" if signed_in => format!(
             "* FLAGS (\\Answered \\Flagged \\Draft \\Deleted \\Seen $NotPhishing $Phishing)\r\n\
              * OK [PERMANENTFLAGS ()] Flags permitted.\r\n* OK [UIDVALIDITY 1] UIDs valid.\r\n* 5 EXISTS\r\n\
              * 0 RECENT\r\n* OK [UIDNEXT 6] Predicted next UID.\r\n* OK [HIGHESTMODSEQ 100]\r\n\
              {tag} OK [READ-ONLY] {rest} selected. (Success)\r\n"
         )
-        .into_bytes(),
+        .into_bytes()
+        .into(),
+        "IDLE" if signed_in && s.refuse_idle => format!("{tag} NO no IDLE now (Failure)\r\n").into_bytes().into(),
         "IDLE" if signed_in => {
             s.idles += 1;
             set_idling(s, true);
             *mode = Mode::Idle(tag);
-            let mut out = b"+ idling\r\n".to_vec();
+            let mut out = plus(s, "idling");
             if let Some(extra) = s.after_idle.take() {
                 out.extend_from_slice(&extra);
             }
-            out
+            out.into()
         }
-        _ => format!("{tag} BAD Unknown command fake\r\n").into_bytes(),
+        _ => format!("{tag} BAD Unknown command fake\r\n").into_bytes().into(),
     }
 }
 
-fn sign_in(s: &mut ImapState, id: u64, mode: &mut Mode, tag: &str, ir: &str) -> Vec<u8> {
+fn sign_in(s: &mut ImapState, id: u64, mode: &mut Mode, tag: &str, ir: &str) -> Reply {
     s.logins += 1;
+    if let Some(text) = &s.bye_on_login {
+        return Reply {
+            now: format!("* BYE {text}\r\n").into_bytes(),
+            close: true,
+            ..Reply::default()
+        };
+    }
     let who = xoauth2(ir);
     let refusal = match (&s.refuse, &who) {
         (Some(text), _) => Some(text.clone()),
@@ -345,11 +428,11 @@ fn sign_in(s: &mut ImapState, id: u64, mode: &mut Mode, tag: &str, ir: &str) -> 
             if let Some(c) = s.conns.iter_mut().find(|c| c.id == id) {
                 c.user = Some(user.clone());
             }
-            format!("{tag} OK {user} authenticated (Success)\r\n").into_bytes()
+            format!("{tag} OK {user} authenticated (Success)\r\n").into_bytes().into()
         }
         Some(text) => {
             *mode = Mode::Challenged(tag.to_owned(), text);
-            format!("+ {ERROR_CHALLENGE}\r\n").into_bytes()
+            plus(s, ERROR_CHALLENGE).into()
         }
     }
 }

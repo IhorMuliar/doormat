@@ -216,9 +216,12 @@ pub(crate) fn owner_only(error: &str) -> bool {
     matches!(error, "client_user_mismatch" | "org_internal" | "admin_policy_enforced")
 }
 
-/// Called with a new refresh token when Google issues one on a refresh, so
-/// the caller can store it in place of the old.
-pub type RotationHook = Arc<dyn Fn(&str) + Send + Sync>;
+/// Called when Google issues a new refresh token on a refresh, with the
+/// token the refresh was made with and the new one, so the caller can
+/// store the new one in place of the old: only if what it stores still is
+/// the old one (a sign-in made meanwhile, elsewhere, must not be
+/// overwritten by a refresh of the grant it replaced).
+pub type RotationHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 struct Access {
     token: String,
@@ -341,7 +344,7 @@ impl Tokens {
         if let Some(new) = r.refresh_token.filter(|t| !t.is_empty() && *t != refresh) {
             *locked(&self.cell.refresh) = new.clone();
             if let Some(hook) = &self.on_rotate {
-                hook(&new);
+                hook(&refresh, &new);
             }
         }
         if let Some(scope) = r.scope.filter(|s| !s.trim().is_empty()) {

@@ -115,8 +115,9 @@ impl GmailBuilder {
         self
     }
 
-    /// Called when Google issues a new refresh token on a refresh, so it
-    /// can be stored in place of the old one.
+    /// Called when Google issues a new refresh token on a refresh, with
+    /// the token it replaces, so it can be stored in place of that one
+    /// (see [`RotationHook`]).
     pub fn on_new_refresh_token(mut self, hook: RotationHook) -> Self {
         self.on_rotate = Some(hook);
         self

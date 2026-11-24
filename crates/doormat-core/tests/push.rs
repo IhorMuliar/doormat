@@ -708,3 +708,42 @@ fn the_network_coming_back_syncs_at_once_after_an_offline_launch() {
     assert!(t.elapsed() < Duration::from_secs(2), "synced {:?} after the network came back", t.elapsed());
     assert_eq!(w.local.count(MailList::Inbox).unwrap(), 3);
 }
+
+/// A stream reporting changes far faster than passes run: the notices are
+/// coalesced (bounded memory, few relays) and passes still happen, so new
+/// mail is announced during the flood.
+#[test]
+fn a_flood_of_push_events_is_coalesced_and_starves_no_pass() {
+    let _serial = serial();
+    let mut w = World::new(Server::new(3));
+    w.start(options());
+    w.connected();
+    let stop = Arc::new(AtomicBool::new(false));
+    let flood = {
+        let (server, stop) = (w.server.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut sent = 0u64;
+            while !stop.load(Ordering::SeqCst) {
+                for _ in 0..200 {
+                    server.push(Ok(PushEvent::Changed));
+                }
+                sent += 200;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            sent
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    w.server.put("during", now(), "in", false);
+    let seen = w.until(Duration::from_secs(5), |e| {
+        matches!(e, Event::Arrived(mail, _) if mail.iter().any(|a| a.summary.subject == "Subject during"))
+    });
+    stop.store(true, Ordering::SeqCst);
+    let sent = flood.join().unwrap();
+    let relayed = seen
+        .iter()
+        .filter(|e| matches!(e, Event::Push(n) if n.kind == PushNoticeKind::Changed))
+        .count() as u64;
+    assert!(sent > 10_000, "the flood ran: {sent}");
+    assert!(relayed * 20 < sent, "{relayed} relayed of {sent}: coalesced");
+}

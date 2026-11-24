@@ -38,9 +38,11 @@
 //!
 //! # Ending and dead connections
 //!
-//! - Every command's answer, the `+` that starts an IDLE and the tagged
-//!   `OK` that answers `DONE` must come within [`ImapTiming::command`]
-//!   (20 s); otherwise the connection is dead ([`BackendError::Network`]).
+//! - Each exchange (the greeting; each command with its writes and every
+//!   response to it, untagged ones included; the `+` that starts an IDLE;
+//!   the `OK` that answers `DONE`) has one deadline,
+//!   [`ImapTiming::command`] (20 s), that nothing restarts; past it the
+//!   connection is dead ([`BackendError::Network`]).
 //!   The IDLE renewal is that probe, every 8 minutes; the socket's TCP
 //!   keep-alive (probes after 60 s of silence, every 15 s) notices a
 //!   connection a sleep or a NAT broke within about three minutes, in the
@@ -50,13 +52,22 @@
 //!   least [`ImapTiming::min_session`] and is replaced, with a fresh token,
 //!   a minute before that token's expiry, reporting
 //!   [`PushEvent::Connected`] again (one catch-up pass).
-//! - `* BYE` (the server closing) is a network error, retried.
+//! - `* BYE`, wherever it comes (the greeting, the sign-in, IDLE), is the
+//!   server closing: a network error, retried with the usual backoff. A
+//!   tagged completion of the IDLE that no `DONE` asked for is a protocol
+//!   error that drops the connection, never a new IDLE in a loop.
+//! - A change seen just before the connection fails (between `DONE` and a
+//!   new `IDLE` that fails, say) is reported first; the failure comes on
+//!   the next call. A renewal due while the echo is pending waits for it
+//!   (at most one echo interval), so a slow one does not delay the echo.
 //!
 //! # Refusals
 //!
 //! Each ends this stream with [`BackendError::Refused`], so the caller
 //! keeps polling and tries again much later, never in a loop and never as
 //! the account's sync failing (the API sign-in is fine):
+//!
+//! Only a tagged `NO` to `AUTHENTICATE` is a refusal; its text says which:
 //!
 //! | Gmail's answer to the sign-in (as observed in the field) | Meaning |
 //! |---|---|
@@ -202,6 +213,9 @@ pub(crate) struct GmailPush {
     conn: Option<Session>,
     /// When the follow-up of the last change is due.
     echo_at: Option<Instant>,
+    /// The failure that ended the last connection right after a change was
+    /// seen on it: the change is reported first, this on the next call.
+    failed: Option<BackendError>,
 }
 
 impl GmailPush {
@@ -212,11 +226,15 @@ impl GmailPush {
             tls: None,
             conn: None,
             echo_at: None,
+            failed: None,
         }
     }
 
     async fn next_event(&mut self) -> BackendResult<PushEvent> {
         let timing = self.settings.timing;
+        if let Some(e) = self.failed.take() {
+            return Err(e);
+        }
         loop {
             let Some(session) = self.conn.as_mut() else {
                 let session = self.connect().await?;
@@ -236,7 +254,15 @@ impl GmailPush {
                 // Its token is about to lapse: a new session now.
                 Ok(Woke::Renew) => self.conn = None,
                 Err(e) => {
+                    let seen = session.pending;
                     self.conn = None;
+                    if seen {
+                        // A change seen just before the failure is never
+                        // dropped: it goes first, the failure next call.
+                        self.failed = Some(e);
+                        self.echo_at = None;
+                        return Ok(PushEvent::Changed);
+                    }
                     return Err(e);
                 }
             }
@@ -365,14 +391,48 @@ async fn within<T>(limit: Duration, f: impl Future<Output = BackendResult<T>>) -
         .unwrap_or_else(|_| Err(BackendError::Network(format!("no answer within {} s", limit.as_secs_f64()))))
 }
 
-/// The next response within `limit`, naming what was awaited if none came.
-async fn answer(wire: &mut Wire, limit: Duration, awaited: &str) -> BackendResult<Response> {
-    match tokio::time::timeout(limit, wire.read()).await {
-        Ok(r) => r.map_err(wire_error),
-        Err(_) => Err(BackendError::Network(format!(
-            "no answer to {awaited} within {} s: the connection is dead",
-            limit.as_secs_f64()
-        ))),
+/// The one deadline of a command's whole exchange: its writes and every
+/// read, untagged lines included, must fit in it, so a server that
+/// trickles untagged lines cannot hold a command open.
+#[derive(Debug, Clone, Copy)]
+struct Deadline {
+    at: Instant,
+    limit: Duration,
+}
+
+impl Deadline {
+    fn new(limit: Duration) -> Self {
+        Deadline {
+            at: Instant::now() + limit,
+            limit,
+        }
+    }
+
+    fn left(&self) -> Duration {
+        self.at.saturating_duration_since(Instant::now())
+    }
+
+    fn missed(&self, what: &str) -> BackendError {
+        BackendError::Network(format!(
+            "no answer to {what} within {} s: the connection is dead",
+            self.limit.as_secs_f64()
+        ))
+    }
+
+    /// Writes `line` before the deadline.
+    async fn send(&self, wire: &mut Wire, line: &str, what: &str) -> BackendResult<()> {
+        match tokio::time::timeout(self.left(), wire.send(line)).await {
+            Ok(r) => r.map_err(io),
+            Err(_) => Err(self.missed(what)),
+        }
+    }
+
+    /// The next response, before the deadline.
+    async fn read(&self, wire: &mut Wire, what: &str) -> BackendResult<Response> {
+        match tokio::time::timeout(self.left(), wire.read()).await {
+            Ok(r) => r.map_err(wire_error),
+            Err(_) => Err(self.missed(what)),
+        }
     }
 }
 
@@ -389,7 +449,8 @@ fn shown(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(200).collect()
 }
 
-/// Why Gmail refused the sign-in (see the module docs).
+/// Why Gmail refused the sign-in, from the text of its tagged `NO` (see
+/// the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refusal {
     Disabled,
@@ -423,18 +484,20 @@ impl Refusal {
     }
 }
 
-/// A `* BYE`: a refusal when it says the account has too many connections,
-/// else the server going away.
+/// A `* BYE`, wherever it comes: the server shutting the connection, a
+/// network error retried with the usual backoff. Only a tagged `NO` to the
+/// sign-in is a refusal.
 fn bye(text: &str) -> BackendError {
-    match Refusal::of(text) {
-        Refusal::TooMany | Refusal::Disabled => Refusal::of(text).error(text),
-        Refusal::Credentials => BackendError::Network(format!("Gmail closed the IMAP connection: {}", shown(text))),
-    }
+    BackendError::Network(format!("Gmail closed the IMAP connection: {}", shown(text)))
 }
+
+/// The most capability names accepted.
+const MAX_CAPABILITIES: usize = 256;
 
 /// Reads the greeting and the capabilities; true when SASL-IR is offered.
 async fn hello(wire: &mut Wire, limit: Duration) -> BackendResult<bool> {
-    match answer(wire, limit, "the connection (no greeting)").await? {
+    let greeting = Deadline::new(limit);
+    match greeting.read(wire, "the connection (no greeting)").await? {
         Response::Untagged(text) => match Untagged::of(&text) {
             Untagged::Bye(t) => return Err(bye(&t)),
             _ if text.to_ascii_uppercase().starts_with("OK") => {}
@@ -442,11 +505,12 @@ async fn hello(wire: &mut Wire, limit: Duration) -> BackendResult<bool> {
         },
         other => return Err(BackendError::Protocol(format!("an unexpected IMAP greeting: {other:?}"))),
     }
+    let deadline = Deadline::new(limit);
     let tag = wire.tag();
-    wire.send(&format!("{tag} CAPABILITY")).await.map_err(io)?;
+    deadline.send(wire, &format!("{tag} CAPABILITY"), "CAPABILITY").await?;
     let mut caps: Vec<String> = Vec::new();
     loop {
-        match answer(wire, limit, "CAPABILITY").await? {
+        match deadline.read(wire, "CAPABILITY").await? {
             Response::Untagged(text) => {
                 if let Untagged::Bye(t) = Untagged::of(&text) {
                     return Err(bye(&t));
@@ -454,6 +518,11 @@ async fn hello(wire: &mut Wire, limit: Duration) -> BackendResult<bool> {
                 let mut words = text.split_ascii_whitespace();
                 if words.next().is_some_and(|w| w.eq_ignore_ascii_case("CAPABILITY")) {
                     caps.extend(words.map(str::to_ascii_uppercase));
+                    if caps.len() > MAX_CAPABILITIES {
+                        return Err(BackendError::Protocol(format!(
+                            "IMAP: more than {MAX_CAPABILITIES} capabilities"
+                        )));
+                    }
                 }
             }
             Response::Tagged { tag: t, status: Status::Ok, .. } if t == tag => break,
@@ -483,8 +552,9 @@ fn unexpected(r: &Response) -> BackendError {
     })
 }
 
-/// `AUTHENTICATE XOAUTH2`; `None` when signed in, else why not and what
-/// Gmail said.
+/// `AUTHENTICATE XOAUTH2` in one deadline; `None` when signed in, else why
+/// Gmail's tagged `NO` refused it and what it said. A `* BYE` at any
+/// point is the server shutting down (an error), never a refusal.
 async fn authenticate(
     wire: &mut Wire,
     address: &str,
@@ -492,22 +562,36 @@ async fn authenticate(
     sasl_ir: bool,
     limit: Duration,
 ) -> BackendResult<Option<(Refusal, String)>> {
+    let deadline = Deadline::new(limit);
     let tag = wire.tag();
     let initial = xoauth2(address, token);
     if sasl_ir {
-        wire.send(&format!("{tag} AUTHENTICATE XOAUTH2 {initial}")).await.map_err(io)?;
+        deadline.send(wire, &format!("{tag} AUTHENTICATE XOAUTH2 {initial}"), "AUTHENTICATE").await?;
     } else {
-        wire.send(&format!("{tag} AUTHENTICATE XOAUTH2")).await.map_err(io)?;
-        match answer(wire, limit, "AUTHENTICATE").await? {
-            Response::Continuation(_) => wire.send(&initial).await.map_err(io)?,
-            Response::Tagged { tag: t, text, .. } if t == tag => return Ok(Some((Refusal::of(&text), text))),
-            other => return Err(unexpected(&other)),
+        deadline.send(wire, &format!("{tag} AUTHENTICATE XOAUTH2"), "AUTHENTICATE").await?;
+        loop {
+            match deadline.read(wire, "AUTHENTICATE").await? {
+                Response::Continuation(_) => break,
+                Response::Untagged(text) => {
+                    if let Untagged::Bye(t) = Untagged::of(&text) {
+                        return Err(bye(&t));
+                    }
+                }
+                Response::Tagged { tag: t, status: Status::No, text } if t == tag => {
+                    return Ok(Some((Refusal::of(&text), text)));
+                }
+                Response::Tagged { tag: t, text, .. } if t == tag => {
+                    return Err(BackendError::Protocol(format!("IMAP: AUTHENTICATE answered {}", shown(&text))));
+                }
+                other => return Err(unexpected(&other)),
+            }
         }
+        deadline.send(wire, &initial, "AUTHENTICATE").await?;
     }
     drop(initial);
     let mut challenged: Option<String> = None;
     loop {
-        match answer(wire, limit, "AUTHENTICATE").await? {
+        match deadline.read(wire, "AUTHENTICATE").await? {
             // Google's error challenge: answered with an empty response,
             // after which the tagged NO comes. Only one is answered.
             Response::Continuation(c) => {
@@ -515,7 +599,7 @@ async fn authenticate(
                     return Err(BackendError::Protocol("IMAP: the server kept asking during the sign-in".into()));
                 }
                 challenged = Some(xoauth2_error(&c).unwrap_or_else(|| "an unreadable challenge".into()));
-                wire.send("").await.map_err(io)?;
+                deadline.send(wire, "", "AUTHENTICATE").await?;
             }
             Response::Tagged { tag: t, status: Status::Ok, .. } if t == tag => {
                 if challenged.is_some() {
@@ -523,16 +607,19 @@ async fn authenticate(
                 }
                 return Ok(None);
             }
-            Response::Tagged { tag: t, text, .. } if t == tag => {
+            Response::Tagged { tag: t, status: Status::No, text } if t == tag => {
                 let text = match &challenged {
                     Some(detail) => format!("{text} [{detail}]"),
                     None => text,
                 };
                 return Ok(Some((Refusal::of(&text), text)));
             }
+            Response::Tagged { tag: t, text, .. } if t == tag => {
+                return Err(BackendError::Protocol(format!("IMAP: AUTHENTICATE answered {}", shown(&text))));
+            }
             Response::Untagged(text) => {
                 if let Untagged::Bye(t) = Untagged::of(&text) {
-                    return Ok(Some((Refusal::of(&t), t)));
+                    return Err(bye(&t));
                 }
             }
             other => return Err(unexpected(&other)),
@@ -540,12 +627,13 @@ async fn authenticate(
     }
 }
 
-/// `EXAMINE INBOX`: the inbox, read-only.
+/// `EXAMINE INBOX`: the inbox, read-only, in one deadline.
 async fn examine(wire: &mut Wire, limit: Duration) -> BackendResult<()> {
+    let deadline = Deadline::new(limit);
     let tag = wire.tag();
-    wire.send(&format!("{tag} EXAMINE INBOX")).await.map_err(io)?;
+    deadline.send(wire, &format!("{tag} EXAMINE INBOX"), "EXAMINE").await?;
     loop {
-        match answer(wire, limit, "EXAMINE").await? {
+        match deadline.read(wire, "EXAMINE").await? {
             Response::Untagged(text) => {
                 if let Untagged::Bye(t) = Untagged::of(&text) {
                     return Err(bye(&t));
@@ -585,38 +673,37 @@ struct Session {
     /// An exchange (`DONE`, then `IDLE`) was interrupted: where the
     /// conversation stands is unknown, so the connection is not reused.
     unsure: bool,
-    /// A change was reported while no wait was running (during a renewal).
+    /// A change has been seen and not reported yet. It is reported even
+    /// when the connection fails right after (see [`GmailPush`]).
     pending: bool,
     /// Unasked-for `+` lines so far.
     stray: u32,
 }
 
-/// What one response means to an idling session.
-enum Seen {
-    Nothing,
-    Change,
-    /// The server ended the IDLE itself, with `OK`.
-    IdleEnded,
-}
-
 impl Session {
-    fn consider(&mut self, r: Response) -> BackendResult<Seen> {
+    /// Notes what an untagged response says; a `BYE`, too many stray
+    /// continuations, and any tagged response while idling (an IDLE ended
+    /// without our `DONE`, or an answer to nothing) are errors that end
+    /// the connection.
+    fn consider(&mut self, r: Response) -> BackendResult<()> {
         match r {
             Response::Untagged(text) => match Untagged::of(&text) {
-                Untagged::Changed => Ok(Seen::Change),
+                Untagged::Changed => {
+                    self.pending = true;
+                    Ok(())
+                }
                 Untagged::Bye(t) => Err(bye(&t)),
-                Untagged::Other => Ok(Seen::Nothing),
+                Untagged::Other => Ok(()),
             },
             Response::Continuation(_) => {
                 self.stray += 1;
                 if self.stray > MAX_STRAY_CONTINUATIONS {
                     return Err(BackendError::Protocol("IMAP: the server keeps sending continuations".into()));
                 }
-                Ok(Seen::Nothing)
+                Ok(())
             }
-            Response::Tagged { tag, status: Status::Ok, .. } if tag == self.idle => Ok(Seen::IdleEnded),
             Response::Tagged { tag, text, .. } if tag == self.idle => Err(BackendError::Protocol(format!(
-                "IMAP: Gmail ended the IDLE with a refusal: {}",
+                "IMAP: Gmail ended the IDLE without being asked ({})",
                 shown(&text)
             ))),
             other => Err(unexpected(&other)),
@@ -624,24 +711,19 @@ impl Session {
     }
 
     /// Waits for a change, the echo, or the session's end, renewing the
-    /// IDLE on schedule. Cancel-safe: dropped in the middle of a renewal,
-    /// the session marks itself unusable.
+    /// IDLE on schedule. A renewal waits while an echo is due (up to one
+    /// echo interval), so a slow one does not hold the echo back. Cancel-safe: dropped in the middle
+    /// of a renewal, the session marks itself unusable. On an error,
+    /// `pending` says whether a change was seen first.
     async fn wait(&mut self, t: &ImapTiming, echo_at: Option<Instant>) -> BackendResult<Woke> {
         if self.unsure {
             return Err(BackendError::Network("an IDLE renewal was interrupted".into()));
         }
-        let mut changed = false;
         loop {
-            changed |= std::mem::take(&mut self.pending);
             while let Some(r) = self.wire.ready() {
-                match self.consider(r)? {
-                    Seen::Change => changed = true,
-                    Seen::IdleEnded => self.start_idle(t).await?,
-                    Seen::Nothing => {}
-                }
+                self.consider(r)?;
             }
-            changed |= std::mem::take(&mut self.pending);
-            if changed {
+            if std::mem::take(&mut self.pending) {
                 return Ok(Woke::Changed);
             }
             let now = Instant::now();
@@ -651,38 +733,40 @@ impl Session {
             if echo_at.is_some_and(|e| now >= e) {
                 return Ok(Woke::Echo);
             }
+            // A renewal waits for a pending echo, but no longer than one
+            // echo interval past its time (changes arriving faster than
+            // that keep pushing the echo back).
             let renew_at = self.since + t.reidle;
-            if now >= renew_at {
+            if now >= renew_at && (echo_at.is_none() || now >= renew_at + t.echo) {
                 self.renew(t).await?;
                 continue;
             }
-            let until = [renew_at, self.ends].into_iter().chain(echo_at).min().unwrap_or(renew_at);
+            let until = match echo_at {
+                Some(e) if now < renew_at => e.min(renew_at),
+                Some(e) => e.min(renew_at + t.echo),
+                None => renew_at,
+            }
+            .min(self.ends);
             match tokio::time::timeout(until.saturating_duration_since(now), self.wire.read()).await {
                 Err(_) => {}
-                Ok(Ok(r)) => match self.consider(r)? {
-                    Seen::Change => changed = true,
-                    Seen::IdleEnded => self.start_idle(t).await?,
-                    Seen::Nothing => {}
-                },
+                Ok(Ok(r)) => self.consider(r)?,
                 Ok(Err(e)) => return Err(wire_error(e)),
             }
         }
     }
 
-    /// `DONE`, its `OK`, and a new `IDLE`.
+    /// `DONE`, its `OK`, and a new `IDLE`, each exchange in one deadline.
     async fn renew(&mut self, t: &ImapTiming) -> BackendResult<()> {
         self.unsure = true;
-        self.wire.send("DONE").await.map_err(io)?;
-        let deadline = Instant::now() + t.command;
+        let deadline = Deadline::new(t.command);
+        deadline.send(&mut self.wire, "DONE", "DONE").await?;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match answer(&mut self.wire, left, "DONE").await? {
+            match deadline.read(&mut self.wire, "DONE").await? {
                 Response::Tagged { tag, status: Status::Ok, .. } if tag == self.idle => break,
-                r => {
-                    if let Seen::Change = self.consider(r)? {
-                        self.pending = true;
-                    }
+                Response::Tagged { tag, text, .. } if tag == self.idle => {
+                    return Err(BackendError::Protocol(format!("IMAP: DONE answered {}", shown(&text))));
                 }
+                r => self.consider(r)?,
             }
         }
         self.start_idle(t).await?;
@@ -690,17 +774,16 @@ impl Session {
         Ok(())
     }
 
-    /// `IDLE`, up to its `+`.
+    /// `IDLE`, up to its `+`, in one deadline.
     async fn start_idle(&mut self, t: &ImapTiming) -> BackendResult<()> {
         let was = self.unsure;
         self.unsure = true;
+        let deadline = Deadline::new(t.command);
         let tag = self.wire.tag();
-        self.wire.send(&format!("{tag} IDLE")).await.map_err(io)?;
+        deadline.send(&mut self.wire, &format!("{tag} IDLE"), "IDLE").await?;
         self.idle = tag.clone();
-        let deadline = Instant::now() + t.command;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match answer(&mut self.wire, left, "IDLE").await? {
+            match deadline.read(&mut self.wire, "IDLE").await? {
                 Response::Continuation(_) => break,
                 Response::Tagged { tag: tg, text, .. } if tg == tag => {
                     return Err(BackendError::Refused(format!(
@@ -734,7 +817,7 @@ mod tests {
         );
         assert_eq!(Refusal::of("[ALERT] Too many simultaneous connections. (Failure)"), Refusal::TooMany);
         assert_eq!(Refusal::of("[AUTHENTICATIONFAILED] Invalid credentials (Failure)"), Refusal::Credentials);
-        assert!(matches!(bye("[ALERT] Too many simultaneous connections. (Failure)"), BackendError::Refused(_)));
+        assert!(matches!(bye("[ALERT] Too many simultaneous connections. (Failure)"), BackendError::Network(_)));
         assert!(matches!(bye("Session expired, please login again."), BackendError::Network(_)));
         assert_eq!(shown("a\r\nb\x07c"), "abc");
     }

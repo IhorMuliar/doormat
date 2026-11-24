@@ -335,3 +335,91 @@ async fn only_a_grant_of_the_imap_scope_and_a_known_address_offer_push() {
     let lone = Fake::start(ME);
     assert!(backend(&lone, Some(SCOPE)).push().is_none());
 }
+
+#[tokio::test]
+async fn untagged_lines_before_a_plus_are_tolerated() {
+    let (_api, imap, mut s) = world(timing());
+    {
+        let mut st = imap.state();
+        st.no_sasl_ir = true;
+        st.chatty = true;
+    }
+    expect(&mut s, PushEvent::Connected).await;
+    assert_eq!(imap.state().idles, 1);
+}
+
+#[tokio::test]
+async fn a_bye_at_the_sign_in_is_the_server_closing_not_a_refusal() {
+    let (_api, imap, mut s) = world(timing());
+    imap.state().bye_on_login = Some("[ALERT] Too many simultaneous connections. (Failure)".into());
+    match failure(&mut s).await {
+        BackendError::Network(m) => assert!(m.contains("closed the IMAP connection"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(imap.state().logins, 1, "not retried as a refused token");
+}
+
+#[tokio::test]
+async fn an_idle_ended_without_done_drops_the_connection_instead_of_idling_again() {
+    let (_api, imap, mut s) = world(timing());
+    expect(&mut s, PushEvent::Connected).await;
+    imap.send(ME, b"d4 OK IDLE terminated (Success)\r\n");
+    match failure(&mut s).await {
+        BackendError::Protocol(m) => assert!(m.contains("without being asked"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(imap.state().idles, 1, "no IDLE re-issued on that connection");
+    expect(&mut s, PushEvent::Connected).await;
+}
+
+#[tokio::test]
+async fn a_command_kept_open_by_trickled_untagged_lines_runs_out_of_time() {
+    let (_api, imap, mut s) = world(ImapTiming {
+        command: Duration::from_millis(400),
+        ..timing()
+    });
+    imap.state().trickle_examine = true;
+    let t = Instant::now();
+    match failure(&mut s).await {
+        BackendError::Network(m) => assert!(m.contains("EXAMINE") && m.contains("dead"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(t.elapsed() < Duration::from_millis(1500), "one deadline for the command: {:?}", t.elapsed());
+}
+
+#[tokio::test]
+async fn a_change_seen_during_a_renewal_that_fails_is_still_reported() {
+    let (_api, imap, mut s) = world(ImapTiming {
+        reidle: Duration::from_millis(100),
+        ..timing()
+    });
+    expect(&mut s, PushEvent::Connected).await;
+    {
+        let mut st = imap.state();
+        st.exists_after_done = true;
+        st.refuse_idle = true;
+    }
+    expect(&mut s, PushEvent::Changed).await;
+    match failure(&mut s).await {
+        BackendError::Refused(m) => assert!(m.contains("would not IDLE"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_slow_renewal_does_not_hold_back_the_echo() {
+    let (_api, imap, mut s) = world(ImapTiming {
+        reidle: Duration::from_millis(400),
+        echo: Duration::from_millis(300),
+        command: Duration::from_secs(5),
+        ..timing()
+    });
+    expect(&mut s, PushEvent::Connected).await;
+    imap.state().slow_done = Some(Duration::from_millis(1500));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    imap.send(ME, b"* 6 EXISTS\r\n");
+    expect(&mut s, PushEvent::Changed).await;
+    let t = Instant::now();
+    expect(&mut s, PushEvent::Changed).await;
+    assert!(t.elapsed() < Duration::from_millis(700), "the echo waited for the renewal: {:?}", t.elapsed());
+}

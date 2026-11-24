@@ -55,6 +55,7 @@ pub use sync_loop::{
 };
 pub use push::{NETWORK_CHANGE, PushNotice, PushNoticeKind, PushStatus};
 pub use syncer::{
-    ANNOUNCE_WINDOW, ARRIVAL_MEMORY, AccountTarget, AnyBackend, Cancel, Connector, JmapConnector, MailConnector, Syncer,
+    ANNOUNCE_WINDOW, ARRIVAL_MEMORY, AccountTarget, AnyBackend, Cancel, Connector, JmapConnector, MailConnector, PushOffer,
+    Syncer,
     error_kind, sync_lock_path,
 };

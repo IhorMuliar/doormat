@@ -390,6 +390,22 @@ struct CachedBackend<B> {
     backend: B,
 }
 
+/// What an account's cached backend offers for push (see
+/// [`Syncer::push_offer`]).
+pub enum PushOffer {
+    /// A new stream, and the sign-in mark of the backend that made it.
+    Stream(Box<dyn PushStream>, Option<String>),
+    /// The backend is current and cannot push (a JMAP server without an
+    /// event source, a Gmail grant without the IMAP scope): any stream
+    /// the account had must end.
+    NoPush,
+    /// The backend was made for an older row or sign-in of the account: a
+    /// pass of the account makes a current one.
+    Stale,
+    /// No backend: the account is gone or its last pass failed.
+    NoBackend,
+}
+
 /// The account setting that marks which sign-in an account's secret holds.
 const SIGN_IN_SETTING: &str = "sign-in";
 
@@ -1042,9 +1058,37 @@ impl<C: Connector> Syncer<C> {
 
     /// A push stream for the account, from the backend its last pass used,
     /// or `None`: the account is gone, its last pass failed (so its
-    /// credentials are in doubt), or its backend cannot push. No network.
+    /// credentials are in doubt), its backend is older than the account's
+    /// row or sign-in, or it cannot push. No network.
     pub fn push_stream(&mut self, id: i64) -> Option<Box<dyn PushStream>> {
-        self.backends.get(&AccountId(id)).and_then(|c| c.backend.push())
+        match self.push_offer(id) {
+            PushOffer::Stream(stream, _) => Some(stream),
+            _ => None,
+        }
+    }
+
+    /// What the account's cached backend offers for push, judged against
+    /// the account as stored now (see [`PushOffer`]). The stream and the
+    /// sign-in mark it is labelled with come from one look at the same
+    /// backend, so a sign-in made elsewhere after the last pass can never
+    /// label a stream of the old one as new. No network.
+    pub fn push_offer(&mut self, id: i64) -> PushOffer {
+        let Some(cached) = self.backends.get(&AccountId(id)) else {
+            return PushOffer::NoBackend;
+        };
+        let (address, server_url, sign_in) =
+            (cached.address.clone(), cached.server_url.clone(), cached.sign_in.clone());
+        let Ok(store) = self.store() else { return PushOffer::NoBackend };
+        let current = store.account(AccountId(id)).ok().flatten();
+        let mark = store.account_setting(AccountId(id), SIGN_IN_SETTING).ok().flatten();
+        match current {
+            None => PushOffer::NoBackend,
+            Some(a) if a.address != address || a.server_url != server_url || mark != sign_in => PushOffer::Stale,
+            Some(_) => match self.backends.get(&AccountId(id)).and_then(|c| c.backend.push()) {
+                Some(stream) => PushOffer::Stream(stream, sign_in),
+                None => PushOffer::NoPush,
+            },
+        }
     }
 
     /// New mail worth a notification now, newest first, each with its

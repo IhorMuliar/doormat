@@ -4,7 +4,7 @@ title: The Gmail backend maps labels onto roles with a synthetic archive, lists 
 description: doormat-gmail is a hand-written Gmail API v1 client on the shared reqwest stack that talks to Google over HTTPS only; INBOX, SPAM, TRASH, SENT and DRAFT are roles, user labels are Other, and a synthetic DOORMAT_ARCHIVE holds whatever is in none of INBOX, SPAM, TRASH; moves change only those place labels, so the owner's labels survive; changes(None) reads the history id before the first page and every listing call first catches up with the history, stepping back after deletions, and the engine checks every finished listing against an id-only one, so mail deleted while the listing pages cannot cost another message; full fetches cost 60 quota units against 6,000 per user per minute, and no minute spends more than 5,700, so a first sync runs at about 90 messages a minute (10,000 in about 1 h 50 min, 50,000 in about 9 h 15 min) in passes of about 60 s; a pause Google asks for holds the account across passes; text parts arrive already converted to UTF-8 and headers decoded; OAuth clients are stored by name, one per Google account, each account records its own, and a token is only refreshed through the client that issued it; a sign-in is checked against users.getProfile before anything is stored; refresh tokens live in the Keychain under the address, wrapped as a Google sign-in naming its client and the scopes granted, and a refused one reads "Sign in again for <address>"; sign-ins ask for https://mail.google.com/, which Gmail's IMAP needs for the instant-mail IDLE connection to imap.gmail.com:993, and an account granted only gmail.modify by an earlier build is polled until `doormat account reauth`.
 tags: [gmail, google, oauth, pkce, sync, quota, labels, imap, push, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T18:00:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T21:00:00+02:00" }
 stale_after: "2027-05-23T00:00:00Z"
 sources:
   - id: brief
@@ -358,7 +358,10 @@ Query Cost'" with no `Retry-After`.[^live]
   replaces it whole. `scope` is what the token response of the sign-in's
   check refresh said the grant covers (Google returns it with each token);
   an item without one was stored by an earlier build and counts as
-  `gmail.modify`. A renewed token keeps its item's scope. The backend also
+  `gmail.modify`. A renewed token keeps its item's scope, and is stored
+  only while the item still holds the token it renews for the same
+  client: a refresh of the old grant finishing after a new sign-in (in
+  this process or another) never overwrites it. The backend also
   learns the scope from every refresh, so instant mail follows the grant
   as Google reports it. A token is only ever refreshed through the client it
   names: when the account records another, it reads "Sign in again" with

@@ -15,8 +15,12 @@
 //! careless about content:
 //!
 //! - A response is one line, unless that line ends with a literal's
-//!   announcement (`{N}`, or `~{N}`, RFC 9051 section 4.3), in which case
-//!   exactly `N` bytes follow and the response goes on with the next line.
+//!   announcement (`{N}`, or `~{N}`, RFC 9051 section 4.3) in a response
+//!   whose grammar has a place for one, in which case exactly `N` bytes
+//!   follow and the response goes on with the next line. Only untagged
+//!   data responses carry literals (`* n FETCH`, `LIST`, `LSUB`, `STATUS`,
+//!   `NAMESPACE`, `ID`); a `{0}` at the end of a status line's free text
+//!   (`* OK some text {0}`), a tagged line or a continuation is text.
 //!   Literal bytes are counted and skipped, never stored and never looked
 //!   at, so nothing inside one (a line that reads `d3 OK`, say) can be
 //!   taken for a tagged completion.
@@ -25,8 +29,9 @@
 //!   connection as a protocol error.
 //! - Bounded: a line (literals excluded) at most [`MAX_LINE`] bytes, a
 //!   literal at most [`MAX_LITERAL`], one response at most
-//!   [`MAX_RESPONSE`] in all; input is read in [`READ_CHUNK`] pieces and
-//!   parsed at once, so at most one line is ever buffered. A 10 MB line
+//!   [`MAX_RESPONSE`] in all, counted before another byte of an unfinished
+//!   one is buffered; input is read in [`READ_CHUNK`] pieces and parsed at
+//!   once, so at most one response's lines are ever buffered. A 10 MB line
 //!   costs [`MAX_LINE`] bytes of memory and then the connection.
 //! - Cancel-safe: bytes move from the socket into the parser in one
 //!   synchronous step, so a read dropped at its await loses nothing.
@@ -137,6 +142,9 @@ impl Parser {
             if self.line.len() + part.len() > MAX_LINE {
                 return Err(format!("a response line longer than {MAX_LINE} bytes"));
             }
+            if self.spanned + self.line.len() + part.len() > MAX_RESPONSE {
+                return Err(format!("a response longer than {MAX_RESPONSE} bytes"));
+            }
             self.line.extend_from_slice(part);
             input = rest;
             if ended {
@@ -155,7 +163,9 @@ impl Parser {
         if self.spanned > MAX_RESPONSE {
             return Err(format!("a response longer than {MAX_RESPONSE} bytes"));
         }
-        if let Some((at, n)) = literal(&line)? {
+        let first = if self.head.is_empty() { &line[..] } else { &self.head[..] };
+        let announced = if literal_allowed(first) { literal(&line)? } else { None };
+        if let Some((at, n)) = announced {
             if n > MAX_LITERAL {
                 return Err(format!("a literal of {n} bytes (at most {MAX_LITERAL} accepted)"));
             }
@@ -179,6 +189,23 @@ impl Parser {
     pub(crate) fn pop(&mut self) -> Option<Response> {
         self.ready.pop_front()
     }
+}
+
+/// True when the response that starts with `first` (its first line) may
+/// carry literals: an untagged data response whose grammar has strings in
+/// it. Status responses (`OK`, `NO`, `BAD`, `BYE`, `PREAUTH`), whose text
+/// is free-form, `CAPABILITY`, `FLAGS`, the message counts, tagged lines
+/// and continuations have none.
+fn literal_allowed(first: &[u8]) -> bool {
+    let Some(rest) = first.strip_prefix(b"* ") else {
+        return false;
+    };
+    let mut words = rest.split(|&b| b == b' ').filter(|w| !w.is_empty());
+    let Some(word) = words.next() else { return false };
+    if word.iter().all(u8::is_ascii_digit) {
+        return words.next().is_some_and(|w| w.eq_ignore_ascii_case(b"FETCH"));
+    }
+    [&b"LIST"[..], b"LSUB", b"STATUS", b"NAMESPACE", b"ID"].iter().any(|w| word.eq_ignore_ascii_case(w))
 }
 
 /// Where a line's closing literal announcement starts and the literal's
@@ -375,6 +402,25 @@ mod tests {
         for cut in 1..wire.len() {
             assert_eq!(parse(&[&wire[..cut], &wire[cut..]]).unwrap(), want, "split at {cut}");
         }
+        // A brace at the end of free text, a tagged line or a continuation
+        // is text, not a literal: the next line is a response of its own.
+        assert_eq!(
+            parse(&[b"* OK status {0}\r\n* 6 EXISTS\r\n"]).unwrap(),
+            vec![untagged("OK status {0}"), untagged("6 EXISTS")]
+        );
+        assert_eq!(
+            parse(&[b"d1 OK done {5}\r\n* BYE x {2}\r\n+ go {3}\r\n* 7 EXISTS\r\n"]).unwrap(),
+            vec![
+                Response::Tagged {
+                    tag: "d1".into(),
+                    status: Status::Ok,
+                    text: "done {5}".into()
+                },
+                untagged("BYE x {2}"),
+                Response::Continuation("go {3}".into()),
+                untagged("7 EXISTS"),
+            ]
+        );
         // Binary literals and LITERAL+ forms, and a brace that is not one.
         assert_eq!(
             parse(&[b"* 2 FETCH (BINARY[1] ~{3}\r\n\x00\r\n)\r\n* 3 FETCH (X {4+}\r\nabcd)\r\n* OK {x}\r\n"]).unwrap(),
@@ -405,6 +451,16 @@ mod tests {
             many.extend(std::iter::repeat_n(b'z', MAX_LITERAL));
         }
         assert!(parse(&[&many]).unwrap_err().contains("response longer"));
+        // An unfinished response is held to the bound too, before its next
+        // line is complete: two literals just under it, then a partial line.
+        let mut near = Vec::new();
+        for _ in 0..2 {
+            near.extend_from_slice(format!("* 1 FETCH (A {{{}}}\r\n", MAX_LITERAL - 64).as_bytes());
+            near.extend(std::iter::repeat_n(b'z', MAX_LITERAL - 64));
+        }
+        let mut p = Parser::default();
+        p.feed(&near).unwrap();
+        assert!(p.feed(&[b'y'; 200]).unwrap_err().contains("response longer"), "checked before the line ends");
     }
 
     #[test]
