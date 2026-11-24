@@ -4,8 +4,10 @@ title: Mail goes through a delayed outbox built at queue time, never sent twice 
 description: A send is built by doormat-mime when it is queued and kept, with its draft and files, in the outbox folder beside the database's canonical path, waits 10 s so it can be taken back, and is then sent by the sync side; once its outcome is unknown it is never sent again, only looked for with find_sent for 15 minutes (or, while the server cannot answer, for at most a day) and then ended as "may not have been sent"; only a failure certain to have sent nothing (NotSent, a rate limit, credentials) is retried, for as long as it takes; a failed, unsure or taken-back send keeps its draft until the window has it back, and a draft sent again replaces its kept copy in the transaction that queues it; the draft on screen is saved in the store shortly after each change and at quit, so a quit or a crash never loses it; a reply is from the address the mail was delivered to when the owner sends from it and goes through the account that received it unless that account cannot send as the chosen From, decided by the core when the send is queued; JMAP imports into Drafts with $draft and submits with onSuccessUpdateEmail moving it to Sent (Stalwart 0.16 applies it) in a request that follows no redirect, and find_sent counts only a copy in Sent or one with a submission; Gmail posts the raw message to the upload address.
 tags: [sending, outbox, compose, reply, mime, jmap, stalwart, gmail, exactly-once, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T23:30:00+02:00" }
+generated: { by: claude-code/opus, at: "2026-11-24T20:40:00+02:00" }
 sources:
+  - id: live
+    resource: "Sends on the owner's real accounts with the installed build, 2026-11-24, observed directly: the store migrated from schema 8 to 12 with message, queued-action and flag counts unchanged and integrity_check ok; self-sends through the production Stalwart and through Gmail; a From at the owner's domain that is no address on the server; a Ukrainian attachment file name, read at Gmail and at Stalwart"
   - id: review
     resource: "Review of the sending, files and unsubscribe code, 2026-11-24: a send whose sent copy was not found was sent again, a failure before the request could count as unknown, drafts were deleted before the window had them back, the JMAP copy was filed in Sent before submission, the outbox folder followed the path's spelling, and a reply could move to another account that also sends its address"
   - id: review2
@@ -304,6 +306,31 @@ Against the local Stalwart through the real core, on 2026-11-24:[^flow]
 - A new email from a name typed at the domain reached the recipient with
   that From.
 
+## Checked on the owner's accounts
+
+With the installed build, on the owner's real store and accounts, on
+2026-11-24. The store first migrated from schema version 8 to 12 with its
+message, queued-action and flag counts unchanged and `integrity_check`
+ok.[^live]
+
+- A send to the owner's own address through the production Stalwart, and
+  one through Gmail, each went on the first attempt and left a copy in Sent.
+- A send through the production Stalwart with a From that is no address
+  anywhere on the server (a made-up name at the owner's domain) was
+  accepted and arrived at Gmail with SPF pass, so any name at a domain needs
+  no setting on the server.
+- A file whose name is Ukrainian (UTF-8) arrived with its name intact at
+  Gmail and at Stalwart.
+
+Not checked live yet:
+
+- Whether Gmail keeps the client's `Message-ID`, and how soon
+  `rfc822msgid:` finds a message just sent. The lookup after an unknown
+  outcome depends on both.
+- Everything on screen (the board, search, the composer, Quick Look,
+  typing with input methods) has been exercised only by tests and the
+  bench-driven flow, not looked at by the owner.
+
 ## What this gives up
 
 - Every send waits at least 10 s before it leaves.
@@ -343,3 +370,4 @@ Against the local Stalwart through the real core, on 2026-11-24:[^flow]
 [^maccommit]: Mac: writing, a reply in place and new mail, with take-back of a send
 [^flow]: The end-to-end check against the local Stalwart through the real core, 2026-11-24
 [^measured]: Measurements on 2026-11-24 on an Apple M4, release test build, copy of the owner's store
+[^live]: Sends on the owner's real accounts with the installed build, 2026-11-24
