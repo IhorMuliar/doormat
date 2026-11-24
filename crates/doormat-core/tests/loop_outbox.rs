@@ -221,6 +221,50 @@ fn a_file_asked_for_during_a_first_sync_that_does_not_end_comes_at_once() {
 }
 
 #[test]
+fn a_file_that_comes_back_short_is_never_cached() {
+    let mut attachment = 0;
+    let w = world(|store, account, fake| {
+        let m = FetchedMessage {
+            remote_id: "m1".into(),
+            mailbox_ids: vec![common::INBOX.into()],
+            received_at: 1_800_000_000,
+            subject: "Invoice".into(),
+            attachments: vec![AttachmentMeta {
+                remote_ref: "blob1".into(),
+                name: Some("invoice.pdf".into()),
+                mime_type: "application/pdf".into(),
+                size: 1000,
+                inline: false,
+            }],
+            ..Default::default()
+        };
+        let mut b = store.begin_sync(account).unwrap();
+        let up = b.upsert(&m, &Body::text("Invoice attached.")).unwrap();
+        b.commit().unwrap();
+        attachment = store.message(up.id).unwrap().unwrap().attachments[0].0.0;
+        // The server hands back less than the mail states (and, below,
+        // more): neither is the file.
+        fake.files.lock().unwrap().insert("blob1".into(), vec![7; 999]);
+        fake.messages.lock().unwrap().insert("m1".into(), m);
+    });
+    w.until_idle();
+    for len in [999, 1001, 0] {
+        w.fake.files.lock().unwrap().insert("blob1".into(), vec![7; len]);
+        w.sync.fetch_file(attachment);
+        let seen = w.until(Duration::from_secs(5), |e| matches!(e, Event::File(..)));
+        let Some(Event::File(id, Err(why))) = seen.last().cloned() else { panic!("{len}: {seen:?}") };
+        assert_eq!(id, attachment);
+        assert!(why.contains(&format!("{len} bytes")) && why.contains("1000"), "{why}");
+        assert_eq!(w.local.cached_file(attachment).unwrap(), None, "{len}: nothing cached");
+    }
+    w.fake.files.lock().unwrap().insert("blob1".into(), vec![7; 1000]);
+    w.sync.fetch_file(attachment);
+    let seen = w.until(Duration::from_secs(5), |e| matches!(e, Event::File(..)));
+    assert!(matches!(seen.last(), Some(Event::File(_, Ok(_)))), "{seen:?}");
+    w.sync.stop();
+}
+
+#[test]
 fn pins_whose_day_is_over_come_down_after_a_pass() {
     let day = 86_400;
     let now = doormat_core::engine::system_now();

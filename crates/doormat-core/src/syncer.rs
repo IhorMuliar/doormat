@@ -1328,6 +1328,16 @@ impl<C: Connector> Syncer<C> {
             let (remote, reference) = (remote.clone(), reference.clone());
             Box::pin(async move { sync.download(&remote, &reference, crate::files::MAX_FILE).await })
         })?;
+        // The size the message states for the file is its decoded size, on
+        // JMAP and Gmail alike: other than that, it came back cut off or
+        // padded, and a wrong file is never cached.
+        if row.size > 0 && bytes.len() as u64 != row.size {
+            return Ok(Err(format!(
+                "It came back as {} bytes, not the {} the mail states; try again later.",
+                bytes.len(),
+                row.size
+            )));
+        }
         if let Err(e) = crate::files::write_file(&path, &bytes) {
             return Ok(Err(format!("It was downloaded but could not be saved: {e}.")));
         }

@@ -266,13 +266,20 @@ async fn identities_are_the_primary_and_accepted_aliases() {
     assert_eq!(f.count("GET /gmail/v1/users/me/settings/sendAs"), 1);
 }
 
+/// The nested fixture's image: as many bytes as its part states (2048).
+fn logo() -> Vec<u8> {
+    let mut b = vec![0x89, b'P', b'N', b'G'];
+    b.resize(2048, 0);
+    b
+}
+
 /// The nested fixture, with the bytes of its files.
 fn nested(f: &Fake) -> String {
     let v: serde_json::Value = serde_json::from_str(include_str!("fixtures/message-nested.json")).unwrap();
     let id = v["id"].as_str().unwrap().to_owned();
     let mut attachments = HashMap::new();
     attachments.insert("ANGjdJ8pdf".to_owned(), (0..15_000u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>());
-    attachments.insert("ANGjdJ8logo".to_owned(), vec![0x89, b'P', b'N', b'G']);
+    attachments.insert("ANGjdJ8logo".to_owned(), logo());
     attachments.insert("ANGjdJ8html".to_owned(), include_bytes!("fixtures/html-body.bin").to_vec());
     f.state().add(fake::Msg {
         id: id.clone(),
@@ -293,7 +300,7 @@ async fn a_file_downloads_by_its_attachment_id() {
     let b = backend(&f);
     let pdf = b.download(&id, "1:ANGjdJ8pdf").await.unwrap();
     assert_eq!(pdf, f.state().message(&id).unwrap().attachments["ANGjdJ8pdf"]);
-    assert_eq!(b.download(&id, "0.1.1:ANGjdJ8logo").await.unwrap(), b"\x89PNG");
+    assert_eq!(b.download(&id, "0.1.1:ANGjdJ8logo").await.unwrap(), logo());
     assert_eq!(f.count(&format!("GET /gmail/v1/users/me/messages/{id}?")), 0, "no message read needed");
 }
 
@@ -312,7 +319,7 @@ async fn a_changed_attachment_id_is_found_again_by_the_part_id() {
     // A 400 for the stored id (Gmail's answer to an id it cannot read)
     // is handled the same way.
     f.state().scripted.push_back(scripted("/attachments/ANGjdJ8logo", 400, json!({"error": {"code": 400, "message": "Invalid attachment token"}})));
-    assert_eq!(b.download(&id, "0.1.1:ANGjdJ8logo").await.unwrap(), b"\x89PNG");
+    assert_eq!(b.download(&id, "0.1.1:ANGjdJ8logo").await.unwrap(), logo());
 }
 
 #[tokio::test]
@@ -322,6 +329,46 @@ async fn a_small_file_gmail_returned_inline_is_read_from_the_message() {
     let b = backend(&f);
     assert_eq!(b.download(&id, "2:").await.unwrap(), "notes ✓ ???>>>".as_bytes());
     assert_eq!(f.count("/attachments/"), 0);
+}
+
+/// Sets the body of part `part_id` of message `id` in the fake.
+fn set_part_body(f: &Fake, id: &str, part_id: &str, body: serde_json::Value) {
+    fn walk(p: &mut serde_json::Value, part_id: &str, body: &serde_json::Value) -> bool {
+        if p["partId"] == part_id {
+            p["body"] = body.clone();
+            return true;
+        }
+        p.get_mut("parts").and_then(serde_json::Value::as_array_mut).is_some_and(|ps| ps.iter_mut().any(|c| walk(c, part_id, body)))
+    }
+    let mut s = f.state();
+    let m = s.messages.iter_mut().find(|m| m.id == id).unwrap();
+    assert!(walk(&mut m.payload, part_id, &body), "no part {part_id}");
+}
+
+#[tokio::test]
+async fn a_file_without_its_data_or_of_the_wrong_size_is_an_error() {
+    let f = Fake::start(ME);
+    let id = nested(&f);
+    let b = backend(&f);
+    let not_whole = |r: Result<Vec<u8>, BackendError>| matches!(r, Err(BackendError::Protocol(_)));
+    // attachments.get answering without data, with empty data, or with
+    // fewer bytes than it states.
+    for answer in [json!({"size": 15000}), json!({"size": 15000, "data": ""}), json!({"size": 15000, "data": "AAEC"})] {
+        f.state().scripted.push_back(scripted("/attachments/ANGjdJ8pdf", 200, answer.clone()));
+        assert!(not_whole(b.download(&id, "1:ANGjdJ8pdf").await), "{answer}");
+    }
+    // A file that came back whole, but not of the size its part states
+    // in the message.
+    f.state().rotate_attachment_id(&id, "ANGjdJ8logo", "ANGjdJ8logo2");
+    f.state().messages.iter_mut().find(|m| m.id == id).unwrap().attachments.insert("ANGjdJ8logo2".into(), b"\x89PNG".to_vec());
+    assert!(not_whole(b.download(&id, "0.1.1:ANGjdJ8logo").await));
+    // A small file returned inline: its data, of its size.
+    set_part_body(&f, &id, "2", json!({"size": 99, "data": "bm90ZXM"}));
+    assert!(not_whole(b.download(&id, "2:").await));
+    set_part_body(&f, &id, "2", json!({"size": 0}));
+    assert!(not_whole(b.download(&id, "2:").await), "neither data nor an attachment id");
+    set_part_body(&f, &id, "2", json!({"size": 5, "data": "bm90ZXM"}));
+    assert_eq!(b.download(&id, "2:").await.unwrap(), b"notes");
 }
 
 #[tokio::test]
@@ -334,7 +381,7 @@ async fn a_file_that_is_gone_or_too_large_is_not_downloaded() {
     assert!(matches!(b.download(&"../profile".to_owned(), "1:x").await, Err(BackendError::NotFound(_))));
     assert!(matches!(b.download(&id, "no reference").await, Err(BackendError::Refused(_))));
     // An attachment id that cannot go into a URL is looked up by part id.
-    assert_eq!(b.download(&id, "0.1.1:../../profile").await.unwrap(), b"\x89PNG");
+    assert_eq!(b.download(&id, "0.1.1:../../profile").await.unwrap(), logo());
     assert_eq!(f.count("profile"), 0);
     // Bounded: refused unread, by the attachment call and by the message's
     // declared part size.

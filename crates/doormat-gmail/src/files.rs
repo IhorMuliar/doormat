@@ -15,6 +15,12 @@
 //! The decoded file is at most the backend's download limit (50 MB by
 //! default, Gmail's limit for a received message); the base64url answer
 //! is refused unread beyond what that limit encodes to.
+//!
+//! What comes back must be the whole file: an answer with no `data`, or
+//! an empty one, or bytes whose number differs from the part's `size`
+//! (the decoded size, "encoding notwithstanding", as `attachments.get`
+//! and the message's part both state it), is an error, so a cut-off or
+//! missing file is never handed on to be cached.
 
 use doormat_model::{BackendError, BackendResult, RemoteId};
 use reqwest::Method;
@@ -69,12 +75,13 @@ pub(crate) async fn download(
         return Err(too_large(max));
     }
     if let Some(data) = body.data.as_deref().filter(|d| !d.is_empty()) {
-        return decode(data, message, max);
+        return whole(decode(data, message, max)?, body.size, message);
     }
     match body.attachment_id.as_deref().filter(|a| !a.is_empty()) {
-        None => Ok(Vec::new()),
+        None => Err(BackendError::Protocol(format!("message {message}: Gmail gave the file neither its data nor an attachment id"))),
         Some(fresh) if valid_attachment_id(fresh) => match attachment(api, message, fresh, max, timeout).await? {
-            Got::Bytes(b) => Ok(b),
+            // The message's part states the size too: both must agree.
+            Got::Bytes(b) => whole(b, body.size, message),
             // Refused a moment after `messages.get` handed it out: retry
             // later, the file is not gone.
             Got::Stale => Err(BackendError::Protocol(format!("message {message}: Gmail refused the file's current attachment id"))),
@@ -98,7 +105,12 @@ async fn attachment(
     match api.call(call).await {
         Ok(bytes) => {
             let part: PartBody = parse(&bytes, "attachments").map_err(Failure::backend)?;
-            decode(part.data.as_deref().unwrap_or_default(), message, max).map(Got::Bytes)
+            let data = part
+                .data
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .ok_or_else(|| BackendError::Protocol(format!("message {message}: Gmail sent the file without its data")))?;
+            whole(decode(data, message, max)?, part.size, message).map(Got::Bytes)
         }
         Err(Failure::NotFound(_) | Failure::BadRequest(_)) => Ok(Got::Stale),
         Err(Failure::TooLarge(_)) => Err(too_large(max)),
@@ -111,6 +123,18 @@ fn decode(data: &str, message: &RemoteId, max: usize) -> BackendResult<Vec<u8>> 
         .ok_or_else(|| BackendError::Protocol(format!("message {message}: a file is not base64url")))?;
     if bytes.len() > max {
         return Err(too_large(max));
+    }
+    Ok(bytes)
+}
+
+/// `bytes`, when there are exactly `size` of them (the part's stated,
+/// decoded size); otherwise the file came back cut off or padded.
+fn whole(bytes: Vec<u8>, size: u64, message: &RemoteId) -> BackendResult<Vec<u8>> {
+    if bytes.len() as u64 != size {
+        return Err(BackendError::Protocol(format!(
+            "message {message}: the file came back as {} bytes, not the {size} its part states",
+            bytes.len()
+        )));
     }
     Ok(bytes)
 }
