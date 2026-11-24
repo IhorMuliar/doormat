@@ -56,6 +56,9 @@ struct Fake {
     keep_on_destroy: bool,
     /// The header search is refused, as by a server without it.
     no_header_search: bool,
+    /// The request that imports and submits is answered with a 307 to
+    /// this location.
+    redirect_submit: Option<String>,
     mail: Arc<Mutex<Vec<Mail>>>,
     /// Every method called, in order, every upload as `upload`, and every
     /// `Email/set` as `destroy <id>` or `update <id>`.
@@ -70,6 +73,7 @@ impl Fake {
             upload_too_large: false,
             keep_on_destroy: false,
             no_header_search: false,
+            redirect_submit: None,
             mail: Arc::default(),
             log: Arc::default(),
         }
@@ -174,7 +178,11 @@ impl Fake {
             }
             return ok(json!({ "accountId": "A", "blobId": "B1", "type": "message/rfc822", "size": body.len() }));
         }
-        assert_eq!(path, "/jmap/", "unexpected {method} {path}");
+        if path != "/jmap/" {
+            // Only a followed redirect comes here.
+            self.log.lock().unwrap().push(format!("followed {method} {path}"));
+            return None;
+        }
         let request: Value = serde_json::from_slice(body).unwrap();
         let calls = request["methodCalls"].as_array().unwrap();
         let names: Vec<&str> = calls.iter().map(|c| c[0].as_str().unwrap()).collect();
@@ -183,6 +191,10 @@ impl Fake {
             .unwrap()
             .extend(names.iter().map(|n| n.to_string()));
         if names.contains(&"Email/import") || names.contains(&"EmailSubmission/set") {
+            if let Some(to) = &self.redirect_submit {
+                let status: &'static str = Box::leak(format!("307 Temporary Redirect\r\nLocation: {to}").into_boxed_str());
+                return Some((status, "{}".into()));
+            }
             match self.submit {
                 Submit::Drop => return None,
                 Submit::Unavailable => return Some(("503 Service Unavailable", "{}".into())),
@@ -394,6 +406,27 @@ async fn a_lost_or_failed_answer_after_the_submission_went_out_is_unknown() {
         assert!(matches!(err, BackendError::Network(_)), "{submit:?}: {err:?}");
         // Nothing is destroyed: whether it went is for find_sent to say.
         assert!(!fake.called("Email/set"), "{submit:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_redirect_to_the_submission_is_never_followed_and_its_outcome_is_unknown() {
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    // The same server again, and the same host on a port nothing listens
+    // on: following either would write the submission a second time, or
+    // read a refused connection as "nothing was sent".
+    for to in ["/jmap/again".to_owned(), format!("http://{closed}/jmap/")] {
+        let mut fake = Fake::new(Submit::Ok);
+        fake.redirect_submit = Some(to.clone());
+        let err = send(&fake).await.unwrap_err();
+        assert!(matches!(err, BackendError::Network(_)), "{to}: {err:?}");
+        let calls = fake.calls();
+        assert_eq!(calls.iter().filter(|c| *c == "Email/import").count(), 1, "{to}: {calls:?}");
+        assert!(!calls.iter().any(|c| c.starts_with("followed")), "{to}: {calls:?}");
+        assert!(!fake.called("Email/set"), "nothing destroyed: whether it went is for find_sent: {calls:?}");
     }
 }
 

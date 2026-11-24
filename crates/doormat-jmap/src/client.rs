@@ -93,6 +93,11 @@ pub(crate) struct Session {
 /// One HTTP connection pool and the cached session of one account.
 pub(crate) struct Client {
     http: reqwest::Client,
+    /// The same, following no redirect at all: for requests that create,
+    /// import or submit mail ([`Client::request_checked`]). A 307 or 308
+    /// would have the request written a second time, and a request that may
+    /// already have been carried out must never be.
+    http_once: reqwest::Client,
     base: Url,
     credentials: Credentials,
     trust_session_urls: bool,
@@ -251,18 +256,28 @@ impl Client {
                 attempt.stop()
             }
         });
-        let builder = doormat_net::client_builder().redirect(policy);
-        let builder = match usage {
+        let configure = |builder: reqwest::ClientBuilder| match usage {
             Use::Api { timeout } => builder.timeout(timeout),
             Use::Stream => builder
                 .http1_only()
                 .tcp_keepalive(Duration::from_secs(30)),
         };
-        let http = builder
-            .build()
-            .map_err(|e| BackendError::Protocol(format!("cannot build the HTTP client: {e}")))?;
+        let build = |builder: reqwest::ClientBuilder| {
+            builder
+                .build()
+                .map_err(|e| BackendError::Protocol(format!("cannot build the HTTP client: {e}")))
+        };
+        let http = build(configure(doormat_net::client_builder().redirect(policy)))?;
+        let http_once = match usage {
+            Use::Api { .. } => build(configure(
+                doormat_net::client_builder().redirect(redirect::Policy::none()),
+            ))?,
+            // A stream never creates anything.
+            Use::Stream => http.clone(),
+        };
         Ok(Self {
             http,
+            http_once,
             base,
             credentials,
             trust_session_urls,
@@ -362,9 +377,13 @@ impl Client {
             .map_err(Failed::into_inner)
     }
 
-    /// Like [`request`](Client::request), telling a request the server
-    /// cannot have run from one it may have run. Sending mail needs the
-    /// difference: only the first may be tried again blindly.
+    /// Like [`request`](Client::request), for requests that create, import
+    /// or submit mail: no redirect is followed (a redirect is an answer that
+    /// does not say what happened, so the outcome is unknown), and a request
+    /// the server cannot have run is told from one it may have run, so only
+    /// the first is ever tried again blindly. Once the request has been
+    /// written, every failure is [`Failed::Unknown`] unless the server
+    /// itself answered with a 4xx.
     pub(crate) async fn request_checked(
         &self,
         using: &[&str],
@@ -382,11 +401,14 @@ impl Client {
             })?;
             let response = self
                 .credentials
-                .authorize(self.http.post(session.api_url.clone()))
+                .authorize(self.http_once.post(session.api_url.clone()))
                 .json(&body)
                 .send()
                 .await
                 .map_err(|e| {
+                    // With no redirect followed there is one connection to
+                    // make: failing to make it is the only sign the request
+                    // was never written.
                     if e.is_connect() || e.is_builder() {
                         Failed::NotRun(transport_error(e))
                     } else {
@@ -394,6 +416,11 @@ impl Client {
                     }
                 })?;
             let status = response.status();
+            if status.is_redirection() {
+                return Err(Failed::Unknown(BackendError::Network(format!(
+                    "the server answered {status} instead of carrying out the request"
+                ))));
+            }
             let response = check_status(response).await.map_err(|e| {
                 // A 4xx is the request refused as a whole (credentials,
                 // limits, a malformed request); a 5xx may come from a proxy
