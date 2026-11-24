@@ -401,6 +401,8 @@ impl Corpus {
             list_unsubscribe_post: None,
             authentication_results: Some("mx.example; spf=pass; dkim=pass; dmarc=pass".into()),
             spam_report: None,
+            spam_score: None,
+            dkim_signatures: Vec::new(),
         };
         (m, body)
     }

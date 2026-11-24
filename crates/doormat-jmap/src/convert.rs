@@ -112,6 +112,9 @@ pub(crate) fn message(wire: EmailWire, account_address: &str) -> BackendResult<F
         list_unsubscribe_post: wire.list_unsubscribe_post.first().cloned(),
         authentication_results: wire.authentication_results.first().cloned(),
         spam_report: wire.spam_result.first().cloned(),
+        // CONTRACT STUB (jmap): X-Spam-Score and DKIM-Signature are not fetched yet.
+        spam_score: None,
+        dkim_signatures: Vec::new(),
         remote_id: wire.id,
     })
 }

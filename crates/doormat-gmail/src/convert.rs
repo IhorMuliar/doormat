@@ -60,6 +60,9 @@ pub(crate) fn message(m: Message, fetched: &HashMap<String, Vec<u8>>, account: &
         // Gmail exposes no spam verdict header; the junk list shows the
         // authentication results instead.
         spam_report: None,
+        // CONTRACT STUB (gmail): the DKIM-Signature headers are not read yet.
+        spam_score: None,
+        dkim_signatures: Vec::new(),
         remote_id: m.id,
     })
 }

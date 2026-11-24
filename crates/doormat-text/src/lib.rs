@@ -10,6 +10,8 @@
 //! Entry point: [`readable`], which also picks between the `text/plain` and
 //! `text/html` parts. [`assess`] flags results that are probably unreadable;
 //! [`find_code`] picks the one-time code out of the subject and the text;
+//! [`find_until`] the date a kept message is good until; [`junk`] says why
+//! a message is junk and whether it can be unsubscribed from;
 //! the `eval` example runs them over a JSON Lines export of real mail.
 //!
 //! Everything here is plain data with no I/O, safe on any input (malformed,
@@ -19,11 +21,14 @@ mod assess;
 mod code;
 mod css;
 mod dom;
+pub mod junk;
 mod render;
 mod text;
+mod until;
 
 pub use assess::{Flags, assess, assess_text, needs_original};
 pub use code::find_code;
+pub use until::{DAY, find_until};
 
 /// Text longer than this (bytes) is cut and [`Readable::truncated`] set.
 pub const MAX_TEXT: usize = 512 * 1024;
@@ -31,13 +36,15 @@ pub const MAX_TEXT: usize = 512 * 1024;
 pub const PREVIEW_CHARS: usize = 200;
 
 /// The version of the conversion rules. Raise it with every change that
-/// alters what [`readable`] or [`find_code`] produces for some input: a
-/// store records the version its text (and the code found in it) was made
-/// with, and what an older version made is rebuilt from the stored
-/// originals.
+/// alters what [`readable`], [`find_code`], [`find_until`] or [`junk`]
+/// produces for some input: a store records the version its text (and what
+/// was found in it) was made with, and what an older version made is
+/// rebuilt from the stored originals.
 ///
 /// 2: one-time codes ([`find_code`]).
-pub const CONVERTER_VERSION: u32 = 2;
+/// 3: until dates ([`find_until`]) and junk reasons and unsubscribe links
+/// ([`junk`]).
+pub const CONVERTER_VERSION: u32 = 3;
 
 /// A message body as readable text.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

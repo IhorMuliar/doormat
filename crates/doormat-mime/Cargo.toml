@@ -1,0 +1,12 @@
+[package]
+name = "doormat-mime"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Turns a draft into the RFC 5322 bytes of a message: pure, no I/O"
+
+[dependencies]
+doormat-model.workspace = true
+thiserror.workspace = true

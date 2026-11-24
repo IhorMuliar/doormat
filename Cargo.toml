@@ -16,6 +16,7 @@ doormat-jmap = { path = "crates/doormat-jmap" }
 doormat-net = { path = "crates/doormat-net" }
 doormat-gmail = { path = "crates/doormat-gmail" }
 doormat-core = { path = "crates/doormat-core" }
+doormat-mime = { path = "crates/doormat-mime" }
 thiserror = "2"
 # Shared by more than one crate. The core and the CLI own the runtime; the
 # backends use only its primitives.

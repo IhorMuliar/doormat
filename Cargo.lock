@@ -329,6 +329,7 @@ dependencies = [
  "base64",
  "doormat-gmail",
  "doormat-jmap",
+ "doormat-mime",
  "doormat-model",
  "doormat-net",
  "doormat-store",
@@ -385,6 +386,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "doormat-mime"
+version = "0.1.0"
+dependencies = [
+ "doormat-model",
+ "thiserror",
 ]
 
 [[package]]

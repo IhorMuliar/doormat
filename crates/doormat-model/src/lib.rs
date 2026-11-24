@@ -150,6 +150,42 @@ pub struct FetchedMessage {
     /// The provider's own spam verdict header, e.g. Stalwart's
     /// `X-Spam-Result` or Microsoft's `X-Forefront-Antispam-Report`.
     pub spam_report: Option<String>,
+    /// The provider's spam score header when it has one apart from the
+    /// verdict, e.g. Stalwart's `X-Spam-Score` (`spam, score=13.20`).
+    pub spam_score: Option<String>,
+    /// Every `DKIM-Signature` header, topmost first, unfolded. The junk
+    /// list offers an unsubscribe only when a passing signature aligned with
+    /// the sender covers the `List-Unsubscribe` headers (its `h=` tag).
+    pub dkim_signatures: Vec<String>,
+}
+
+/// A message ready to hand to the provider: its RFC 5322 bytes (made by
+/// `doormat-mime`) and its envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Outgoing {
+    /// The whole message, headers and body, CRLF line ends.
+    pub raw: Vec<u8>,
+    /// The envelope sender: the address the message is from.
+    pub mail_from: String,
+    /// The envelope recipients, each `local@domain`.
+    pub rcpt_to: Vec<String>,
+    /// The `Message-ID` header without angle brackets. [`Backend::find_sent`]
+    /// looks for it after an attempt whose outcome is unknown.
+    pub message_id: String,
+    /// The provider's thread of the message replied to (Gmail's
+    /// `threadId`), so the reply joins it; `None` for new mail.
+    pub thread_id: Option<RemoteId>,
+}
+
+/// An address the provider lets this account send from.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Identity {
+    /// The address and its display name. An `email` of `*@domain` means
+    /// any address at that domain (a JMAP wildcard identity).
+    pub address: Address,
+    /// The provider's id for it (a JMAP `Identity` id, a Gmail `sendAs`
+    /// address), when sending needs one.
+    pub remote_id: Option<String>,
 }
 
 /// Where a backend's change feed stands. Opaque to everything but the backend
@@ -324,5 +360,45 @@ pub trait Backend: Send + Sync {
     /// new, independent stream.
     fn push(&self) -> Option<Box<dyn PushStream>> {
         None
+    }
+
+    /// Hands a message to the provider for delivery, and files a copy in
+    /// the account's Sent mailbox (JMAP: `Email/import` into Sent with
+    /// `$seen`, then `EmailSubmission/set`; Gmail: `messages.send`, which
+    /// files it itself). Returns the provider's id of the sent copy.
+    ///
+    /// Not idempotent: the caller never calls it twice for one message
+    /// without asking [`find_sent`](Backend::find_sent) first, unless the
+    /// earlier attempt ended in an answer that says nothing was sent
+    /// ([`BackendError::Refused`], [`BackendError::Auth`],
+    /// [`BackendError::Config`]). A [`BackendError::Network`] or
+    /// [`BackendError::Protocol`] error means the outcome is unknown.
+    fn send(&self, message: &Outgoing) -> impl Future<Output = BackendResult<RemoteId>> + Send {
+        let _ = message;
+        std::future::ready(Err(BackendError::Refused("this backend cannot send mail".into())))
+    }
+
+    /// The provider's id of the sent message whose `Message-ID` is
+    /// `message_id` (without angle brackets), or `None` when it has none:
+    /// asked after a send whose outcome is unknown, so a message is never
+    /// sent twice. An error means it could not tell; the caller must not
+    /// send again until it can.
+    fn find_sent(&self, message_id: &str) -> impl Future<Output = BackendResult<Option<RemoteId>>> + Send {
+        let _ = message_id;
+        std::future::ready(Err(BackendError::Refused("this backend cannot look for sent mail".into())))
+    }
+
+    /// The bytes of an attachment, by its [`AttachmentMeta::remote_ref`].
+    /// The whole file in memory: the caller bounds what it asks for.
+    fn download(&self, remote_ref: &str) -> impl Future<Output = BackendResult<Vec<u8>>> + Send {
+        let _ = remote_ref;
+        std::future::ready(Err(BackendError::Refused("this backend cannot download files".into())))
+    }
+
+    /// The addresses this account may send from, as the provider lists
+    /// them (JMAP `Identity/get`, Gmail's verified `sendAs` addresses).
+    /// Empty when the provider has no such list.
+    fn identities(&self) -> impl Future<Output = BackendResult<Vec<Identity>>> + Send {
+        std::future::ready(Ok(Vec::new()))
     }
 }

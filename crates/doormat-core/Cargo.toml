@@ -13,6 +13,7 @@ doormat-text.workspace = true
 doormat-jmap.workspace = true
 doormat-gmail.workspace = true
 doormat-net.workspace = true
+doormat-mime.workspace = true
 thiserror.workspace = true
 # The stored Google client and refresh tokens are small JSON documents.
 serde_json.workspace = true
