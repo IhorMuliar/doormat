@@ -130,6 +130,11 @@ fn unique(hint: &str) -> String {
 
 const MGMT: &[&str] = &["urn:ietf:params:jmap:core", "urn:stalwart:jmap"];
 pub const MAIL: &[&str] = &["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"];
+pub const SUBMISSION: &[&str] = &[
+    "urn:ietf:params:jmap:core",
+    "urn:ietf:params:jmap:mail",
+    "urn:ietf:params:jmap:submission",
+];
 const BLOB: &[&str] = &[
     "urn:ietf:params:jmap:core",
     "urn:ietf:params:jmap:mail",
@@ -205,6 +210,28 @@ impl Server {
         }
     }
 
+    /// Points the account's domain catch-all at `target`, or removes it, so
+    /// mail to an unknown address there is refused.
+    pub async fn set_catch_all(&self, a: &Account, target: Option<&str>) {
+        self.admin(json!([["x:Domain/set", { "update": { a.admin_domain.clone(): { "catchAllAddress": target } } }, "c"]]))
+            .await;
+    }
+
+    /// Gives the account another alias at its domain. `*` makes it take
+    /// every address there, and Stalwart then lists an identity `*@domain`.
+    pub async fn add_alias(&self, a: &Account, name: &str) {
+        let v = self
+            .admin(json!([["x:Account/get", { "ids": [a.admin_account], "properties": ["aliases"] }, "g"]]))
+            .await;
+        let next = resp(&v, "g")["list"][0]["aliases"]
+            .as_object()
+            .map_or(0, |m| m.len());
+        self.admin(json!([["x:Account/set", { "update": { a.admin_account.clone(): {
+            format!("aliases/{next}"): { "name": name, "domainId": a.admin_domain },
+        } } }, "a"]]))
+            .await;
+    }
+
     /// Deletes a test account and its domain. Left behind when a test fails,
     /// for inspection.
     pub async fn remove(&self, a: Account) {
@@ -241,6 +268,12 @@ impl Account {
 
     pub async fn jmap(&self, calls: Value) -> Value {
         post(&self.http, &self.address, &self.password, MAIL, calls).await
+    }
+
+    /// Like [`jmap`](Account::jmap), with the submission capability too
+    /// (`Identity`, `EmailSubmission`).
+    pub async fn jmap_submission(&self, calls: Value) -> Value {
+        post(&self.http, &self.address, &self.password, SUBMISSION, calls).await
     }
 
     /// Mailbox id by role (`inbox`, `junk`, `trash`, `archive`, ...).

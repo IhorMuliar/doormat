@@ -22,6 +22,12 @@
 //! JMAP library, so the same HTTP stack can serve the Gmail API and
 //! Microsoft Graph backends and the dependency tree stays small.
 //!
+//! Sending uploads the message, imports it into Sent with `$seen` and
+//! submits it in one request; which identity it goes from, and how a lost
+//! answer is told from a refusal, is in `backend/send.rs`. Uploads and
+//! downloads go through the session's `uploadUrl` and `downloadUrl`, moved
+//! onto the configured origin like `apiUrl`.
+//!
 //! [`doormat_model::Backend::push`] gives an EventSource stream
 //! ([`JmapPush`]) on its own HTTP client; see [`push`] for what it asks the
 //! server for and how it tells a dead connection.

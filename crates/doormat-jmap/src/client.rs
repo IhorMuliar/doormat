@@ -13,7 +13,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::{RwLock, Semaphore};
 
-use crate::protocol::{CoreLimits, MAIL, MethodError, Problem, ResponseWire, SessionWire};
+use crate::protocol::{
+    CoreLimits, MAIL, MethodError, Problem, ResponseWire, SUBMISSION, SessionWire, UploadWire,
+};
 
 /// How the backend proves who it is.
 ///
@@ -73,6 +75,12 @@ pub(crate) struct Session {
     /// The EventSource URI template as the server wrote it, unexpanded and
     /// not yet moved onto the base origin (see `push::event_source_url`).
     pub event_source_url: Option<String>,
+    /// The blob endpoints' URI templates as the server wrote them; each is
+    /// expanded and then moved onto the base origin when used.
+    pub upload_url: Option<String>,
+    pub download_url: Option<String>,
+    /// The server offers `urn:ietf:params:jmap:submission` (sending).
+    pub can_submit: bool,
     /// Enforces the server's `maxConcurrentRequests`.
     limiter: Semaphore,
 }
@@ -98,6 +106,27 @@ pub(crate) enum Use {
     /// a shared HTTP/2 connection in the pool for method calls to hang on,
     /// and TCP keep-alive as a second line.
     Stream,
+}
+
+/// Why a request failed, by whether the server can have acted on it.
+#[derive(Debug)]
+pub(crate) enum Failed {
+    /// The server cannot have run any of the calls: no connection was
+    /// made, the session could not be read, or the request was turned away
+    /// with a 4xx status before it was processed.
+    NotRun(BackendError),
+    /// The server may have run some or all of the calls: the connection
+    /// broke or timed out after the request went out, the answer was a
+    /// server error, or it could not be read.
+    Unknown(BackendError),
+}
+
+impl Failed {
+    pub(crate) fn into_inner(self) -> BackendError {
+        match self {
+            Failed::NotRun(e) | Failed::Unknown(e) => e,
+        }
+    }
 }
 
 /// One method invocation: name, arguments, call id.
@@ -283,29 +312,60 @@ impl Client {
         using: &[&str],
         calls: Vec<Call>,
     ) -> BackendResult<Responses> {
-        let session = self.session().await?;
+        self.request_checked(using, calls)
+            .await
+            .map_err(Failed::into_inner)
+    }
+
+    /// Like [`request`](Client::request), telling a request the server
+    /// cannot have run from one it may have run. Sending mail needs the
+    /// difference: only the first may be tried again blindly.
+    pub(crate) async fn request_checked(
+        &self,
+        using: &[&str],
+        calls: Vec<Call>,
+    ) -> Result<Responses, Failed> {
+        let session = self.session().await.map_err(Failed::NotRun)?;
         let sent = calls
             .iter()
             .map(|(name, _, id)| (id.clone(), *name))
             .collect();
         let body = json!({ "using": using, "methodCalls": calls });
         let wire: ResponseWire = {
-            let _permit = session
-                .limiter
-                .acquire()
-                .await
-                .map_err(|_| BackendError::Protocol("request limiter closed".into()))?;
+            let _permit = session.limiter.acquire().await.map_err(|_| {
+                Failed::NotRun(BackendError::Protocol("request limiter closed".into()))
+            })?;
             let response = self
                 .credentials
                 .authorize(self.http.post(session.api_url.clone()))
                 .json(&body)
                 .send()
                 .await
-                .map_err(transport_error)?;
-            let response = check_status(response).await?;
-            let bytes = response.bytes().await.map_err(transport_error)?;
-            serde_json::from_slice(&bytes)
-                .map_err(|e| BackendError::Protocol(format!("malformed response: {e}")))?
+                .map_err(|e| {
+                    if e.is_connect() || e.is_builder() {
+                        Failed::NotRun(transport_error(e))
+                    } else {
+                        Failed::Unknown(transport_error(e))
+                    }
+                })?;
+            let status = response.status();
+            let response = check_status(response).await.map_err(|e| {
+                // A 4xx is the request refused as a whole (credentials,
+                // limits, a malformed request); a 5xx may come from a proxy
+                // that gave up while the server was still working on it.
+                if status.is_client_error() {
+                    Failed::NotRun(e)
+                } else {
+                    Failed::Unknown(e)
+                }
+            })?;
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|e| Failed::Unknown(transport_error(e)))?;
+            serde_json::from_slice(&bytes).map_err(|e| {
+                Failed::Unknown(BackendError::Protocol(format!("malformed response: {e}")))
+            })?
         };
         if wire
             .session_state
@@ -326,6 +386,117 @@ impl Client {
             .collect();
         Ok(Responses { by_id, sent })
     }
+
+    /// Uploads `data` as one blob of type `kind` to the session's
+    /// `uploadUrl` (RFC 8620 section 6.1) and returns its blob id.
+    pub(crate) async fn upload(&self, data: Vec<u8>, kind: &str) -> BackendResult<String> {
+        let session = self.session().await?;
+        let template = session
+            .upload_url
+            .as_deref()
+            .ok_or_else(|| BackendError::Refused("the server offers no blob upload".into()))?;
+        let url = self.session_url(&expand(template, &[("accountId", &session.account_id)]))?;
+        let response = self
+            .credentials
+            .authorize(self.http.post(url))
+            .header(reqwest::header::CONTENT_TYPE, kind)
+            .body(data)
+            .send()
+            .await
+            .map_err(transport_error)?;
+        let response = check_status(response).await?;
+        let bytes = response.bytes().await.map_err(transport_error)?;
+        let wire: UploadWire = serde_json::from_slice(&bytes)
+            .map_err(|e| BackendError::Protocol(format!("malformed upload answer: {e}")))?;
+        Ok(wire.blob_id)
+    }
+
+    /// Downloads blob `blob_id` through the session's `downloadUrl` (RFC
+    /// 8620 section 6.2). More than `max` bytes is refused, whatever the
+    /// server says the size is, so a wrong reference cannot fill memory.
+    pub(crate) async fn download(&self, blob_id: &str, max: u64) -> BackendResult<Vec<u8>> {
+        let session = self.session().await?;
+        let template = session
+            .download_url
+            .as_deref()
+            .ok_or_else(|| BackendError::Refused("the server offers no blob download".into()))?;
+        let raw = expand(
+            template,
+            &[
+                ("accountId", &session.account_id),
+                ("blobId", blob_id),
+                ("name", "file"),
+                ("type", "application/octet-stream"),
+            ],
+        );
+        let url = self.session_url(&raw)?;
+        let response = self
+            .credentials
+            .authorize(self.http.get(url))
+            .send()
+            .await
+            .map_err(transport_error)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(BackendError::NotFound(blob_id.to_owned()));
+        }
+        let mut response = check_status(response).await?;
+        let too_large = || BackendError::Refused(format!("the file is larger than {max} bytes"));
+        if response.content_length().is_some_and(|n| n > max) {
+            return Err(too_large());
+        }
+        let mut data = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            if data.len() as u64 + chunk.len() as u64 > max {
+                return Err(too_large());
+            }
+            data.extend_from_slice(&chunk);
+        }
+        Ok(data)
+    }
+}
+
+/// Expands the simple `{name}` variables of an RFC 6570 level-1 URI
+/// template, percent-encoding each value (everything but the unreserved
+/// characters). Unknown variables are left as written.
+pub(crate) fn expand(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        match after.find('}') {
+            Some(close) => {
+                let name = &after[..close];
+                match vars.iter().find(|(n, _)| *n == name) {
+                    Some((_, value)) => out.push_str(&encode(value)),
+                    None => {
+                        out.push('{');
+                        out.push_str(name);
+                        out.push('}');
+                    }
+                }
+                rest = &after[close + 1..];
+            }
+            None => {
+                out.push_str(&rest[open..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Builds the session, resolving every URL against the configured base.
@@ -350,6 +521,9 @@ pub(crate) fn session_from_wire(
         state: wire.state,
         limits,
         event_source_url: wire.event_source_url,
+        upload_url: wire.upload_url,
+        download_url: wire.download_url,
+        can_submit: wire.capabilities.contains_key(SUBMISSION),
         limiter: Semaphore::new(limits.max_concurrent_requests.max(1)),
     })
 }
@@ -429,6 +603,40 @@ mod tests {
         assert_eq!(session.limits.max_objects_in_get, 500);
         assert_eq!(session.limits.max_calls_in_request, 16);
         assert_eq!(session.limits.max_concurrent_requests, 4);
+        assert!(session.can_submit);
+        let upload = expand(session.upload_url.as_deref().unwrap(), &[("accountId", "b")]);
+        assert_eq!(
+            resolve_session_url(&upload, &base(), false).unwrap().as_str(),
+            "http://127.0.0.1:18080/jmap/upload/b/"
+        );
+        let download = expand(
+            session.download_url.as_deref().unwrap(),
+            &[
+                ("accountId", "b"),
+                ("blobId", "c1x"),
+                ("name", "file"),
+                ("type", "application/octet-stream"),
+            ],
+        );
+        assert_eq!(
+            resolve_session_url(&download, &base(), false).unwrap().as_str(),
+            "http://127.0.0.1:18080/jmap/download/b/c1x/file?accept=application%2Foctet-stream"
+        );
+    }
+
+    #[test]
+    fn templates_expand_with_every_value_encoded() {
+        assert_eq!(
+            expand("/d/{accountId}/{blobId}/{name}?accept={type}", &[
+                ("accountId", "a/b"),
+                ("blobId", "x y"),
+                ("name", "r\u{e9}sum\u{e9}.pdf"),
+                ("type", "text/plain"),
+            ]),
+            "/d/a%2Fb/x%20y/r%C3%A9sum%C3%A9.pdf?accept=text%2Fplain"
+        );
+        // Unknown variables and an unclosed brace stay as written.
+        assert_eq!(expand("/u/{other}/{accountId", &[("accountId", "a")]), "/u/{other}/{accountId");
     }
 
     #[test]

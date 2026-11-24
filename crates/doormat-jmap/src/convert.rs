@@ -112,9 +112,8 @@ pub(crate) fn message(wire: EmailWire, account_address: &str) -> BackendResult<F
         list_unsubscribe_post: wire.list_unsubscribe_post.first().cloned(),
         authentication_results: wire.authentication_results.first().cloned(),
         spam_report: wire.spam_result.first().cloned(),
-        // CONTRACT STUB (jmap): X-Spam-Score and DKIM-Signature are not fetched yet.
-        spam_score: None,
-        dkim_signatures: Vec::new(),
+        spam_score: wire.spam_score.first().cloned(),
+        dkim_signatures: wire.dkim_signatures.clone(),
         remote_id: wire.id,
     })
 }
@@ -335,6 +334,27 @@ mod tests {
                 .contains("dmarc=fail")
         );
         assert_eq!(m.in_reply_to, Vec::<String>::new());
+    }
+
+    #[test]
+    fn spam_score_and_every_dkim_signature_are_kept() {
+        let mut v: serde_json::Value = serde_json::from_str(RECORDED).unwrap();
+        let m = &mut v["methodResponses"][0][1]["list"][1];
+        m["header:X-Spam-Score:asText:all"] = serde_json::json!(["spam, score=13.20"]);
+        m["header:DKIM-Signature:asText:all"] =
+            serde_json::json!(["v=1; d=shop.example; h=From:List-Unsubscribe", "v=1; d=esp.example"]);
+        let get: GetResponse<EmailWire> =
+            serde_json::from_value(v["methodResponses"][0][1].clone()).unwrap();
+        let mut list = get.list;
+        let junk = message(list.remove(1), "alice@doormat.test").unwrap();
+        assert_eq!(junk.spam_score.as_deref(), Some("spam, score=13.20"));
+        assert_eq!(
+            junk.dkim_signatures,
+            vec!["v=1; d=shop.example; h=From:List-Unsubscribe", "v=1; d=esp.example"]
+        );
+        // Neither header: nothing, not an error.
+        let plain = message(list.remove(0), "alice@doormat.test").unwrap();
+        assert_eq!((plain.spam_score, plain.dkim_signatures), (None, Vec::new()));
     }
 
     #[test]

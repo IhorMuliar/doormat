@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use doormat_model::{
-    Action, Backend, BackendError, BackendResult, Changes, Cursor, FetchedMessage, Mailbox,
-    PushStream, RemoteId, Role,
+    Action, Backend, BackendError, BackendResult, Changes, Cursor, FetchedMessage, Identity,
+    Mailbox, Outgoing, PushStream, RemoteId, Role,
 };
 use reqwest::Url;
 use serde_json::{Value, json};
@@ -21,7 +21,14 @@ use crate::protocol::{
 };
 use crate::time::{format_utc, parse_rfc3339};
 
+mod send;
+
 const USING: &[&str] = &[CORE, MAIL];
+
+/// The largest file [`Backend::download`] reads by default: twice
+/// Stalwart's default `maxSizeAttachmentsPerEmail` (50 MB), so any one
+/// attachment fits and a wrong reference cannot fill memory.
+const MAX_DOWNLOAD: u64 = 100 * 1024 * 1024;
 
 /// Names tried, in order, for the archive mailbox when the account has none.
 /// The second is used when a folder called `Archive` already serves another
@@ -54,9 +61,17 @@ pub struct JmapBuilder {
     timeout: Duration,
     trust_session_urls: bool,
     ping: Duration,
+    max_download: u64,
 }
 
 impl JmapBuilder {
+    /// The largest file a download reads (default 100 MiB); a larger one
+    /// is refused before or while it is read.
+    pub fn max_download(mut self, bytes: u64) -> Self {
+        self.max_download = bytes;
+        self
+    }
+
     /// The keep-alive interval a push stream asks the server for (default
     /// 60 s; see [`crate::push`]). A stream that hears nothing for about
     /// one and a half intervals takes its connection for dead. Stalwart
@@ -112,6 +127,7 @@ impl JmapBuilder {
                 self.trust_session_urls,
             )?,
             page_size: self.page_size,
+            max_download: self.max_download,
             roles: Mutex::new(None),
             resolving: Mutex::new(()),
             push: PushSettings {
@@ -141,6 +157,7 @@ impl JmapBuilder {
 pub struct JmapBackend {
     client: Client,
     page_size: usize,
+    max_download: u64,
     /// Mailbox ids by role, for `apply`. Replaced by every `mailboxes()`.
     roles: Mutex<Option<RoleIds>>,
     /// Held for the whole of `mailboxes()`, so two calls on one backend
@@ -167,6 +184,9 @@ struct RoleIds {
     /// `None` for an account without a junk mailbox: then `Action::Junk`
     /// fails as a configuration error and everything else works.
     junk: Option<String>,
+    /// Where `send` files its copy; `None` for an account without one,
+    /// which then cannot send.
+    sent: Option<String>,
 }
 
 impl JmapBackend {
@@ -180,6 +200,7 @@ impl JmapBackend {
             timeout: Duration::from_secs(120),
             trust_session_urls: false,
             ping: crate::push::PING,
+            max_download: MAX_DOWNLOAD,
         }
     }
 
@@ -738,6 +759,7 @@ impl Backend for JmapBackend {
             archive: find(Role::Archive)?,
             trash: find(Role::Trash)?,
             junk: pick(&list, Role::Junk),
+            sent: pick(&list, Role::Sent),
         };
         *self.roles.lock().await = Some(ids);
         Ok(list)
@@ -836,6 +858,31 @@ impl Backend for JmapBackend {
             Action::SetSeen(on) => self.set_keyword(&account, id, "$seen", *on).await,
             Action::SetFlagged(on) => self.set_keyword(&account, id, "$flagged", *on).await,
         }
+    }
+
+    /// Uploads the message, imports it into Sent with `$seen` and submits
+    /// it, in that order (see `send.rs` for the identity it goes from and
+    /// how failures are told apart).
+    async fn send(&self, message: &Outgoing) -> BackendResult<RemoteId> {
+        self.send_message(message).await
+    }
+
+    /// Looks in Sent for the message by its `Message-ID` header.
+    async fn find_sent(&self, message_id: &str) -> BackendResult<Option<RemoteId>> {
+        self.find_sent_message(message_id).await
+    }
+
+    /// The blob through the session's `downloadUrl`, on the base origin,
+    /// at most [`JmapBuilder::max_download`] bytes. A JMAP blob id needs no
+    /// message id.
+    async fn download(&self, message: &RemoteId, remote_ref: &str) -> BackendResult<Vec<u8>> {
+        let _ = message;
+        self.client.download(remote_ref, self.max_download).await
+    }
+
+    /// `Identity/get`; empty on a server without submission.
+    async fn identities(&self) -> BackendResult<Vec<Identity>> {
+        self.identities_of_account().await
     }
 
     /// An EventSource stream on its own HTTP client (see [`JmapPush`]).

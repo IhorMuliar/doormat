@@ -11,6 +11,8 @@ use serde_json::Value;
 
 pub(crate) const CORE: &str = "urn:ietf:params:jmap:core";
 pub(crate) const MAIL: &str = "urn:ietf:params:jmap:mail";
+/// RFC 8621 section 7: identities and email submission.
+pub(crate) const SUBMISSION: &str = "urn:ietf:params:jmap:submission";
 
 /// The session resource (RFC 8620 section 2).
 #[derive(Debug, Deserialize)]
@@ -28,6 +30,12 @@ pub(crate) struct SessionWire {
     /// that cannot push this way.
     #[serde(default)]
     pub event_source_url: Option<String>,
+    /// Blob upload and download endpoints, URI templates (RFC 8620
+    /// section 6). Absent on a server that offers neither.
+    #[serde(default)]
+    pub upload_url: Option<String>,
+    #[serde(default)]
+    pub download_url: Option<String>,
     pub state: String,
 }
 
@@ -209,6 +217,11 @@ pub(crate) const HDR_AUTH_RESULTS: &str = "header:Authentication-Results:asText:
 /// Stalwart 0.16 writes `X-Spam-Result` (every matched rule with its score),
 /// `X-Spam-Score` (`spam, score=13.20`) and `X-Spam-Status` (`Yes`/`No`).
 pub(crate) const HDR_SPAM_RESULT: &str = "header:X-Spam-Result:asText:all";
+/// Stalwart's score line (`spam, score=13.20`), apart from the rules.
+pub(crate) const HDR_SPAM_SCORE: &str = "header:X-Spam-Score:asText:all";
+/// Every signature, topmost first, so the junk list can check which
+/// headers a passing signature covers.
+pub(crate) const HDR_DKIM_SIGNATURE: &str = "header:DKIM-Signature:asText:all";
 /// Stalwart writes `Delivered-To` with the envelope recipient on local delivery.
 pub(crate) const HDR_DELIVERED_TO: &str = "header:Delivered-To:asAddresses:all";
 
@@ -259,6 +272,10 @@ pub(crate) struct EmailWire {
     pub authentication_results: Vec<String>,
     #[serde(rename = "header:X-Spam-Result:asText:all", default)]
     pub spam_result: Vec<String>,
+    #[serde(rename = "header:X-Spam-Score:asText:all", default)]
+    pub spam_score: Vec<String>,
+    #[serde(rename = "header:DKIM-Signature:asText:all", default)]
+    pub dkim_signatures: Vec<String>,
     #[serde(rename = "header:Delivered-To:asAddresses:all", default)]
     pub delivered_to: Vec<Option<Vec<AddressWire>>>,
 }
@@ -288,8 +305,45 @@ pub(crate) const EMAIL_PROPERTIES: &[&str] = &[
     HDR_LIST_UNSUBSCRIBE_POST,
     HDR_AUTH_RESULTS,
     HDR_SPAM_RESULT,
+    HDR_SPAM_SCORE,
+    HDR_DKIM_SIGNATURE,
     HDR_DELIVERED_TO,
 ];
 
 /// Body part properties: enough to describe an attachment without its bytes.
 pub(crate) const BODY_PROPERTIES: &[&str] = &["partId", "blobId", "size", "name", "type", "cid"];
+
+/// What the upload endpoint answers (RFC 8620 section 6.1).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UploadWire {
+    pub blob_id: String,
+}
+
+/// An `Identity` (RFC 8621 section 6).
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct IdentityWire {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub email: String,
+}
+
+/// The parts of an `EmailSubmission` that tell whether it went anywhere.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SubmissionWire {
+    pub id: String,
+    #[serde(default)]
+    pub delivery_status: Option<HashMap<String, DeliveryStatusWire>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DeliveryStatusWire {
+    #[serde(default)]
+    pub smtp_reply: String,
+    /// `queued`, `yes`, `no` or `unknown`.
+    #[serde(default)]
+    pub delivered: String,
+}
