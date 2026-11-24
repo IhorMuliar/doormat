@@ -12,9 +12,12 @@
 //! Starting one lets the Gmail crate accept loopback addresses in place of
 //! Google's (`endpoints::allow_loopback_for_tests`, debug builds only).
 //!
-//! Shared by path with doormat-core's tests.
+//! Shared by path with doormat-core's tests. [`imap`] is the IMAP server
+//! that goes with it, for the instant-mail connection.
 
 #![allow(dead_code)]
+
+pub mod imap;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -214,7 +217,7 @@ impl State {
         assert_eq!(q["code_challenge_method"], "S256");
         assert_eq!(q["access_type"], "offline");
         assert_eq!(q["prompt"], "consent");
-        assert_eq!(q["scope"], "https://www.googleapis.com/auth/gmail.modify");
+        assert_eq!(q["scope"], "https://mail.google.com/");
         let redirect = q["redirect_uri"].clone();
         assert!(redirect.starts_with("http://127.0.0.1:"), "{redirect}");
         let code = self.fresh("4/code-");
@@ -260,7 +263,7 @@ impl Fake {
             token_lifetime: 3600,
             calls: Vec::new(),
             scripted: VecDeque::new(),
-            granted_scope: "https://www.googleapis.com/auth/gmail.modify".into(),
+            granted_scope: "https://mail.google.com/".into(),
             open: false,
             other_clients: HashMap::new(),
             rotate_refresh_tokens: false,

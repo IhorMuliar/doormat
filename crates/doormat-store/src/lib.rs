@@ -351,14 +351,16 @@ impl Store {
         Ok(())
     }
 
-    /// Removes an account with all its mailboxes, messages and queued actions.
+    /// Removes an account with all its mailboxes, messages, queued actions
+    /// and named values.
     pub fn remove_account(&mut self, id: AccountId) -> Result<()> {
-        let n = self
-            .conn
-            .execute("DELETE FROM accounts WHERE id = ?1", [id.0])?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute("DELETE FROM accounts WHERE id = ?1", [id.0])?;
         if n == 0 {
             return Err(StoreError::UnknownAccount(id));
         }
+        tx.execute("DELETE FROM settings WHERE key LIKE 'account:' || ?1 || ':%'", [id.0])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -693,6 +695,28 @@ impl Store {
     /// Records the converter version the stored readable text is made with.
     pub fn set_converter_version(&mut self, version: u32) -> Result<()> {
         self.set_setting("converter_version", &version.to_string())
+    }
+
+    /// A small named value kept for one account, outside its sync state:
+    /// what the core records about the account for other processes to
+    /// read, such as which sign-in its secret holds or how its push
+    /// connection is doing. Stored in the settings as
+    /// `account:<id>:<name>`; removed with the account.
+    pub fn account_setting(&self, account: AccountId, name: &str) -> Result<Option<String>> {
+        self.setting(&format!("account:{}:{name}", account.0))
+    }
+
+    /// Sets (or with `None` removes) one of the account's named values
+    /// (see [`account_setting`](Store::account_setting)). One short write.
+    pub fn set_account_setting(&mut self, account: AccountId, name: &str, value: Option<&str>) -> Result<()> {
+        let key = format!("account:{}:{name}", account.0);
+        match value {
+            Some(v) => self.set_setting(&key, v),
+            None => {
+                self.conn.execute("DELETE FROM settings WHERE key = ?1", [key])?;
+                Ok(())
+            }
+        }
     }
 
     fn setting(&self, key: &str) -> Result<Option<String>> {

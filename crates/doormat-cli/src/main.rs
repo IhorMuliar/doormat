@@ -14,7 +14,7 @@ use std::time::Instant;
 
 use doormat_core::google::{SignInMode, SignedIn};
 use doormat_core::{
-    AccountKind, AccountSetup, Doormat, KeychainSecrets, MailList, PassReport, Secret,
+    AccountKind, AccountSetup, Doormat, InstantMail, KeychainSecrets, MailList, PassReport, Secret,
     SecretSource, SyncOutcome, UserAction,
 };
 
@@ -38,9 +38,12 @@ Accounts
                         another machine), without echoing it
   account reauth <id> [--client NAME] [--no-browser | --paste]
                         sign in to a Gmail account again (when the window
-                        says to), keeping its mail; --client moves it to
-                        another stored client
-  account list          accounts, sync state and queued actions
+                        says to, or to enable instant mail on an account
+                        signed in before it), keeping its mail; --client
+                        moves it to another stored client
+  account list          accounts, sync state, queued actions, and whether
+                        instant mail is on (push connected, polling, or a
+                        Gmail account that needs `account reauth` for it)
   account remove <id> [--forget-password]
   google-client import <file> [--name NAME] [--replace]
                         save a Google OAuth client (the JSON the Cloud console
@@ -543,6 +546,7 @@ fn account(args: &mut Args, core: &Doormat, wait: bool) -> Res {
                 info.id,
                 out::line(&info.address)
             );
+            println!("{}", instant_mail_note(&signed));
             Ok(())
         }
         Some("reauth") => {
@@ -566,6 +570,7 @@ fn account(args: &mut Args, core: &Doormat, wait: bool) -> Res {
                 out::line(&info.address),
                 out::line(&signed.client)
             );
+            println!("{}", instant_mail_note(&signed));
             Ok(())
         }
         Some("add") => {
@@ -594,6 +599,7 @@ fn account(args: &mut Args, core: &Doormat, wait: bool) -> Res {
         Some("list") | None => {
             args.done()?;
             let accounts = core.accounts()?;
+            let instant = core.instant_mail()?;
             if accounts.is_empty() {
                 println!("no accounts; add one with `doormat account add --address A --url U` (JMAP) or `doormat account add --gmail`");
             }
@@ -614,6 +620,9 @@ fn account(args: &mut Args, core: &Doormat, wait: bool) -> Res {
                 }
                 if a.unfetched > 0 {
                     notes.push(format!("{} message(s) not fetchable yet", a.unfetched));
+                }
+                if let Some((_, state)) = instant.iter().find(|(id, _)| *id == a.id) {
+                    notes.push(instant_mail_line(a.id, state));
                 }
                 println!(
                     "{:>3}  {:<5} {}  {}  ({})",
@@ -638,6 +647,33 @@ fn account(args: &mut Args, core: &Doormat, wait: bool) -> Res {
             Ok(())
         }
         Some(other) => Err(usage(format!("unknown account command {other:?}"))),
+    }
+}
+
+/// What `account list` says about an account's instant mail.
+fn instant_mail_line(id: i64, state: &InstantMail) -> String {
+    match state {
+        InstantMail::Connected { since } => {
+            let secs = since.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            format!("instant mail on: push connected since {}", out::long_date(secs))
+        }
+        InstantMail::Reconnecting { reason } if reason.is_empty() => "instant mail: push connecting".into(),
+        InstantMail::Reconnecting { reason } => format!("instant mail: push reconnecting ({})", out::line(reason)),
+        InstantMail::Polling { reason } => format!("polling: {}", out::line(reason)),
+        InstantMail::NeedsSignIn => {
+            format!("polling: needs `doormat account reauth {id}` to enable instant mail")
+        }
+        InstantMail::NotRunning => "instant mail available while the app (or `doormat watch`) runs".into(),
+    }
+}
+
+/// What a finished Google sign-in means for instant mail.
+fn instant_mail_note(signed: &SignedIn) -> &'static str {
+    if signed.grants_imap() {
+        "instant mail is on for it: the app holds an IMAP IDLE connection that wakes its sync"
+    } else {
+        "Google did not grant full mail access, so instant mail is off for it and it is polled; \
+         run `doormat account reauth <id>` and allow it to enable instant mail"
     }
 }
 

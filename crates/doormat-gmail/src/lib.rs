@@ -19,10 +19,12 @@
 //!   code back).
 //! - [`quota`]: why requests are paced, and at what rate.
 //! - [`endpoints`]: requests and tokens go to Google over HTTPS only.
+//! - [`push`]: instant mail, an IMAP connection in IDLE on the inbox used
+//!   only to wake the sync (`imap` holds its wire format).
 //!
 //! Like the JMAP backend it is a thin layer over `reqwest` and
 //! `serde_json` (no Google SDK), sharing the HTTP settings in
-//! `doormat-net`.
+//! `doormat-net`; the IMAP client is hand-written on tokio and rustls.
 
 mod auth;
 mod backend;
@@ -32,12 +34,15 @@ mod convert;
 mod cursor;
 pub mod endpoints;
 mod headers;
+mod imap;
 pub mod labels;
 mod mime;
 pub mod oauth;
+pub mod push;
 pub mod quota;
 mod wire;
 
 pub use auth::{AUTH_URI, CLIENT_OWNER_ONLY, GoogleClient, RotationHook, TOKEN_URI};
 pub use backend::{API_BASE, GmailBackend, GmailBuilder};
-pub use oauth::{Grant, Mode, PasteReader, SCOPE, SignIn, sign_in};
+pub use oauth::{Grant, MODIFY_SCOPE, Mode, PasteReader, SCOPE, SignIn, sign_in};
+pub use push::ImapTiming;

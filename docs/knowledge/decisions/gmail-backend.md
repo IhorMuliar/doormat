@@ -1,10 +1,10 @@
 ---
 type: Decision
-title: The Gmail backend maps labels onto roles with a synthetic archive, lists while it replays history, fetches at Google's quota pace, and signs in with PKCE on a loopback redirect through a named client per account
-description: doormat-gmail is a hand-written Gmail API v1 client on the shared reqwest stack that talks to Google over HTTPS only; INBOX, SPAM, TRASH, SENT and DRAFT are roles, user labels are Other, and a synthetic DOORMAT_ARCHIVE holds whatever is in none of INBOX, SPAM, TRASH; moves change only those place labels, so the owner's labels survive; changes(None) reads the history id before the first page and every listing call first catches up with the history, stepping back after deletions, and the engine checks every finished listing against an id-only one, so mail deleted while the listing pages cannot cost another message; full fetches cost 60 quota units against 6,000 per user per minute, and no minute spends more than 5,700, so a first sync runs at about 90 messages a minute (10,000 in about 1 h 50 min, 50,000 in about 9 h 15 min) in passes of about 60 s; a pause Google asks for holds the account across passes; text parts arrive already converted to UTF-8 and headers decoded; OAuth clients are stored by name, one per Google account, each account records its own, and a token is only refreshed through the client that issued it; a sign-in is checked against users.getProfile before anything is stored; refresh tokens live in the Keychain under the address, wrapped as a Google sign-in naming its client, and a refused one reads "Sign in again for <address>".
-tags: [gmail, google, oauth, pkce, sync, quota, labels, decision]
+title: The Gmail backend maps labels onto roles with a synthetic archive, lists while it replays history, fetches at Google's quota pace, signs in with PKCE on a loopback redirect through a named client per account, and wakes on an IMAP IDLE connection
+description: doormat-gmail is a hand-written Gmail API v1 client on the shared reqwest stack that talks to Google over HTTPS only; INBOX, SPAM, TRASH, SENT and DRAFT are roles, user labels are Other, and a synthetic DOORMAT_ARCHIVE holds whatever is in none of INBOX, SPAM, TRASH; moves change only those place labels, so the owner's labels survive; changes(None) reads the history id before the first page and every listing call first catches up with the history, stepping back after deletions, and the engine checks every finished listing against an id-only one, so mail deleted while the listing pages cannot cost another message; full fetches cost 60 quota units against 6,000 per user per minute, and no minute spends more than 5,700, so a first sync runs at about 90 messages a minute (10,000 in about 1 h 50 min, 50,000 in about 9 h 15 min) in passes of about 60 s; a pause Google asks for holds the account across passes; text parts arrive already converted to UTF-8 and headers decoded; OAuth clients are stored by name, one per Google account, each account records its own, and a token is only refreshed through the client that issued it; a sign-in is checked against users.getProfile before anything is stored; refresh tokens live in the Keychain under the address, wrapped as a Google sign-in naming its client and the scopes granted, and a refused one reads "Sign in again for <address>"; sign-ins ask for https://mail.google.com/, which Gmail's IMAP needs for the instant-mail IDLE connection to imap.gmail.com:993, and an account granted only gmail.modify by an earlier build is polled until `doormat account reauth`.
+tags: [gmail, google, oauth, pkce, sync, quota, labels, imap, push, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T22:15:00+02:00" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T18:00:00+02:00" }
 stale_after: "2027-05-23T00:00:00Z"
 sources:
   - id: brief
@@ -52,13 +52,27 @@ sources:
     resource: /mail/third-party-client-access.md (personal knowledge bundle)
     title: What a self-built mail client needs to reach Gmail (gmail.modify is restricted; publish the app unverified for lasting tokens)
   - id: code
-    resource: crates/doormat-gmail/src/ (labels.rs, backend.rs, client.rs, quota.rs, auth.rs, oauth.rs, endpoints.rs, mime.rs, convert.rs, charset.rs), crates/doormat-net/src/lib.rs, crates/doormat-core/src/google.rs, crates/doormat-core/src/syncer.rs, crates/doormat-core/src/engine.rs, crates/doormat-store/src/actions.rs
+    resource: crates/doormat-gmail/src/ (labels.rs, backend.rs, client.rs, quota.rs, auth.rs, oauth.rs, endpoints.rs, push.rs, imap.rs, mime.rs, convert.rs, charset.rs), crates/doormat-net/src/lib.rs, crates/doormat-core/src/google.rs, crates/doormat-core/src/syncer.rs, crates/doormat-core/src/engine.rs, crates/doormat-store/src/actions.rs
     title: The backend, the shared HTTP crate, the core's Google module and connector, the store's label-keeping moves
   - id: tests
-    resource: crates/doormat-gmail/tests/ (fake/mod.rs, backend.rs, oauth.rs), crates/doormat-core/tests/gmail.rs, crates/doormat-core/tests/engine.rs
+    resource: crates/doormat-gmail/tests/ (fake/mod.rs, fake/imap.rs, backend.rs, oauth.rs, imap.rs), crates/doormat-core/tests/gmail.rs, crates/doormat-core/tests/gmail_push.rs, crates/doormat-core/tests/engine.rs
     title: Tests against an in-process fake Gmail API and token endpoint (as strict as the live run recorded Gmail to be); no Google account
   - id: review
     resource: "Independent review of the Gmail support, 2026-11-23: a sign-in for the wrong account could store a renewed token under another address; a deletion during the last listing page could skip mail; a rejected page token, a body part's 404 and a refused action could wedge or mislead; pacing could exceed the per-minute quota; endpoints, the OAuth callback and client names were not held to Google"
+  - id: xoauth2
+    resource: https://developers.google.com/workspace/gmail/imap/xoauth2-protocol
+    title: Gmail, OAuth 2.0 mechanism (IMAP, POP and SMTP need https://mail.google.com/)
+  - id: imapsmtp
+    resource: https://developers.google.com/workspace/gmail/imap/imap-smtp
+    title: Gmail, IMAP, POP and SMTP (imap.gmail.com, port 993, implicit TLS)
+  - id: watch
+    resource: https://developers.google.com/workspace/gmail/api/reference/rest/v1/users/watch
+    title: Gmail API, users.watch (the topic's project must match the calling project)
+  - id: pubsuberr
+    resource: https://docs.cloud.google.com/pubsub/docs/reference/error-codes
+    title: Pub/Sub error codes (billing not enabled is FAILED_PRECONDITION)
+  - id: gbrief
+    resource: "Owner's brief for instant Gmail mail, 2026-11-24: no Pub/Sub (billing with a payment card on every project declined); IMAP IDLE as a wake-up signal; mail.google.com for new sign-ins and re-sign-ins; the granted scope stored with each token; old-scope accounts polled, not an error"
   - id: live
     resource: "Live verification on 2026-11-23 against one personal Gmail account (about 475 messages including Spam and Trash), signed in through an External client in Testing status, with the release `doormat` CLI on a scratch database and the probe crates/doormat-core/examples/gmail_live.rs; writes only on two test messages inserted by the probe and one test label, all since trashed or deleted. One account, one evening: shapes it did not contain (bodies delivered by attachment id, several Delivered-To lines) remain unobserved"
     title: Live run on a real Gmail account
@@ -69,8 +83,14 @@ sources:
 Gmail and Google Workspace mailboxes join the unified inbox through
 `doormat-gmail`, a hand-written client of the Gmail REST API v1 (`users/me`)
 on the same reqwest, rustls and serde_json stack as the JMAP backend, with
-the pieces both use in `doormat-net`.[^brief][^code] No push in this step:
-Gmail's needs Cloud Pub/Sub and a relay, so the core polls it on its timer.
+the pieces both use in `doormat-net`.[^brief][^code] New mail wakes the
+sync through an IMAP connection to Gmail held in IDLE on the inbox, a
+wake-up signal only; everything read and written goes through the API (see
+[push and arrivals](/decisions/push-and-arrivals.md)). Gmail's own push,
+`users.watch`, was not used: its Pub/Sub topic must live in the same Cloud
+project as the OAuth client,[^watch] and Pub/Sub needs billing enabled on
+that project,[^pubsuberr] which with a project per account means a payment
+card on each; the owner declined.[^gbrief]
 
 ## Labels, roles and what each action does
 
@@ -262,10 +282,17 @@ Query Cost'" with no `Retry-After`.[^live]
 ## Signing in
 
 - **Flow**: authorization code with PKCE (S256, a 43-character verifier),
-  `state`, scope `gmail.modify`, `access_type=offline` and
+  `state`, scope `https://mail.google.com/`, `access_type=offline` and
   `prompt=consent`, redirect `http://127.0.0.1:<random port>`; the code is
-  exchanged at the client's `token_uri`. A sign-in without the Gmail scope
-  granted, or without a refresh token, fails.[^native][^access]
+  exchanged at the client's `token_uri`. A sign-in granting neither that
+  scope nor `gmail.modify`, or without a refresh token, fails.[^native][^access]
+- **Why full mail access**: XOAUTH2 to Gmail's IMAP accepts only
+  `https://mail.google.com/`,[^xoauth2] and the instant-mail connection
+  needs IMAP. It is a superset of `gmail.modify` for every API call the
+  backend makes. Earlier builds asked for `gmail.modify`; their accounts
+  keep syncing exactly as before, by polling, and `doormat account list`
+  says "needs `doormat account reauth <id>` to enable instant mail", never
+  an error or "Sign in again".
 - **Google only.** The API address, and a client file's `auth_uri` and
   `token_uri`, must each be the exact `https` address Google serves for
   that purpose, host and path (`gmail.googleapis.com/`;
@@ -282,6 +309,13 @@ Query Cost'" with no `Retry-After`.[^live]
   `endpoints::allow_loopback_for_tests`, which takes effect in debug builds
   only and lets loopback addresses alone through; a debug CLI does the same
   for `DOORMAT_TEST_GMAIL_API`.[^code][^review]
+- **IMAP the same way**: the instant-mail connection goes to
+  `imap.gmail.com`, port 993, implicit TLS with the system's certificate
+  verification,[^imapsmtp] and only for an account whose API address is
+  Google's; the access token is written only after the handshake. The one
+  override is a debug build's test route from a loopback API to a loopback
+  fake IMAP server (`push::route_for_tests`); a loopback API without a
+  route has no IMAP connection at all.[^code]
 - **Three modes** (`doormat account add --gmail`): the system browser
   (`/usr/bin/open`, injected in tests) with the loopback listener;
   `--no-browser`, which prints the address and still listens; `--paste`,
@@ -319,9 +353,14 @@ Query Cost'" with no `Retry-After`.[^live]
   client and is always that one's, however many clients are imported
   before its account first syncs.[^code][^live][^review]
 - **Storage**: each account's refresh token is stored under its address,
-  as `{"type":"google-oauth-refresh-token","client":<name>,"refresh_token":...}`,
+  as `{"type":"google-oauth-refresh-token","client":<name>,"refresh_token":...,"scope":...}`,
   so it is never taken for a password and a sign-in through another client
-  replaces it whole. A token is only ever refreshed through the client it
+  replaces it whole. `scope` is what the token response of the sign-in's
+  check refresh said the grant covers (Google returns it with each token);
+  an item without one was stored by an earlier build and counts as
+  `gmail.modify`. A renewed token keeps its item's scope. The backend also
+  learns the scope from every refresh, so instant mail follows the grant
+  as Google reports it. A token is only ever refreshed through the client it
   names: when the account records another, it reads "Sign in again" with
   no refresh tried. A move to another client stores the new token with the
   old pairing beside it (`"previous": {client, refresh_token}`), then
@@ -348,7 +387,10 @@ Query Cost'" with no `Retry-After`.[^live]
   and a missing sign-in are `CoreError::SignIn`, captioned
   "Sign in again for <address>"; the other accounts go on syncing. `doormat
   account reauth <id>` replaces the token after checking it signs in to the
-  same address.[^native][^access][^tests]
+  same address. It also changes the account's sign-in mark in the store
+  (`account:<id>:sign-in`): a sync loop running in another process (the
+  app) makes its backend and its push stream anew from the new token at
+  its next pass, so instant mail starts without restarting the app.[^native][^access][^tests]
 
 ## What this gives up
 
@@ -364,7 +406,10 @@ Query Cost'" with no `Retry-After`.[^live]
   does not yield to its budget).
 - An action Gmail keeps refusing is given up after three refusals, its
   effect undone on screen.
-- No push: new Gmail mail waits for the 60 s timer.
+- Instant mail needs the full-mail scope, a broader grant than the API
+  needs, and one IMAP connection per account (of the 15 Gmail allows). It
+  covers the inbox only: mail filtered past the inbox or into Spam waits
+  for the timer.
 
 [^brief]: Owner's brief for the Gmail backend, 2026-11-23
 [^sync]: Gmail API, Synchronize clients with Gmail
@@ -385,3 +430,8 @@ Query Cost'" with no `Retry-After`.[^live]
 [^tests]: Tests against the fake Gmail API and token endpoint
 [^live]: Live run on a real Gmail account, 2026-11-23
 [^review]: Independent review of the Gmail support, 2026-11-23
+[^xoauth2]: Gmail, OAuth 2.0 mechanism
+[^imapsmtp]: Gmail, IMAP, POP and SMTP
+[^watch]: Gmail API, users.watch
+[^pubsuberr]: Pub/Sub error codes
+[^gbrief]: Owner's brief for instant Gmail mail, 2026-11-24

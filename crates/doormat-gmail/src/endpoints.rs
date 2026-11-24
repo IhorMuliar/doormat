@@ -12,6 +12,12 @@
 //! for another API address is refused when it is built, so a tampered
 //! client file or account row cannot send the owner's tokens elsewhere.
 //!
+//! The instant-mail connection ([`crate::push`]) is pinned the same way:
+//! [`IMAP_HOST`] on [`IMAP_PORT`], TLS with the system's certificate
+//! verification for that name, and nothing else; it exists only for an
+//! account whose API address is Google's, and the access token is written
+//! only after the TLS handshake with that host has completed.
+//!
 //! Tests run against an in-process fake on the loopback address. They call
 //! [`allow_loopback_for_tests`], which lets `http://127.0.0.1`,
 //! `http://[::1]` and `http://localhost` through as well, and only in a
@@ -22,6 +28,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use reqwest::Url;
 
 static LOOPBACK: AtomicBool = AtomicBool::new(false);
+
+/// Gmail's IMAP server, the only host the instant-mail connection reaches
+/// (<https://developers.google.com/workspace/gmail/imap/imap-smtp>).
+pub const IMAP_HOST: &str = "imap.gmail.com";
+
+/// Its implicit-TLS port.
+pub const IMAP_PORT: u16 = 993;
 
 /// Lets loopback addresses (and only those) stand in for Google's, for the
 /// rest of the process, so tests can point a backend and a client at a fake
@@ -80,7 +93,7 @@ impl Endpoint {
     }
 }
 
-fn google_endpoint(url: &Url, kind: Endpoint) -> bool {
+pub(crate) fn google_endpoint(url: &Url, kind: Endpoint) -> bool {
     let host = url.host_str().unwrap_or_default();
     url.scheme() == "https"
         && url.port().is_none()
@@ -89,7 +102,7 @@ fn google_endpoint(url: &Url, kind: Endpoint) -> bool {
         && kind.allowed().iter().any(|(h, p)| host.eq_ignore_ascii_case(h) && url.path() == *p)
 }
 
-fn loopback_host(url: &Url) -> bool {
+pub(crate) fn loopback_host(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),

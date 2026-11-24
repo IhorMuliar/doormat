@@ -1,10 +1,10 @@
 ---
 type: Finding
 title: Real-time notifications need a server-side relay in every topology
-description: Gmail and Microsoft Graph deliver change events only to a public HTTPS endpoint or Pub/Sub, and a sleeping iPhone can only be woken through Apple push, so Doormat needs a small service on the VPS whether devices sync directly or through a home server; a relay can work while holding no mail credentials.
+description: Gmail's and Microsoft Graph's APIs deliver change events only to a public HTTPS endpoint or Pub/Sub (a running Mac can use Gmail's IMAP IDLE instead), and a sleeping iPhone can only be woken through Apple push, so Doormat needs a small service on the VPS whether devices sync directly or through a home server; a relay can work while holding no mail credentials.
 tags: [sync, push, apns, jmap, gmail, graph, architecture]
 status: stable
-generated: { by: claude-code/fable-5-2, at: "2026-11-23T11:30:00Z" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-24T16:00:00Z" }
 stale_after: "2027-05-23T00:00:00Z"
 sources:
   - id: stpush
@@ -65,10 +65,12 @@ one sync service on the owner's VPS that the devices sync with.
   most 10,080 minutes for mail, with delta queries to catch missed
   events.[^graphsub]
 
-Only Stalwart can reach a running Mac directly. Gmail and Graph need a public
-endpoint in between, and a sleeping iPhone needs an Apple push from a server
-for every provider.[^research] Mimestream says Google's IMAP IDLE has much
-higher latency than API push.[^mimepush]
+Through their APIs, only Stalwart can reach a running Mac directly. Gmail's
+API push and Graph need a public endpoint in between, and a sleeping iPhone
+needs an Apple push from a server for every provider.[^research] A running
+Mac can still hear of Gmail mail at once over IMAP IDLE, which Doormat does
+(see [push and arrivals](/decisions/push-and-arrivals.md)); Mimestream says
+Google's IMAP IDLE has much higher latency than API push.[^mimepush]
 
 ## What the relay has to hold
 

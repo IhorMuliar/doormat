@@ -15,8 +15,12 @@
 //! - **One refresh token per account**, under the account's address like a
 //!   password, wrapped so it can never be mistaken for one and naming the
 //!   client that issued it:
-//!   `{"type":"google-oauth-refresh-token","client":"<name>","refresh_token":"..."}`.
-//!   A sign-in through another client replaces it whole.
+//!   `{"type":"google-oauth-refresh-token","client":"<name>","refresh_token":"...","scope":"..."}`.
+//!   A sign-in through another client replaces it whole. `scope` is what
+//!   Google's token response said the grant covers; it decides whether the
+//!   account can have instant mail ([`grants_imap`]). Items stored before it
+//!   was recorded have none: they come from sign-ins that asked for
+//!   `gmail.modify` only, so they are polled until the next sign-in.
 //! - **The token and the account agree on the client.** A token is only
 //!   ever refreshed through the client that issued it. When the client the
 //!   account records and the one its token names differ, the account reads
@@ -259,23 +263,45 @@ pub fn choose_client(secrets: &dyn SecretStore, name: Option<&str>) -> CoreResul
 }
 
 /// A refresh token as it is stored under the account's address, naming the
-/// client that issued it.
-pub(crate) fn wrap_refresh_token(token: &str, client: &str) -> Secret {
-    Secret::new(serde_json::json!({ "type": REFRESH_TYPE, "client": client, "refresh_token": token }).to_string())
+/// client that issued it and, when known, the scopes it was granted.
+pub(crate) fn wrap_refresh_token(token: &str, client: &str, scope: Option<&str>) -> Secret {
+    let mut v = serde_json::json!({ "type": REFRESH_TYPE, "client": client, "refresh_token": token });
+    if let Some(scope) = scope.filter(|s| !s.trim().is_empty()) {
+        v["scope"] = serde_json::json!(scope);
+    }
+    Secret::new(v.to_string())
+}
+
+/// The scopes recorded with a stored refresh token, if any.
+pub(crate) fn stored_scope(item: &Secret) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(item.expose()).ok()?;
+    if v["type"] != REFRESH_TYPE {
+        return None;
+    }
+    v["scope"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_owned)
+}
+
+/// True when a stored Google sign-in was granted the scope Gmail's IMAP
+/// needs (`https://mail.google.com/`), so the account can have instant
+/// mail. An item that records no scope was stored by a build that asked
+/// for `gmail.modify` only: false, and `doormat account reauth` fixes it.
+pub fn grants_imap(item: &Secret) -> bool {
+    stored_scope(item).is_some_and(|s| s.split_whitespace().any(|g| g == doormat_gmail::SCOPE))
 }
 
 /// The item a sign-in that moves an account from one client to another
 /// stores first: the new token, and the old pairing beside it, so the
 /// account works with whichever client it records at every moment of the
 /// move.
-pub(crate) fn wrap_moving_refresh_token(token: &str, client: &str, previous: (&str, &str)) -> Secret {
-    Secret::new(
-        serde_json::json!({
-            "type": REFRESH_TYPE, "client": client, "refresh_token": token,
-            "previous": { "client": previous.1, "refresh_token": previous.0 },
-        })
-        .to_string(),
-    )
+pub(crate) fn wrap_moving_refresh_token(token: &str, client: &str, scope: Option<&str>, previous: (&str, &str)) -> Secret {
+    let mut v = serde_json::json!({
+        "type": REFRESH_TYPE, "client": client, "refresh_token": token,
+        "previous": { "client": previous.1, "refresh_token": previous.0 },
+    });
+    if let Some(scope) = scope.filter(|s| !s.trim().is_empty()) {
+        v["scope"] = serde_json::json!(scope);
+    }
+    Secret::new(v.to_string())
 }
 
 /// The refresh token in a stored item and the client it names (`None` for
@@ -298,11 +324,13 @@ fn previous_pairing(item: &Secret) -> Option<(String, String)> {
     Some((p["refresh_token"].as_str()?.to_owned(), p["client"].as_str()?.to_owned()))
 }
 
-/// What an account signs in with: a refresh token and the stored client
-/// that issued it.
+/// What an account signs in with: a refresh token, the stored client that
+/// issued it, and the scopes recorded with it (`None` when none are, as
+/// for an old pairing a move between clients left behind).
 pub(crate) struct Pairing {
     pub token: String,
     pub client: NamedClient,
+    pub scope: Option<String>,
 }
 
 /// The refresh token in the account's stored `item` and the client to
@@ -327,10 +355,14 @@ pub(crate) fn pairing(
     };
     let (token, issued_by) =
         unwrap_refresh_token(item).ok_or_else(|| sign_in("the saved item is not a Google sign-in".into()))?;
+    let mut scope = stored_scope(item);
     let (token, name) = match (recorded, issued_by) {
         (Some(r), Some(i)) if r == i => (token, i),
         (Some(r), Some(i)) => match previous_pairing(item) {
-            Some((old, client)) if client == r => (old, client),
+            Some((old, client)) if client == r => {
+                scope = None;
+                (old, client)
+            }
             _ => {
                 return Err(sign_in(format!(
                     "its saved sign-in was issued by the Google client {i:?}, but the account uses {r:?}"
@@ -341,21 +373,28 @@ pub(crate) fn pairing(
         (None, Some(i)) => (token, i),
         (None, None) => match legacy_client_name(secrets)? {
             Some(n) => (token, n),
-            None => return choose_client(secrets, None).map(|client| Pairing { token, client }),
+            None => return choose_client(secrets, None).map(|client| Pairing { token, client, scope }),
         },
     };
     Ok(Pairing {
         token,
         client: choose_client(secrets, Some(&name))?,
+        scope,
     })
 }
 
 /// A hook that stores a refresh token Google issued in place of the old
-/// one, under `address`, for `client`. A failure to store is logged, not
-/// fatal: the old token keeps working until Google retires it.
-pub(crate) fn rotation_hook(secrets: Arc<dyn SecretStore>, address: String, client: String) -> doormat_gmail::RotationHook {
+/// one, under `address`, for `client`, with the scopes recorded for the
+/// old one (a renewal does not change the grant). A failure to store is
+/// logged, not fatal: the old token keeps working until Google retires it.
+pub(crate) fn rotation_hook(
+    secrets: Arc<dyn SecretStore>,
+    address: String,
+    client: String,
+    scope: Option<String>,
+) -> doormat_gmail::RotationHook {
     Arc::new(move |token: &str| {
-        if let Err(e) = secrets.set(&address, &wrap_refresh_token(token, &client)) {
+        if let Err(e) = secrets.set(&address, &wrap_refresh_token(token, &client, scope.as_deref())) {
             eprintln!("doormat-sync: {address}: storing the renewed Google sign-in failed: {e}");
         }
     })
@@ -367,11 +406,23 @@ pub type SignInMode = Mode;
 
 /// A finished sign-in: the refresh token, and the name of the client it
 /// belongs to, to pass on to `add_account` (as `SecretSource::New` and
-/// `AccountSetup::google_client`) or `sign_in_again`.
+/// `AccountSetup::google_client`) or `sign_in_again`, and what Google
+/// granted. (The account's check refreshes the token, and stores the
+/// scopes that refresh reports with it.)
 #[derive(Debug, Clone)]
 pub struct SignedIn {
     pub refresh_token: Secret,
     pub client: String,
+    /// The scopes granted, space-separated, as Google named them.
+    pub scope: Option<String>,
+}
+
+impl SignedIn {
+    /// True when the grant covers Gmail's IMAP, so the account gets
+    /// instant mail.
+    pub fn grants_imap(&self) -> bool {
+        self.scope.as_deref().is_some_and(|s| s.split_whitespace().any(|g| g == doormat_gmail::SCOPE))
+    }
 }
 
 /// Signs in to Google through the stored client `client` (or the only one)
@@ -387,21 +438,23 @@ pub fn sign_in(
     show: Box<dyn FnMut(&str) + Send>,
 ) -> CoreResult<SignedIn> {
     let chosen = choose_client(secrets, client)?;
-    let refresh_token = sign_in_with(&chosen.client, login_hint, mode, show, SIGN_IN_TIMEOUT)?;
+    let (refresh_token, scope) = sign_in_with(&chosen.client, login_hint, mode, show, SIGN_IN_TIMEOUT)?;
     Ok(SignedIn {
         refresh_token,
         client: chosen.name,
+        scope,
     })
 }
 
-/// [`sign_in`] with a given client and timeout, for tests.
+/// [`sign_in`] with a given client and timeout, for tests: the refresh
+/// token and the scopes granted.
 pub fn sign_in_with(
     client: &GoogleClient,
     login_hint: Option<&str>,
     mode: SignInMode,
     show: Box<dyn FnMut(&str) + Send>,
     timeout: Duration,
-) -> CoreResult<Secret> {
+) -> CoreResult<(Secret, Option<String>)> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -422,7 +475,7 @@ pub fn sign_in_with(
             source,
         })?;
     runtime.shutdown_background();
-    Ok(Secret::new(grant.refresh_token))
+    Ok((Secret::new(grant.refresh_token), grant.scope))
 }
 
 #[cfg(test)]
@@ -479,12 +532,17 @@ mod tests {
 
     #[test]
     fn refresh_tokens_are_stored_recognisably_with_their_client() {
-        let wrapped = wrap_refresh_token("1//tok", "mail-me");
+        let wrapped = wrap_refresh_token("1//tok", "mail-me", Some(doormat_gmail::SCOPE));
         assert!(wrapped.expose().contains(REFRESH_TYPE));
         assert_eq!(unwrap_refresh_token(&wrapped), Some(("1//tok".into(), Some("mail-me".into()))));
+        assert!(grants_imap(&wrapped));
+        let narrow = wrap_refresh_token("1//tok", "mail-me", Some(doormat_gmail::MODIFY_SCOPE));
+        assert!(!grants_imap(&narrow));
+        assert!(!grants_imap(&wrap_refresh_token("1//tok", "mail-me", None)));
         // As an earlier build wrote it.
         let old = Secret::new(r#"{"type":"google-oauth-refresh-token","refresh_token":"1//old"}"#);
         assert_eq!(unwrap_refresh_token(&old), Some(("1//old".into(), None)));
+        assert!(!grants_imap(&old), "stored before scopes were recorded: gmail.modify");
         assert_eq!(unwrap_refresh_token(&Secret::new("a password")), None);
         assert_eq!(unwrap_refresh_token(&Secret::new(r#"{"type":"other","refresh_token":"x"}"#)), None);
     }

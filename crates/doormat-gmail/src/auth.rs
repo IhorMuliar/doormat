@@ -229,12 +229,27 @@ struct Access {
 /// never starts with a token about to lapse.
 const EARLY: Duration = Duration::from_secs(60);
 
-/// The access-token cache of one account.
+/// What every user of one account's sign-in shares: the API calls on the
+/// sync thread and the IMAP push connection on the push thread. Plain and
+/// `tokio::sync` locks only, which belong to no runtime, so both threads
+/// may use them; a refresh made by one serves the other, and a refresh
+/// token Google renews reaches both at once.
+struct Cell {
+    refresh: Mutex<String>,
+    access: tokio::sync::Mutex<Option<Access>>,
+    /// The scopes the grant covers, space-separated as Google writes them:
+    /// as recorded with the stored token, then as each token response
+    /// reports them.
+    scope: Mutex<Option<String>>,
+}
+
+/// The access-token cache of one account, with the HTTP client of the
+/// runtime it is used on (a reqwest connection belongs to the runtime that
+/// made it, so each thread brings its own; see [`with_http`](Self::with_http)).
 pub(crate) struct Tokens {
     http: reqwest::Client,
     client: GoogleClient,
-    refresh: Mutex<String>,
-    access: tokio::sync::Mutex<Option<Access>>,
+    cell: Arc<Cell>,
     on_rotate: Option<RotationHook>,
 }
 
@@ -244,20 +259,44 @@ impl fmt::Debug for Tokens {
     }
 }
 
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Tokens {
-    pub(crate) fn new(http: reqwest::Client, client: GoogleClient, refresh: String, on_rotate: Option<RotationHook>) -> Self {
+    pub(crate) fn new(
+        http: reqwest::Client,
+        client: GoogleClient,
+        refresh: String,
+        scope: Option<String>,
+        on_rotate: Option<RotationHook>,
+    ) -> Self {
         Tokens {
             http,
             client,
-            refresh: Mutex::new(refresh),
-            access: tokio::sync::Mutex::new(None),
+            cell: Arc::new(Cell {
+                refresh: Mutex::new(refresh),
+                access: tokio::sync::Mutex::new(None),
+                scope: Mutex::new(scope.filter(|s| !s.trim().is_empty())),
+            }),
             on_rotate,
+        }
+    }
+
+    /// The same sign-in, its tokens shared, refreshed through `http`: for
+    /// a user on another runtime (the push thread).
+    pub(crate) fn with_http(&self, http: reqwest::Client) -> Tokens {
+        Tokens {
+            http,
+            client: self.client.clone(),
+            cell: self.cell.clone(),
+            on_rotate: self.on_rotate.clone(),
         }
     }
 
     /// Starts with a known access token (the one a sign-in just returned).
     pub(crate) fn seed(&self, token: String, expires_in: u64) {
-        if let Ok(mut slot) = self.access.try_lock() {
+        if let Ok(mut slot) = self.cell.access.try_lock() {
             *slot = Some(Access {
                 token,
                 expires: Instant::now() + Duration::from_secs(expires_in),
@@ -267,37 +306,60 @@ impl Tokens {
 
     /// The current refresh token (Google may have issued a new one).
     pub(crate) fn refresh_token(&self) -> String {
-        self.refresh.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        locked(&self.cell.refresh).clone()
+    }
+
+    /// The scopes the grant covers, as last known (`None`: not known, as
+    /// for a token stored before scopes were recorded, until its first
+    /// refresh).
+    pub(crate) fn scope(&self) -> Option<String> {
+        locked(&self.cell.scope).clone()
+    }
+
+    /// True when the grant is known to cover `scope`.
+    pub(crate) fn grants(&self, scope: &str) -> bool {
+        self.scope().is_some_and(|s| s.split_whitespace().any(|g| g == scope))
     }
 
     /// A valid access token, refreshing it first if it is missing or about
     /// to expire. One refresh at a time: concurrent callers wait for it.
     pub(crate) async fn access(&self) -> BackendResult<String> {
-        let mut slot = self.access.lock().await;
-        if let Some(a) = slot.as_ref().filter(|a| a.expires > Instant::now() + EARLY) {
-            return Ok(a.token.clone());
+        Ok(self.access_lasting(EARLY).await?.0)
+    }
+
+    /// An access token valid for at least `life` more, refreshing it first
+    /// if the one held lapses sooner, and when it lapses. For a connection
+    /// whose session ends with its token (Gmail's IMAP).
+    pub(crate) async fn access_lasting(&self, life: Duration) -> BackendResult<(String, Instant)> {
+        let mut slot = self.cell.access.lock().await;
+        if let Some(a) = slot.as_ref().filter(|a| a.expires > Instant::now() + life.max(EARLY)) {
+            return Ok((a.token.clone(), a.expires));
         }
         let refresh = self.refresh_token();
         let r = token_request(&self.http, &self.client, &[("grant_type", "refresh_token"), ("refresh_token", &refresh)])
             .await?;
         if let Some(new) = r.refresh_token.filter(|t| !t.is_empty() && *t != refresh) {
-            *self.refresh.lock().unwrap_or_else(|e| e.into_inner()) = new.clone();
+            *locked(&self.cell.refresh) = new.clone();
             if let Some(hook) = &self.on_rotate {
                 hook(&new);
             }
         }
+        if let Some(scope) = r.scope.filter(|s| !s.trim().is_empty()) {
+            *locked(&self.cell.scope) = Some(scope);
+        }
         let token = r.access_token.clone();
+        let expires = Instant::now() + Duration::from_secs(r.expires_in.unwrap_or(3600));
         *slot = Some(Access {
             token: r.access_token,
-            expires: Instant::now() + Duration::from_secs(r.expires_in.unwrap_or(3600)),
+            expires,
         });
-        Ok(token)
+        Ok((token, expires))
     }
 
     /// Forgets `stale` (the server refused it), unless another call already
     /// replaced it, so the next [`access`](Self::access) refreshes.
     pub(crate) async fn invalidate(&self, stale: &str) {
-        let mut slot = self.access.lock().await;
+        let mut slot = self.cell.access.lock().await;
         if slot.as_ref().is_some_and(|a| a.token == stale) {
             *slot = None;
         }

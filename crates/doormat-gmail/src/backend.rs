@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use doormat_model::{Action, Backend, BackendError, BackendResult, Changes, Cursor, FetchedMessage, Mailbox, RemoteId};
+use doormat_model::{
+    Action, Backend, BackendError, BackendResult, Changes, Cursor, FetchedMessage, Mailbox, PushStream, RemoteId,
+};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -12,6 +14,7 @@ use crate::client::{Api, Failure};
 use crate::convert;
 use crate::cursor::{HistoryPos, Phase, Position};
 use crate::labels;
+use crate::push::{GmailPush, ImapSettings, ImapTiming};
 use crate::quota::{DEFAULT_PER_MINUTE, cost};
 use crate::wire::{HistoryList, LabelList, Message, MessageList, PartBody, Profile};
 
@@ -42,6 +45,9 @@ pub struct GmailBuilder {
     timeout: Duration,
     backoff: Duration,
     on_rotate: Option<RotationHook>,
+    scope: Option<String>,
+    push_address: Option<String>,
+    imap_timing: Option<ImapTiming>,
 }
 
 impl std::fmt::Debug for GmailBuilder {
@@ -116,6 +122,30 @@ impl GmailBuilder {
         self
     }
 
+    /// The scopes the stored grant covers, as recorded with the refresh
+    /// token (space-separated). Until the first refresh says otherwise,
+    /// they decide whether [`Backend::push`] offers instant mail.
+    pub fn granted_scope(mut self, scope: Option<String>) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    /// The account's address, which the IMAP sign-in names: with it, and a
+    /// grant of [`crate::oauth::SCOPE`], the backend offers instant mail
+    /// (see [`crate::push`]). Without it, it offers none.
+    pub fn push_address(mut self, address: impl Into<String>) -> Self {
+        self.push_address = Some(address.into()).filter(|a: &String| !a.trim().is_empty());
+        self
+    }
+
+    /// The IMAP connection's timings (default [`ImapTiming::default`]).
+    /// For tests.
+    #[doc(hidden)]
+    pub fn imap_timing(mut self, timing: ImapTiming) -> Self {
+        self.imap_timing = Some(timing);
+        self
+    }
+
     /// Builds the backend. No network traffic happens until the first call.
     /// An API address that is not Google's, or a client whose token
     /// endpoint is not, is a [`BackendError::Config`].
@@ -132,11 +162,22 @@ impl GmailBuilder {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| BackendError::Protocol(format!("cannot build the HTTP client: {e}")))?;
-        let tokens = Tokens::new(http.clone(), self.client, self.refresh_token, self.on_rotate);
+        // Instant mail goes to Gmail's IMAP for Google's API, to a routed
+        // fake for a loopback one in tests, and nowhere else.
+        let imap = match (self.push_address, crate::push::target_for(&base)) {
+            (Some(address), Some((target, routed))) => Some(ImapSettings {
+                address,
+                target,
+                timing: self.imap_timing.or(routed).unwrap_or_default(),
+            }),
+            _ => None,
+        };
+        let tokens = Tokens::new(http.clone(), self.client, self.refresh_token, self.scope, self.on_rotate);
         if let Some((token, expires_in)) = self.access {
             tokens.seed(token, expires_in);
         }
         Ok(GmailBackend {
+            imap,
             api: Api::new(http, base, tokens, self.per_minute, self.backoff),
             page: self.page_size,
             concurrency: self.concurrency,
@@ -157,9 +198,14 @@ impl GmailBuilder {
 ///   is [`BackendError::CursorExpired`].
 /// - `fetch` reads each message in `full` format, a few at a time, within
 ///   the quota budget.
-/// - No push: Gmail's needs Cloud Pub/Sub and a relay, so the core polls.
+/// - Push: an IMAP connection in IDLE on the inbox, as a wake-up signal
+///   only (see [`crate::push`]), for an account granted
+///   [`crate::oauth::SCOPE`]; one granted only `gmail.modify` is polled.
 pub struct GmailBackend {
     api: Api,
+    /// What an instant-mail stream is made from, when the account can
+    /// have one.
+    imap: Option<ImapSettings>,
     page: usize,
     concurrency: usize,
     /// The account's address, read once per backend.
@@ -185,6 +231,9 @@ impl GmailBackend {
             timeout: Duration::from_secs(60),
             backoff: Duration::from_secs(1),
             on_rotate: None,
+            scope: None,
+            push_address: None,
+            imap_timing: None,
         }
     }
 
@@ -192,6 +241,18 @@ impl GmailBackend {
     /// one Google issued on a refresh.
     pub fn refresh_token(&self) -> String {
         self.api.tokens.refresh_token()
+    }
+
+    /// The scopes the grant covers, as last known: recorded with the token,
+    /// then as Google's token responses name them.
+    pub fn granted_scope(&self) -> Option<String> {
+        self.api.tokens.scope()
+    }
+
+    /// True when the grant covers IMAP, so [`Backend::push`] can offer
+    /// instant mail (given the account's address).
+    pub fn grants_imap(&self) -> bool {
+        self.api.tokens.grants(crate::oauth::SCOPE)
     }
 
     /// When the pause Google asked for (a 429's `Retry-After`, or a minute
@@ -639,6 +700,23 @@ impl Backend for GmailBackend {
     /// The address `users.getProfile` names.
     async fn account_address(&self) -> BackendResult<Option<String>> {
         Ok(Some(self.address().await?))
+    }
+
+    /// An IMAP IDLE stream on the inbox (see [`crate::push`]), when the
+    /// grant covers IMAP and the address is known; else `None`, and the
+    /// account is polled. Its token state is shared with this backend; it
+    /// has its own HTTP client for refreshing it on its own runtime.
+    fn push(&self) -> Option<Box<dyn PushStream>> {
+        let imap = self.imap.as_ref()?;
+        if !self.grants_imap() {
+            return None;
+        }
+        let http = doormat_net::client_builder()
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()?;
+        Some(Box::new(GmailPush::new(self.api.tokens.with_http(http), imap.clone())))
     }
 }
 

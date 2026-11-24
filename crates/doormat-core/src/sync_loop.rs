@@ -45,7 +45,12 @@
 //!   only a safety net then. A stream that drops brings the interval back
 //!   at once, so mail is never later than the timer would have had it.
 //!   [`SyncWaker::sync_now`] also makes the streams check their connections,
-//!   as a network change does.
+//!   as a network change does. A stream that ended (a refused password, no
+//!   push on the server, Gmail refusing the IMAP sign-in) is not revived by
+//!   either: the account is polled and gets a new stream later, or at once
+//!   when its sign-in changes (also when another process signed it in
+//!   again). How each account's push stands is recorded in the store for
+//!   `doormat account list`, a short write when it changes.
 //! - **New mail**: after every pass, every arrival still waiting and still
 //!   worth a notification goes to [`SyncObserver::arrived`] in one call,
 //!   newest first, again after each pass until the app acknowledges it
@@ -74,7 +79,7 @@ use std::thread::{JoinHandle, ThreadId};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::api::{AccountInfo, ErrorKind};
-use crate::push::{PushHub, PushNotice, PushNoticeKind, PushStatus};
+use crate::push::{PushHub, PushNotice, PushNoticeKind, PushStatus, gave_up_wait};
 use crate::facade::{CoreError, CoreResult};
 use crate::local::lock;
 use crate::syncer::{Cancel, Connector, Syncer};
@@ -158,10 +163,6 @@ const MIN_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_WAIT: Duration = Duration::from_secs(24 * 3600);
 const MIN_BUSY_RETRY: Duration = Duration::from_millis(50);
 const MAX_BUSY_RETRY: Duration = Duration::from_secs(60);
-
-/// How long after a stream gave up for a reason other than a refused
-/// password (no push on the server, a set-up problem) it is tried again.
-const RETRY_GAVE_UP: Duration = Duration::from_secs(30 * 60);
 
 /// After a pass leaves messages it could not fetch, a full pass follows
 /// this soon, doubling for each such pass in a row up to
@@ -570,11 +571,9 @@ fn join(parts: [&Option<String>; 5]) -> Option<String> {
 fn push_covers(push: &PushHub, accounts: &[AccountInfo]) -> bool {
     let entries = push.entries();
     !accounts.is_empty()
-        && accounts.iter().all(|a| {
-            entries
-                .iter()
-                .any(|(id, _, status)| *id == a.id && *status == PushStatus::Connected)
-        })
+        && accounts
+            .iter()
+            .all(|a| entries.iter().any(|e| e.id == a.id && e.status == PushStatus::Connected))
 }
 
 /// Gives every account that should have a push stream one, and ends the
@@ -583,27 +582,78 @@ fn push_covers(push: &PushHub, accounts: &[AccountInfo]) -> bool {
 /// after its next good pass. A stream that gave up on a refused password
 /// is replaced only after a pass of that account succeeded (`ok`), so a
 /// wrong password is never retried by push; one that gave up for another
-/// reason, after [`RETRY_GAVE_UP`].
+/// reason (no push on the server, Gmail refusing the IMAP sign-in), after
+/// [`gave_up_wait`]: 30 minutes, doubling while it keeps happening. An
+/// account whose address, server or sign-in changed gets a new stream at
+/// once.
 fn refresh_push<C: Connector>(push: &mut PushHub, syncer: &mut Syncer<C>, accounts: &[AccountInfo], ok: &[i64]) {
     let entries = push.entries();
-    for (id, _, _) in &entries {
-        if !accounts.iter().any(|a| a.id == *id) {
-            push.unwatch(*id);
+    for e in &entries {
+        if !accounts.iter().any(|a| a.id == e.id) {
+            push.unwatch(e.id);
         }
     }
     for a in accounts {
-        let identity = (a.address.clone(), a.server_url.clone());
-        let want = match entries.iter().find(|(id, _, _)| *id == a.id) {
+        let identity = (a.address.clone(), a.server_url.clone(), syncer.sign_in_mark(a.id));
+        let want = match entries.iter().find(|e| e.id == a.id) {
             None => true,
-            Some((_, made_for, _)) if *made_for != identity => true,
-            Some((_, _, PushStatus::GaveUp { auth: true, .. })) => ok.contains(&a.id),
-            Some((_, _, PushStatus::GaveUp { auth: false, at })) => at.elapsed() >= RETRY_GAVE_UP,
-            Some(_) => false,
+            Some(e) if e.made_for != identity => true,
+            Some(e) => match e.status {
+                PushStatus::GaveUp { auth: true, .. } => ok.contains(&a.id),
+                PushStatus::GaveUp { auth: false, at } => at.elapsed() >= gave_up_wait(e.ends),
+                _ => false,
+            },
         };
         if want && let Some(stream) = syncer.push_stream(a.id) {
             push.watch(a.id, identity, stream);
         }
     }
+}
+
+/// The account setting a running loop records its push state in.
+pub(crate) const PUSH_SETTING: &str = "push";
+
+/// Records, for other processes (`doormat account list`), how each
+/// account's push stands, where that changed since the last record: one
+/// short write per change, none for a reported change of mail.
+fn record_push<C: Connector>(
+    syncer: &mut Syncer<C>,
+    push: &PushHub,
+    accounts: &[AccountInfo],
+    enabled: bool,
+    reasons: &BTreeMap<i64, String>,
+    recorded: &mut BTreeMap<i64, String>,
+) {
+    let entries = push.entries();
+    let started = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    for a in accounts {
+        let reason = reasons.get(&a.id).cloned().unwrap_or_default();
+        let (state, detail) = match entries.iter().find(|e| e.id == a.id) {
+            None if !enabled => ("off", "push is turned off in this sync loop".to_owned()),
+            None => ("none", "no push connection: the account cannot push, or its last pass failed".to_owned()),
+            Some(e) => match e.status {
+                PushStatus::Connected => ("connected", String::new()),
+                PushStatus::Connecting => ("connecting", reason),
+                PushStatus::Waiting => ("waiting", reason),
+                PushStatus::GaveUp { .. } => ("gave-up", reason),
+            },
+        };
+        let key = format!("{state}\n{detail}");
+        if recorded.get(&a.id) == Some(&key) {
+            continue;
+        }
+        let value = serde_json::json!({
+            "pid": std::process::id(), "state": state, "detail": detail, "since": started,
+        })
+        .to_string();
+        match syncer.record_push(a.id, &value) {
+            Ok(()) => {
+                recorded.insert(a.id, key);
+            }
+            Err(e) => log(&format!("recording the push state: {e}")),
+        }
+    }
+    recorded.retain(|id, _| accounts.iter().any(|a| a.id == *id));
 }
 
 /// Asks for a flush when actions are queued: a pass that failed before it
@@ -640,6 +690,10 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
     // when the last one was.
     let mut refused_actions: Option<(u64, Instant)> = None;
     let mut accounts: Vec<AccountInfo> = Vec::new();
+    // The last reason each account's stream gave for not being open, and
+    // the push state last recorded for each.
+    let mut push_reasons: BTreeMap<i64, String> = BTreeMap::new();
+    let mut push_recorded: BTreeMap<i64, String> = BTreeMap::new();
     // Push news arrives on the push thread; it only sets flags here, and
     // the loop relays it on its own thread.
     let theirs = shared.clone();
@@ -667,7 +721,17 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
         if let Job::Relay { notices, kick } = &job {
             for n in notices {
                 report.push(n);
+                match &n.kind {
+                    PushNoticeKind::Connected => {
+                        push_reasons.remove(&n.account_id);
+                    }
+                    PushNoticeKind::Lost { reason, .. } | PushNoticeKind::GaveUp { reason, .. } => {
+                        push_reasons.insert(n.account_id, reason.clone());
+                    }
+                    _ => {}
+                }
             }
+            record_push(&mut syncer, &push, &accounts, options.push, &push_reasons, &mut push_recorded);
             if *kick {
                 push.kick();
             }
@@ -865,6 +929,7 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
             if options.push {
                 refresh_push(&mut push, &mut syncer, &accounts, &ok);
             }
+            record_push(&mut syncer, &push, &accounts, options.push, &push_reasons, &mut push_recorded);
             // Errors of accounts that are gone go with them.
             account_errors.retain(|id, _| accounts.iter().any(|a| a.id == *id));
         }

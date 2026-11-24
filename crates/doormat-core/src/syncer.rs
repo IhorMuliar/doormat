@@ -21,7 +21,8 @@ use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 
 use crate::api::{
-    AccountInfo, AccountSetup, Arrival, ErrorKind, MessageSummary, OutcomeError, SyncOutcome, VerifyOutcome,
+    AccountInfo, AccountSetup, Arrival, ErrorKind, InstantMail, MessageSummary, OutcomeError, SyncOutcome,
+    VerifyOutcome,
 };
 use crate::engine::{AccountSync, PassReport, SyncError, SyncOptions};
 use crate::facade::{CoreError, CoreResult, SecretSource};
@@ -196,7 +197,8 @@ impl Backend for AnyBackend {
     fn push(&self) -> Option<Box<dyn PushStream>> {
         match self {
             AnyBackend::Jmap(b) => b.push(),
-            // Gmail's push needs Cloud Pub/Sub and a relay: polled for now.
+            // IMAP IDLE on the inbox as a wake-up signal, for an account
+            // granted the IMAP scope; others are polled.
             AnyBackend::Gmail(b, _) => b.push(),
         }
     }
@@ -222,7 +224,7 @@ impl Connector for MailConnector {
             AccountKind::Gmail => {
                 // The token and the client that issued it; a disagreement
                 // with the account's recorded client is a sign-in to redo.
-                let crate::google::Pairing { token, client: chosen } =
+                let crate::google::Pairing { token, client: chosen, scope } =
                     crate::google::pairing(secrets.as_ref(), target.address, secret, target.oauth_client)?;
                 // Google's own API, whatever the account row says; the
                 // backend refuses any address that is not Google's (a
@@ -231,13 +233,19 @@ impl Connector for MailConnector {
                     None | Some("") => doormat_gmail::API_BASE,
                     Some(url) => url,
                 };
-                let mut builder = GmailBackend::builder(chosen.client, token).api_base(base).page_size(GMAIL_PAGE);
+                let mut builder = GmailBackend::builder(chosen.client, token)
+                    .api_base(base)
+                    .page_size(GMAIL_PAGE)
+                    .granted_scope(scope.clone());
                 if !target.address.is_empty() && !target.checking {
+                    // Instant mail signs in to IMAP as the account's address.
                     builder = builder
+                        .push_address(target.address)
                         .on_new_refresh_token(crate::google::rotation_hook(
                             secrets.clone(),
                             target.address.to_owned(),
                             chosen.name.clone(),
+                            scope,
                         ));
                 }
                 let name = chosen.name;
@@ -262,7 +270,11 @@ impl Connector for MailConnector {
 
     fn current_secret(&self, backend: &AnyBackend) -> Option<Secret> {
         match backend {
-            AnyBackend::Gmail(b, client) => Some(crate::google::wrap_refresh_token(&b.refresh_token(), client)),
+            AnyBackend::Gmail(b, client) => Some(crate::google::wrap_refresh_token(
+                &b.refresh_token(),
+                client,
+                b.granted_scope().as_deref(),
+            )),
             AnyBackend::Jmap(_) => None,
         }
     }
@@ -373,8 +385,13 @@ struct CachedBackend<B> {
     address: String,
     server_url: Option<String>,
     oauth_client: Option<String>,
+    /// The sign-in mark it was made under (see [`Syncer::sign_in_mark`]).
+    sign_in: Option<String>,
     backend: B,
 }
+
+/// The account setting that marks which sign-in an account's secret holds.
+const SIGN_IN_SETTING: &str = "sign-in";
 
 /// A boxed engine step borrowing the engine for `'s`.
 type StepFuture<'s, R> = Pin<Box<dyn Future<Output = Result<R, SyncError>> + 's>>;
@@ -661,7 +678,9 @@ impl<C: Connector> Syncer<C> {
         };
         let stored = match (&secret, &client) {
             (SecretSource::New(s), None) => s.clone(),
-            (SecretSource::New(token), Some(client)) => crate::google::wrap_refresh_token(token.expose(), client),
+            // The scopes are learnt from the check's refresh below, and
+            // stored with the token then (`current_secret`).
+            (SecretSource::New(token), Some(client)) => crate::google::wrap_refresh_token(token.expose(), client, None),
             (SecretSource::Existing, _) if address.is_empty() => {
                 return Err(CoreError::Invalid("an existing sign-in needs the account's address".into()));
             }
@@ -714,6 +733,7 @@ impl<C: Connector> Syncer<C> {
                     address,
                     server_url: Some(server_url),
                     oauth_client: client,
+                    sign_in: None,
                     backend,
                 },
             );
@@ -749,7 +769,7 @@ impl<C: Connector> Syncer<C> {
         }
         let wanted = client.map(str::to_owned).or_else(|| account.oauth_client.clone());
         let client = crate::google::choose_client(self.secrets.as_ref(), wanted.as_deref())?.name;
-        let stored = crate::google::wrap_refresh_token(refresh_token.expose(), &client);
+        let stored = crate::google::wrap_refresh_token(refresh_token.expose(), &client, None);
         let target = AccountTarget {
             kind: account.kind,
             address: &account.address,
@@ -773,6 +793,9 @@ impl<C: Connector> Syncer<C> {
         let new_token = crate::google::unwrap_refresh_token(&newest)
             .map(|(t, _)| t)
             .unwrap_or_else(|| refresh_token.expose().to_owned());
+        // What the check's refresh said the new grant covers.
+        let scope = crate::google::stored_scope(&newest);
+        let scope = scope.as_deref();
         // The pairing the account signs in with now, if it has a working one.
         let old = match self.secrets.get(&account.address)? {
             Some(item) => {
@@ -783,20 +806,25 @@ impl<C: Connector> Syncer<C> {
         let moving = account.oauth_client.as_deref().is_some_and(|c| c != client);
         match old.filter(|o| moving && o.client.name != client) {
             Some(o) => {
-                let between = crate::google::wrap_moving_refresh_token(&new_token, &client, (&o.token, &o.client.name));
+                let between =
+                    crate::google::wrap_moving_refresh_token(&new_token, &client, scope, (&o.token, &o.client.name));
                 self.secrets.set(&account.address, &between)?;
                 self.store()?.set_oauth_client(account.id, Some(&client))?;
                 self.secrets
-                    .set(&account.address, &crate::google::wrap_refresh_token(&new_token, &client))?;
+                    .set(&account.address, &crate::google::wrap_refresh_token(&new_token, &client, scope))?;
             }
             None => {
                 self.secrets
-                    .set(&account.address, &crate::google::wrap_refresh_token(&new_token, &client))?;
+                    .set(&account.address, &crate::google::wrap_refresh_token(&new_token, &client, scope))?;
                 if account.oauth_client.as_deref() != Some(client.as_str()) {
                     self.store()?.set_oauth_client(account.id, Some(&client))?;
                 }
             }
         }
+        // A sync loop in another process (the app, while the CLI signs in)
+        // sees the mark change and makes its backend, and its push stream,
+        // anew from the new sign-in: instant mail starts without a restart.
+        self.bump_sign_in_mark(account.id)?;
         // The backend made for the check stores no renewed token; the next
         // pass makes one from the Keychain that does.
         self.backends.remove(&account.id);
@@ -964,6 +992,54 @@ impl<C: Connector> Syncer<C> {
         Ok(out)
     }
 
+    /// Which sign-in the account's stored secret holds: a value that
+    /// changes whenever [`sign_in_again`](Syncer::sign_in_again) replaces
+    /// it, in whichever process. `None` until the first re-sign-in. A
+    /// backend, or a push stream, made under another mark is made anew.
+    pub fn sign_in_mark(&mut self, id: i64) -> Option<String> {
+        self.store().ok()?.account_setting(AccountId(id), SIGN_IN_SETTING).ok().flatten()
+    }
+
+    fn bump_sign_in_mark(&mut self, id: AccountId) -> CoreResult<()> {
+        let store = self.store()?;
+        let n: u64 = store
+            .account_setting(id, SIGN_IN_SETTING)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        store.set_account_setting(id, SIGN_IN_SETTING, Some(&(n + 1).to_string()))?;
+        Ok(())
+    }
+
+    /// Records how the account's push stands, for other processes to read
+    /// ([`instant_mail`](Syncer::instant_mail)): a JSON value the sync loop
+    /// writes when it changes. One short write.
+    pub(crate) fn record_push(&mut self, id: i64, value: &str) -> CoreResult<()> {
+        self.store()?
+            .set_account_setting(AccountId(id), crate::sync_loop::PUSH_SETTING, Some(value))?;
+        Ok(())
+    }
+
+    /// Whether each account has instant mail now, and if not, why: from
+    /// what a running sync loop (the app, or `doormat watch`) recorded,
+    /// and, for a Gmail account, whether its stored sign-in was granted
+    /// the IMAP scope. Reads the Keychain for Gmail accounts; no network.
+    pub fn instant_mail(&mut self) -> CoreResult<Vec<(i64, InstantMail)>> {
+        let accounts = self.store()?.accounts()?;
+        let mut out = Vec::with_capacity(accounts.len());
+        for a in accounts {
+            if a.kind == AccountKind::Gmail {
+                let granted = self.secrets.get(&a.address)?.is_some_and(|item| crate::google::grants_imap(&item));
+                if !granted {
+                    out.push((a.id.0, InstantMail::NeedsSignIn));
+                    continue;
+                }
+            }
+            let record = self.store()?.account_setting(a.id, crate::sync_loop::PUSH_SETTING)?;
+            out.push((a.id.0, InstantMail::from_record(record.as_deref())));
+        }
+        Ok(out)
+    }
+
     /// A push stream for the account, from the backend its last pass used,
     /// or `None`: the account is gone, its last pass failed (so its
     /// credentials are in doubt), or its backend cannot push. No network.
@@ -1092,14 +1168,13 @@ impl<C: Connector> Syncer<C> {
             backends.remove(&id);
             return Err(CoreError::UnknownAccount(id.0));
         };
-        if backends
-            .get(&id)
-            .is_some_and(|c| {
-                c.address != account.address
-                    || c.server_url != account.server_url
-                    || c.oauth_client != account.oauth_client
-            })
-        {
+        let sign_in = store.account_setting(id, SIGN_IN_SETTING)?;
+        if backends.get(&id).is_some_and(|c| {
+            c.address != account.address
+                || c.server_url != account.server_url
+                || c.oauth_client != account.oauth_client
+                || c.sign_in != sign_in
+        }) {
             backends.remove(&id);
         }
         // The provider asked for a pause: nothing goes out before its end,
@@ -1138,6 +1213,7 @@ impl<C: Connector> Syncer<C> {
                         address: account.address.clone(),
                         server_url: account.server_url.clone(),
                         oauth_client,
+                        sign_in,
                         backend,
                     })
                 }

@@ -18,6 +18,9 @@
 //!   once (a proxy that ends the response) never spins. A refused
 //!   password, a set-up problem or a server without push ends the stream:
 //!   retrying a refused password would count towards the server's ban.
+//!   The loop gives an account whose stream ended a new one later (see
+//!   [`gave_up_wait`]): never in a loop, and at once when its sign-in
+//!   changed.
 //! - **Network changes** (and an explicit [`PushHub::kick`], which the
 //!   app's `syncNow` makes): a stream waiting to retry tries at once with
 //!   its backoff reset, and an open connection older than 3 s is reopened,
@@ -32,7 +35,8 @@
 //!   ends it at once; the runtime is shut down without waiting for blocking
 //!   tasks (a DNS lookup).
 //! - **Idle**: between events the thread sleeps in the kernel. A healthy
-//!   stream wakes it once per server keep-alive (every 60 s).
+//!   stream wakes it once per server keep-alive (JMAP: every 60 s) or per
+//!   IDLE renewal (Gmail's IMAP: every 8 minutes).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -57,6 +61,19 @@ const HEALTHY: Duration = Duration::from_secs(60);
 /// A connection younger than this is not reopened on a network change: a
 /// burst of notifications must not reconnect again and again.
 const FRESH: Duration = Duration::from_secs(3);
+
+/// After a stream ended for a reason other than a refused password (the
+/// server offers no push, Gmail refused the IMAP sign-in or has IMAP
+/// turned off), the first new attempt comes this much later...
+pub(crate) const RETRY_GAVE_UP: Duration = Duration::from_secs(30 * 60);
+/// ...doubling for each such end in a row, up to this.
+pub(crate) const RETRY_GAVE_UP_MAX: Duration = Duration::from_secs(8 * 3600);
+
+/// How long after the `ends`-th end in a row (without connecting between)
+/// a new stream is tried: 30 min, 1 h, 2 h, ... at most 8 h.
+pub(crate) fn gave_up_wait(ends: u32) -> Duration {
+    RETRY_GAVE_UP.saturating_mul(1 << ends.saturating_sub(1).min(8)).min(RETRY_GAVE_UP_MAX)
+}
 
 /// The system notification posted whenever the network configuration
 /// changes (`kNotifySCNetworkChange` in `<notify_keys.h>`).
@@ -84,10 +101,12 @@ pub enum PushNoticeKind {
     /// The connection was lost or could not be made; the next attempt is
     /// after `retry_in` (sooner if the network changes).
     Lost { reason: String, retry_in: Duration },
-    /// The stream ended for good: a refused password, a set-up problem or
-    /// a server without push. The account relies on the timer until a
-    /// pass gives it a new stream.
-    GaveUp { reason: String },
+    /// The stream ended: a refused password, a set-up problem, a server
+    /// without push, or a sign-in the push server refused. The account is
+    /// polled on the timer until a pass gives it a new stream: after
+    /// `retry_in`, or, with `None` (a refused password), after a pass of
+    /// the account succeeds. A new sign-in gives it one at once.
+    GaveUp { reason: String, retry_in: Option<Duration> },
     /// A sync was asked for: every stream checks its connection now.
     /// Account 0.
     Kicked,
@@ -114,11 +133,28 @@ pub enum PushStatus {
 /// The hub's callback into the loop. Called on the push thread.
 pub(crate) type News = Arc<dyn Fn(PushNotice) + Send + Sync>;
 
-/// One account given to the hub: what its stream was made for (address
-/// and server), so a changed account gets a new one, and how it is doing.
+/// What an account's stream was made for: its address, its server, and
+/// which sign-in its secret held (see `Syncer::sign_in_mark`). An account
+/// whose row or sign-in changed gets a new stream.
+pub(crate) type MadeFor = (String, Option<String>, Option<String>);
+
+/// One account given to the hub: what its stream was made for, how it is
+/// doing, and how many times in a row its streams ended without ever
+/// connecting.
 struct Entry {
-    identity: (String, Option<String>),
+    identity: MadeFor,
     status: PushStatus,
+    ends: u32,
+}
+
+/// One account's entry, as the loop sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EntryView {
+    pub id: i64,
+    pub made_for: MadeFor,
+    pub status: PushStatus,
+    /// Ends in a row without connecting (see [`gave_up_wait`]).
+    pub ends: u32,
 }
 
 #[derive(Default)]
@@ -139,7 +175,18 @@ impl HubShared {
     fn set_status(&self, id: i64, status: PushStatus) {
         if let Some(e) = lock(&self.state).entries.get_mut(&id) {
             e.status = status;
+            match status {
+                PushStatus::Connected => e.ends = 0,
+                PushStatus::GaveUp { .. } => e.ends += 1,
+                _ => {}
+            }
         }
+    }
+
+    /// The wait before a new stream after this one ends now.
+    fn retry_after_end(&self, id: i64) -> Duration {
+        let ends = lock(&self.state).entries.get(&id).map_or(0, |e| e.ends);
+        gave_up_wait(ends + 1)
     }
 }
 
@@ -187,17 +234,25 @@ impl PushHub {
         self.thread.is_some()
     }
 
-    /// Keeps `stream` open for `account`, replacing a stream it had.
-    pub(crate) fn watch(&mut self, account: i64, identity: (String, Option<String>), stream: Box<dyn PushStream>) {
+    /// Keeps `stream` open for `account`, replacing a stream it had. The
+    /// count of ends in a row carries over from that stream, unless the
+    /// account changed (a new sign-in starts again).
+    pub(crate) fn watch(&mut self, account: i64, identity: MadeFor, stream: Box<dyn PushStream>) {
         if !self.start() {
             return;
         }
         let mut st = lock(&self.shared.state);
+        let ends = st
+            .entries
+            .get(&account)
+            .filter(|e| e.identity == identity)
+            .map_or(0, |e| e.ends);
         st.entries.insert(
             account,
             Entry {
                 identity,
                 status: PushStatus::Connecting,
+                ends,
             },
         );
         st.incoming.push((account, stream));
@@ -225,11 +280,16 @@ impl PushHub {
 
     /// The accounts given to the hub, with what their stream was made for
     /// and how it is doing.
-    pub(crate) fn entries(&self) -> Vec<(i64, (String, Option<String>), PushStatus)> {
+    pub(crate) fn entries(&self) -> Vec<EntryView> {
         lock(&self.shared.state)
             .entries
             .iter()
-            .map(|(id, e)| (*id, e.identity.clone(), e.status))
+            .map(|(id, e)| EntryView {
+                id: *id,
+                made_for: e.identity.clone(),
+                status: e.status,
+                ends: e.ends,
+            })
             .collect()
     }
 
@@ -350,14 +410,13 @@ async fn keep(id: i64, mut stream: Box<dyn PushStream>, control: Arc<Control>, s
                     backoff.reset();
                 }
                 if permanent(&e) {
-                    shared.set_status(
-                        id,
-                        PushStatus::GaveUp {
-                            auth: matches!(e, BackendError::Auth(_)),
-                            at: Instant::now(),
-                        },
-                    );
-                    tell(PushNoticeKind::GaveUp { reason: e.to_string() });
+                    let auth = matches!(e, BackendError::Auth(_));
+                    let retry_in = (!auth).then(|| shared.retry_after_end(id));
+                    shared.set_status(id, PushStatus::GaveUp { auth, at: Instant::now() });
+                    tell(PushNoticeKind::GaveUp {
+                        reason: e.to_string(),
+                        retry_in,
+                    });
                     return;
                 }
                 let wait = backoff.next();
@@ -445,6 +504,14 @@ pub(crate) async fn race<A: Future, B: Future>(a: A, b: B) -> Either<A::Output, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ended_stream_is_retried_ever_later_up_to_eight_hours() {
+        let mins: Vec<u64> = (1..=7).map(|n| gave_up_wait(n).as_secs() / 60).collect();
+        assert_eq!(mins, [30, 60, 120, 240, 480, 480, 480]);
+        assert_eq!(gave_up_wait(0), RETRY_GAVE_UP);
+        assert_eq!(gave_up_wait(u32::MAX), RETRY_GAVE_UP_MAX);
+    }
 
     #[test]
     fn backoff_doubles_with_jitter_up_to_the_cap_and_resets() {

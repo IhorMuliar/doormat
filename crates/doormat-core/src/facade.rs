@@ -139,6 +139,12 @@ impl Doormat {
         lock(&self.sync).sign_in_again(id, refresh_token, client)
     }
 
+    /// Whether each account has instant mail now (see
+    /// [`Syncer::instant_mail`]).
+    pub fn instant_mail(&self) -> CoreResult<Vec<(i64, crate::InstantMail)>> {
+        lock(&self.sync).instant_mail()
+    }
+
     /// The stored Google clients and the accounts using each (see
     /// [`Syncer::google_clients`]).
     pub fn google_clients(&self) -> CoreResult<Vec<(crate::google::NamedClient, Vec<String>)>> {

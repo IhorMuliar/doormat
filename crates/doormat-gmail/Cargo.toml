@@ -32,6 +32,14 @@ url = "2.5.9"
 # them, Gmail does not. Firefox's decoder; it brings three small crates
 # (core_detect, scopeguard, and the multiversion_no_op proc macro).
 encoding_rs = "0.8.44"
+# Already in the tree (reqwest -> hyper-rustls), same versions and
+# features: TLS for the instant-mail IMAP connection to imap.gmail.com,
+# with the system's certificate verification. No new crate is compiled.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false }
+rustls-platform-verifier = "0.7.1"
+# Already in the tree (hyper-util, tokio): TCP keep-alive on that socket.
+socket2 = "0.6.5"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "io-util", "time", "test-util"] }

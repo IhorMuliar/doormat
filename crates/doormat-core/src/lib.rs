@@ -40,7 +40,7 @@ mod sync_loop;
 mod syncer;
 
 pub use api::{
-    AccountInfo, AccountSetup, Arrival, CatchUpList, ErrorKind, FileHit, FileView, LinkView, Location, MailList, MessageSummary,
+    AccountInfo, AccountSetup, Arrival, CatchUpList, ErrorKind, FileHit, InstantMail, FileView, LinkView, Location, MailList, MessageSummary,
     MessageView, OutcomeError, PagePosition, Person, SyncOutcome, UserAction, VerifyOutcome,
 };
 pub use doormat_model::AccountKind;

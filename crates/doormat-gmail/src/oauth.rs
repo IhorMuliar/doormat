@@ -1,9 +1,12 @@
 //! Signing in to Google as an installed app
 //! (<https://developers.google.com/identity/protocols/oauth2/native-app>):
 //! the authorization code flow with PKCE (S256) and a loopback redirect
-//! (`http://127.0.0.1:<port>`), asking for `gmail.modify` with offline
-//! access and a forced consent screen, so a refresh token always comes
-//! back.
+//! (`http://127.0.0.1:<port>`), asking for `https://mail.google.com/` with
+//! offline access and a forced consent screen, so a refresh token always
+//! comes back. That scope is the one Gmail's IMAP accepts for XOAUTH2, and
+//! the instant-mail connection ([`crate::push`]) needs it; it covers every
+//! API call the backend makes as well. A grant of the narrower
+//! `gmail.modify`, which earlier builds asked for, still syncs, by polling.
 //!
 //! Three ways to get the code back, for three situations:
 //!
@@ -38,8 +41,16 @@ use tokio::net::TcpListener;
 
 use crate::auth::{GoogleClient, token_request};
 
-/// Read, change and label mail; no permanent deletion, no settings.
-pub const SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
+/// What a sign-in asks for: full mail access, the only scope Gmail's IMAP
+/// accepts for XOAUTH2 (<https://developers.google.com/workspace/gmail/imap/xoauth2-protocol>,
+/// "OAuth 2.0 scopes"), which the IDLE connection that wakes the sync
+/// needs. A superset of [`MODIFY_SCOPE`] for every Gmail API call.
+pub const SCOPE: &str = "https://mail.google.com/";
+
+/// Read, change and label mail; what earlier builds asked for. Enough for
+/// every API call the backend makes, not for IMAP: an account granted
+/// only this is polled.
+pub const MODIFY_SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify";
 
 /// Opens an address in a browser (`/usr/bin/open` in the CLI; injected in
 /// tests).
@@ -81,12 +92,17 @@ pub struct Grant {
     pub access_token: String,
     /// Seconds the access token stays valid.
     pub expires_in: u64,
+    /// The scopes Google granted, space-separated, as its token response
+    /// names them (`None` when it named none). Stored with the refresh
+    /// token: it decides whether instant mail is possible.
+    pub scope: Option<String>,
 }
 
 impl std::fmt::Debug for Grant {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Grant")
             .field("expires_in", &self.expires_in)
+            .field("scope", &self.scope)
             .finish_non_exhaustive()
     }
 }
@@ -364,7 +380,7 @@ pub async fn sign_in(http: &reqwest::Client, client: &GoogleClient, options: Sig
         ],
     )
     .await?;
-    let granted = |scope: &String| scope.split_whitespace().any(|s| s == SCOPE || s == "https://mail.google.com/");
+    let granted = |scope: &String| scope.split_whitespace().any(|s| s == SCOPE || s == MODIFY_SCOPE);
     if tokens.scope.as_ref().is_some_and(|s| !granted(s)) {
         return Err(BackendError::Auth(
             "the Gmail permission was not granted; sign in again and tick it".into(),
@@ -378,6 +394,7 @@ pub async fn sign_in(http: &reqwest::Client, client: &GoogleClient, options: Sig
         refresh_token,
         access_token: tokens.access_token,
         expires_in: tokens.expires_in.unwrap_or(3600),
+        scope: tokens.scope.filter(|s| !s.trim().is_empty()),
     })
 }
 

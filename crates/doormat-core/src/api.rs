@@ -28,6 +28,69 @@ pub struct AccountInfo {
     pub oauth_client: Option<String>,
 }
 
+/// Whether an account has instant mail: a push connection that wakes its
+/// sync the moment mail arrives, held by a running sync loop (the app, or
+/// `doormat watch`). Without it the account is polled on the loop's timer,
+/// which is not an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstantMail {
+    /// A running loop has the account's push connection open, since then.
+    Connected { since: std::time::SystemTime },
+    /// A running loop is opening the connection, or waiting to try again;
+    /// why it is not open (empty while a first attempt is under way).
+    Reconnecting { reason: String },
+    /// No push connection for now: the account is polled. Why.
+    Polling { reason: String },
+    /// A Gmail account whose stored sign-in lacks the scope Gmail's IMAP
+    /// needs (signed in before instant mail existed): polled until
+    /// `doormat account reauth <id>`.
+    NeedsSignIn,
+    /// No sync loop is running on this database (the app is closed).
+    NotRunning,
+}
+
+impl InstantMail {
+    /// Reads what a sync loop recorded for the account (see
+    /// `sync_loop::record_push`): its process, its state and why.
+    pub(crate) fn from_record(record: Option<&str>) -> InstantMail {
+        let Some(v) = record.and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok()) else {
+            return InstantMail::NotRunning;
+        };
+        let pid = v["pid"].as_u64().and_then(|p| u32::try_from(p).ok());
+        if !pid.is_some_and(process_alive) {
+            return InstantMail::NotRunning;
+        }
+        let reason = v["detail"].as_str().unwrap_or_default().to_owned();
+        let since = std::time::UNIX_EPOCH + std::time::Duration::from_secs(v["since"].as_u64().unwrap_or(0));
+        match v["state"].as_str().unwrap_or_default() {
+            "connected" => InstantMail::Connected { since },
+            "connecting" | "waiting" => InstantMail::Reconnecting { reason },
+            _ => InstantMail::Polling { reason },
+        }
+    }
+}
+
+/// True when a process with this id is running (it may belong to another
+/// user: then it is running too).
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    // SAFETY: signal 0 sends nothing; it only checks that the process exists.
+    if unsafe { kill(pid, 0) } == 0 {
+        return true;
+    }
+    // EPERM: it exists, and is someone else's.
+    std::io::Error::last_os_error().raw_os_error() == Some(1)
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    true
+}
+
 /// What to set up a new account with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountSetup {

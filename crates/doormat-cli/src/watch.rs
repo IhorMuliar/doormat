@@ -5,6 +5,10 @@
 //! app: the app is shown the same mail when it next syncs. It is how push
 //! is checked against a real server: the same loop, streams and rules the
 //! app runs, with the app's observer replaced by lines on standard output.
+//! Each push line names the transport: the JMAP EventSource stream, or the
+//! IMAP IDLE connection that wakes a Gmail account. It starts with each
+//! account's instant-mail state, so a Gmail account that needs a new
+//! sign-in for it says so.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -13,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use doormat_core::{
-    Arrival, Local, LoopOptions, PushNotice, PushNoticeKind, SecretStore, SyncLoop, SyncObserver, SyncOptions,
-    SyncState, Syncer,
+    AccountKind, Arrival, InstantMail, Local, LoopOptions, PushNotice, PushNoticeKind, SecretStore, SyncLoop,
+    SyncObserver, SyncOptions, SyncState, Syncer,
 };
 
 use crate::{Res, out};
@@ -30,6 +34,7 @@ fn stamp(t: SystemTime) -> String {
 /// Prints each callback as one line.
 struct Printer {
     addresses: HashMap<i64, String>,
+    kinds: HashMap<i64, AccountKind>,
     /// Whether the last state printed was busy, so each pass prints once
     /// as it starts and once as it ends.
     busy: Mutex<bool>,
@@ -50,6 +55,15 @@ impl Printer {
             return "every account";
         }
         self.addresses.get(&id).map_or("?", String::as_str)
+    }
+
+    /// What carries the account's push events.
+    fn transport(&self, id: i64) -> &'static str {
+        match self.kinds.get(&id) {
+            Some(AccountKind::Gmail) => " (IMAP IDLE)",
+            Some(AccountKind::Jmap) => " (EventSource)",
+            _ => "",
+        }
     }
 }
 
@@ -100,14 +114,21 @@ impl SyncObserver for Printer {
     }
 
     fn push(&self, notice: &PushNotice) {
-        let who = self.account(notice.account_id);
+        let who = format!("{}{}", self.account(notice.account_id), self.transport(notice.account_id));
         let what = match &notice.kind {
             PushNoticeKind::Connected => "connected".to_owned(),
             PushNoticeKind::Changed => "change on the server".to_owned(),
             PushNoticeKind::Lost { reason, retry_in } => {
-                format!("lost: {}; retrying in {:.1} s", out::line(reason), retry_in.as_secs_f64())
+                format!("reconnecting in {:.1} s: {}", retry_in.as_secs_f64(), out::line(reason))
             }
-            PushNoticeKind::GaveUp { reason } => format!("gave up: {}", out::line(reason)),
+            PushNoticeKind::GaveUp { reason, retry_in } => format!(
+                "gave up: {}; polling, next try {}",
+                out::line(reason),
+                match retry_in {
+                    Some(d) => format!("in {} min", d.as_secs().div_ceil(60)),
+                    None => "after the account syncs again".to_owned(),
+                }
+            ),
             PushNoticeKind::Kicked => "sync asked for: checking connections".to_owned(),
             PushNoticeKind::NetworkChanged => "network changed: checking connections".to_owned(),
         };
@@ -124,13 +145,26 @@ pub fn watch(
     run_for: Option<Duration>,
 ) -> Res {
     let local = Local::open(db)?;
-    let addresses = local.account_addresses()?.into_iter().collect();
+    let accounts = local.accounts()?;
     let printer = Arc::new(Printer {
-        addresses,
+        addresses: accounts.iter().map(|a| (a.id, a.address.clone())).collect(),
+        kinds: accounts.iter().map(|a| (a.id, a.kind)).collect(),
         busy: Mutex::new(false),
         shown: Mutex::default(),
     });
-    let syncer = Syncer::new(&local, secrets, SyncOptions::default());
+    let mut syncer = Syncer::new(&local, secrets, SyncOptions::default());
+    for (id, state) in syncer.instant_mail()? {
+        if state == InstantMail::NeedsSignIn {
+            printer.say(
+                SystemTime::now(),
+                "push",
+                &format!(
+                    "{}: polled; its sign-in predates instant mail: run `doormat account reauth {id}` to enable it",
+                    printer.account(id)
+                ),
+            );
+        }
+    }
     let options = LoopOptions {
         interval,
         push,

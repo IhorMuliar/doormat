@@ -252,8 +252,8 @@ pub enum PushEvent {
 pub type PushFuture<'a> = Pin<Box<dyn Future<Output = BackendResult<PushEvent>> + Send + 'a>>;
 
 /// One account's long-lived connection to its server's change
-/// notifications (JMAP EventSource today; the Gmail and Graph backends get
-/// theirs through a relay later).
+/// notifications: JMAP EventSource, or for Gmail an IMAP connection in
+/// IDLE on the inbox, used only as a wake-up signal.
 ///
 /// It is made without network traffic and connects on the first
 /// [`next`](PushStream::next). The owner of the stream decides when to
