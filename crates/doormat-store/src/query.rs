@@ -1162,7 +1162,92 @@ impl Store {
         out.truncate(limit);
         Ok(out)
     }
+
+    /// [`Store::search_senders`] for Files mode: the `n` senders of the
+    /// most files matching `query` under `options` (its `sender`
+    /// ignored; an empty query counts every file), most first, ties by the
+    /// newest file. Counts every match, not one page; addresses grouped
+    /// without ASCII case, each as its newest file's message spells it,
+    /// with that message's display name.
+    pub fn search_file_senders(&self, query: &str, options: &SearchOptions, n: usize) -> Result<Vec<SenderCount>> {
+        let fts = fts_query(query);
+        if (fts.is_none() && !query.trim().is_empty()) || n == 0 {
+            return Ok(Vec::new());
+        }
+        let matches = if fts.is_some() {
+            "SELECT a.received_at, a.id, s.sender_email, s.sender_name
+             FROM attachment_fts CROSS JOIN attachments a ON a.id = attachment_fts.rowid
+             CROSS JOIN messages s ON s.id = a.message_id
+             WHERE attachment_fts MATCH ?1 AND (?2 OR s.role IS NOT 0)"
+        } else {
+            "SELECT a.received_at, a.id, s.sender_email, s.sender_name
+             FROM attachments a INDEXED BY attachments_files CROSS JOIN messages s ON s.id = a.message_id
+             WHERE a.inline = 0 AND ?1 IS NULL AND (?2 OR s.role IS NOT 0)"
+        };
+        self.snapshot(|s| {
+            // Lower-cased address -> its group.
+            let mut groups: HashMap<String, FileSenders> = HashMap::new();
+            let mut stmt = s.conn.prepare_cached(matches)?;
+            let mut rows = stmt.query(params![fts, options.include_trash])?;
+            while let Some(r) = rows.next()? {
+                let at = (r.get::<_, i64>(0)?, r.get::<_, i64>(1)?);
+                let Some(email) = r.get::<_, Option<String>>(2)?.filter(|e| !e.is_empty()) else {
+                    continue;
+                };
+                let name: Option<String> = r.get(3)?;
+                let entry = groups.entry(email.to_ascii_lowercase()).or_insert((0, at, email.clone(), name.clone()));
+                entry.0 += 1;
+                if at > entry.1 {
+                    entry.1 = at;
+                    entry.2 = email;
+                    entry.3 = name;
+                }
+            }
+            let mut out: Vec<FileSenders> = groups.into_values().collect();
+            out.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+            Ok(out
+                .into_iter()
+                .take(n)
+                .map(|(messages, _, email, name)| SenderCount { name, email, messages })
+                .collect())
+        })
+    }
+
+    /// Each of `ids`' links as `(label, url)`, the label being the part of
+    /// the readable text the link covers, in the order of `ids`; unknown
+    /// ids are left out. For the link chip of a search result.
+    pub fn links_of(&self, ids: &[MessageId]) -> Result<Vec<(MessageId, Vec<LabelledLink>)>> {
+        self.snapshot(|s| {
+            let mut stmt =
+                s.conn.prepare_cached("SELECT body_text, links FROM message_details WHERE message_id = ?1")?;
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                let Some((text, links)) = stmt
+                    .query_row([id.0], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .optional()?
+                else {
+                    continue;
+                };
+                let links = crate::sync::parse_links(&links)?
+                    .into_iter()
+                    .map(|l| {
+                        let label = text.get(l.start as usize..l.end as usize).unwrap_or_default().to_owned();
+                        (label, l.url)
+                    })
+                    .collect();
+                out.push((*id, links));
+            }
+            Ok(out)
+        })
+    }
 }
+
+/// One sender's files among the matches: how many, the newest's (date,
+/// id), and its address and name as that newest spells them.
+type FileSenders = (u64, (i64, i64), String, Option<String>);
+
+/// A link of a message's readable text: the text it covers, and its URL.
+pub type LabelledLink = (String, String);
 
 #[cfg(test)]
 mod tests {
