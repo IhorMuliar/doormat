@@ -10,7 +10,8 @@
 //!   the `futures` crate.
 //! - [`civil`]: converting between calendar dates and Unix days, which both
 //!   the JMAP dates (RFC 3339) and mail `Date` headers (RFC 5322) need.
-//! - [`one_click_unsubscribe`]: the junk list's unsubscribe request.
+//! - [`one_click_unsubscribe`]: the junk list's unsubscribe request, which
+//!   reaches only public HTTPS hosts (see its module).
 
 use std::future::Future;
 use std::pin::Pin;
@@ -18,6 +19,13 @@ use std::task::Poll;
 use std::time::Duration;
 
 use doormat_model::BackendError;
+
+mod unsubscribe;
+
+pub use unsubscribe::{
+    UNSUBSCRIBE_READ_LIMIT, UNSUBSCRIBE_TIMEOUT, UnsubscribePolicy, is_public, one_click_unsubscribe,
+    one_click_unsubscribe_with,
+};
 
 /// How long a TCP and TLS connection may take to open.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -45,17 +53,54 @@ pub fn transport_error(e: reqwest::Error) -> BackendError {
     }
 }
 
-/// Makes a one-click unsubscribe (RFC 8058): an HTTPS `POST` of the body
-/// `List-Unsubscribe=One-Click` (`application/x-www-form-urlencoded`) to
-/// `url`, with no cookies and no credentials, following no redirect to
-/// anything but `https:`, within 30 s. Any 2xx is done; a 4xx is
-/// [`BackendError::Refused`] (retrying will not help), anything else
-/// [`BackendError::Network`]. A `url` that is not `https:` is refused
-/// without a request.
-pub async fn one_click_unsubscribe(url: &str) -> Result<(), BackendError> {
-    // CONTRACT STUB (core)
-    let _ = url;
-    Err(BackendError::Refused("unsubscribing is not built yet".into()))
+/// The `authserv-id` of an `Authentication-Results` value (RFC 8601
+/// section 2.2): who wrote it, such as `mx.google.com`. Comments and
+/// white space before it, and a version after it, are skipped; `None`
+/// when there is none.
+pub fn authserv_id(value: &str) -> Option<String> {
+    let mut rest = value.trim_start();
+    // Leading comments, possibly nested.
+    while rest.starts_with('(') {
+        let mut depth = 0usize;
+        let mut end = None;
+        for (i, c) in rest.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = rest[end?..].trim_start();
+    }
+    let id: String = if let Some(quoted) = rest.strip_prefix('"') {
+        quoted.split('"').next()?.to_owned()
+    } else {
+        rest.split(|c: char| c == ';' || c == '(' || c.is_whitespace()).next()?.to_owned()
+    };
+    let id = id.trim().trim_end_matches('.').to_ascii_lowercase();
+    (!id.is_empty()).then_some(id)
+}
+
+/// Of a message's `Authentication-Results` values, topmost first, the
+/// topmost one written by one of `trusted` (authserv-ids, compared without
+/// case): the receiving server's own verdict. A sender can put any such
+/// header into its mail, so one from anyone else is never used; `None`
+/// when no trusted one is there. The value comes back unfolded and
+/// trimmed.
+pub fn trusted_authentication_results<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+    trusted: &[&str],
+) -> Option<String> {
+    values
+        .into_iter()
+        .find(|v| authserv_id(v).is_some_and(|id| trusted.iter().any(|t| t.trim_end_matches('.').eq_ignore_ascii_case(&id))))
+        .map(|v| v.replace("\r\n", "").replace(['\r', '\n'], "").trim().to_owned())
 }
 
 /// Polls every future to completion concurrently, keeping their order.
@@ -189,6 +234,22 @@ mod tests {
         assert_eq!(out, (0..20).collect::<Vec<_>>());
         assert_eq!(most.load(Ordering::SeqCst), 3);
         assert!(join_bounded(std::iter::empty::<std::future::Ready<()>>(), 3).await.is_empty());
+    }
+
+    #[test]
+    fn authserv_ids_are_read_past_comments_and_versions() {
+        assert_eq!(authserv_id("mx.google.com;\r\n       dkim=pass").as_deref(), Some("mx.google.com"));
+        assert_eq!(authserv_id(" (comment (nested)) MX.Google.com 1; spf=pass").as_deref(), Some("mx.google.com"));
+        assert_eq!(authserv_id("\"mail.doormat.test\"; none").as_deref(), Some("mail.doormat.test"));
+        assert_eq!(authserv_id("   ;dkim=pass"), None);
+        assert_eq!(authserv_id("(unclosed"), None);
+        let values = ["forged.example; dkim=pass", "mx.google.com;\r\n dkim=pass header.d=a.example", "mx.google.com; dkim=fail"];
+        assert_eq!(
+            trusted_authentication_results(values, &["mx.google.com"]).as_deref(),
+            Some("mx.google.com; dkim=pass header.d=a.example")
+        );
+        assert_eq!(trusted_authentication_results(["mx.google.com.evil; dkim=pass"], &["mx.google.com"]), None);
+        assert_eq!(trusted_authentication_results(Vec::<&str>::new(), &["mx.google.com"]), None);
     }
 
     #[test]

@@ -5,11 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "What Doormat's HTTP backends (JMAP, Gmail) share: the HTTP client settings, the mapping of transport failures, concurrency without a futures crate, and civil-date arithmetic"
+description = "What Doormat's HTTP backends (JMAP, Gmail) share: the HTTP client settings, the mapping of transport failures, concurrency without a futures crate, civil-date arithmetic, and the one-click unsubscribe request"
 
 [dependencies]
 doormat-model.workspace = true
 reqwest.workspace = true
+# The unsubscribe request resolves its host itself (`lookup_host`) to refuse
+# addresses that are not public before anything connects.
+tokio = { workspace = true, features = ["net", "time"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "time", "net", "io-util"] }
