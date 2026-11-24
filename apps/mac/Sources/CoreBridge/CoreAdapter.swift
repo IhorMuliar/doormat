@@ -28,6 +28,7 @@ public final class CoreAdapter: DoormatKit.MailCore {
     private let path: String
     private let keychain: String?
     private let interval: Double
+    private let caches: String?
     private let opened = Mutex(Opened.closed)
 
     /// - Parameters:
@@ -35,10 +36,15 @@ public final class CoreAdapter: DoormatKit.MailCore {
     ///   - keychain: a keychain file for the passwords instead of the login
     ///     keychain (development and tests).
     ///   - interval: seconds between timed sync passes.
-    public init(path: String, keychain: String? = nil, interval: Double = 60) {
+    ///   - caches: the app's caches folder, where downloaded files go (in
+    ///     `<caches>/files/<store id>/`); given to the core right after the
+    ///     store opens, so before `start`. Nil leaves the core's default,
+    ///     `~/Library/Caches/Doormat`.
+    public init(path: String, keychain: String? = nil, interval: Double = 60, caches: String? = nil) {
         self.path = path
         self.keychain = keychain
         self.interval = interval
+        self.caches = caches
     }
 
     // MARK: MailCore
@@ -93,8 +99,11 @@ public final class CoreAdapter: DoormatKit.MailCore {
         try call { Convert.searchPage(try $0.search(query: query, sender: sender, after: after.map(Convert.page), limit: limit)) }
     }
 
-    public func searchFiles(_ query: String, after: DoormatKit.PageAfter?, limit: Int) throws -> [DoormatKit.FileRow] {
-        try call { try $0.searchFiles(query: query, after: after.map(Convert.page), limit: limit).map(Convert.fileRow) }
+    public func searchFilesPage(_ query: String, sender: String?, after: DoormatKit.PageAfter?,
+                                limit: Int) throws -> DoormatKit.FilePage {
+        try call {
+            Convert.filePage(try $0.searchFilesPage(query: query, sender: sender, after: after.map(Convert.page), limit: limit))
+        }
     }
 
     /// Nothing if the store is not open; no file is then reported.
@@ -163,6 +172,15 @@ public final class CoreAdapter: DoormatKit.MailCore {
                 do {
                     let core = try keychain.map { try DoormatCore.MailCore.openWithKeychain(path: path, keychain: $0) }
                         ?? DoormatCore.MailCore.open(path: path)
+                    if let caches {
+                        // A folder the core refuses (inside the database's) leaves
+                        // its default: files still work, the store is not at stake.
+                        do {
+                            _ = try core.setCacheDirectory(path: caches)
+                        } catch {
+                            FileHandle.standardError.write(Data("doormat: caches folder \(caches) refused: \(Convert.describe(error))\n".utf8))
+                        }
+                    }
                     state = .open(core)
                     return core
                 } catch {
@@ -279,9 +297,17 @@ public enum Convert {
     public static func searchPage(_ p: DoormatCore.SearchPage) -> DoormatKit.SearchPage {
         .make(hits: p.hits.map { h in
                   .make(row: row(h.row), hit: h.hit, hitMarks: h.hitMarks.map(mark), subjectMarks: h.subjectMarks.map(mark),
-                        senderMarks: h.senderMarks.map(mark))
+                        senderMarks: h.senderMarks.map(mark), link: h.link.map { .make(label: $0.label, url: $0.url) })
               },
-              senders: p.senders.map { .make(name: $0.name, email: $0.email, count: $0.count) })
+              senders: p.senders.map(senderCount))
+    }
+
+    public static func senderCount(_ c: DoormatCore.SenderCount) -> DoormatKit.SenderCount {
+        .make(name: c.name, email: c.email, count: c.count)
+    }
+
+    public static func filePage(_ p: DoormatCore.FilePage) -> DoormatKit.FilePage {
+        .make(files: p.files.map(fileRow), senders: p.senders.map(senderCount))
     }
 
     public static func fileRow(_ f: DoormatCore.FileRow) -> DoormatKit.FileRow {

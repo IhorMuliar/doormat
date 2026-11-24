@@ -32,7 +32,7 @@ public final class UnavailableCore: MailCore {
     public func search(_ query: String, sender: String?, after: PageAfter?, limit: Int) throws -> SearchPage {
         throw Unavailable(reason: reason)
     }
-    public func searchFiles(_ query: String, after: PageAfter?, limit: Int) throws -> [FileRow] {
+    public func searchFilesPage(_ query: String, sender: String?, after: PageAfter?, limit: Int) throws -> FilePage {
         throw Unavailable(reason: reason)
     }
     /// Nothing to fetch from without a store.

@@ -73,6 +73,12 @@ final class FindView: NSView {
             self.model.click(item.id)
         }
         source.copyCode = { [weak self] id in self?.model.copyCode(id) }
+        // The browser comes to the front, so the panel hides as for a link
+        // in a letter; the result stays where it is.
+        source.openLink = { [weak self] id in
+            guard let url = self?.model.linkURL(id) else { return }
+            NSWorkspace.shared.open(url)
+        }
         scrollView.documentView = table
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
@@ -240,6 +246,7 @@ private final class ResultsSource: NSObject, NSTableViewDataSource, NSTableViewD
     private var states: [Int64: SearchModel.FileState] = [:]
     private var indexByID: [Int64: Int] = [:]
     var copyCode: (Int64) -> Void = { _ in }
+    var openLink: (Int64) -> Void = { _ in }
 
     func item(at index: Int) -> SearchItem? { items.indices.contains(index) ? items[index] : nil }
     func index(of id: Int64) -> Int? { indexByID[id] }
@@ -282,6 +289,7 @@ private final class ResultsSource: NSObject, NSTableViewDataSource, NSTableViewD
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = tableView.makeView(withIdentifier: ResultCell.identifier, owner: nil) as? ResultCell ?? ResultCell()
         cell.copyCode = copyCode
+        cell.openLink = openLink
         cell.show(items[row], state: states[items[row].id])
         return cell
     }

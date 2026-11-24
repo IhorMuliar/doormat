@@ -241,6 +241,34 @@ struct SharedTakeBackTests {
     }
 }
 
+/// The core's file and outbox callbacks come on its own thread; with the
+/// app's worker they reach the search, writing and junk models on the main
+/// thread.
+@MainActor
+struct CallbackThreadTests {
+    @Test func filesAndTheOutboxReachTheModelsOnTheMainThread() async throws {
+        let core = FakeMailCore(sample: .desk, now: Date(), storeID: "threads-\(UUID().uuidString)")
+        let worker = SerialCoreWorker()
+        let list = CatchUpModel(core: core, worker: worker, toastDuration: .seconds(3600))
+        let panel = PanelModel(list: list)
+        var heard: [String] = []
+        list.feed.onFile { id, _ in heard.append("file \(id) main=\(Thread.isMainThread)") }
+        list.feed.onOutgoing { id, _ in heard.append("outgoing \(id) main=\(Thread.isMainThread)") }
+        list.start()
+        #expect(worker.waitUntilIdle(timeout: .seconds(5)), "the core started on the worker")
+        let unsubscribe = try core.unsubscribe(id: 10, delay: 0)
+        DispatchQueue.global().async {
+            core.releaseOutgoing()
+            core.fetchFile(id: 2001)
+        }
+        let deadline = Date().addingTimeInterval(5)
+        while heard.count < 2, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(Set(heard) == ["file 2001 main=true", "outgoing \(unsubscribe) main=true"])
+        #expect(panel.search.fileStates[2001] == nil, "a file nobody asked for leaves no state")
+        core.stop()
+    }
+}
+
 /// The list's hooks that other parts call to show a row or end the
 /// notification's letter.
 @MainActor

@@ -57,7 +57,7 @@ public final class SearchModel: PanelPart {
     public private(set) var items: [SearchItem] = []
     /// The selected result's id.
     public private(set) var selectedID: Int64?
-    /// The senders with the most matches (messages only), for the chips.
+    /// The senders with the most matches (messages or files), for the chips.
     public private(set) var senders: [SenderCount] = []
     /// The results on screen answer what is typed now (until then, the
     /// empty sentence is not shown).
@@ -137,7 +137,6 @@ public final class SearchModel: PanelPart {
 
     /// A chip: only that sender's results, or all again.
     public func toggleSender(_ email: String) {
-        guard !files else { return }
         sender = sender?.caseInsensitiveCompare(email) == .orderedSame ? nil : email
         restart()
     }
@@ -229,6 +228,14 @@ public final class SearchModel: PanelPart {
     /// The table shows the row at `index`: near the end, more are asked for.
     public func reached(_ index: Int) {
         if index >= items.count - Self.pageAhead { loadMore() }
+    }
+
+    /// The link chip: the URL to open in the browser (http and https only,
+    /// as links in a letter); the letter stays where it is.
+    public func linkURL(_ id: Int64) -> URL? {
+        guard let chip = items.first(where: { $0.id == id })?.link, let url = URL(string: chip.url),
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return nil }
+        return url
     }
 
     /// The code chip: the code goes to the pasteboard; the letter stays
@@ -361,8 +368,9 @@ public final class SearchModel: PanelPart {
             guard newest.get() == mine else { return .skipped }
             do {
                 if files {
-                    let rows = try core.searchFiles(q, after: after, limit: limit)
-                    return .answer(Answer(items: rows.map(SearchItem.init(file:)), senders: [], full: rows.count >= limit))
+                    let page = try core.searchFilesPage(q, sender: sender, after: after, limit: limit)
+                    return .answer(Answer(items: page.files.map(SearchItem.init(file:)),
+                                          senders: after == nil ? page.senders : nil, full: page.files.count >= limit))
                 }
                 let page = try core.search(q, sender: sender, after: after, limit: limit)
                 return .answer(Answer(items: page.hits.map(SearchItem.init(hit:)),

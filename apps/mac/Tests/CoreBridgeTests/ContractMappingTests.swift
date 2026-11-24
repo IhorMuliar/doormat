@@ -84,6 +84,25 @@ struct ContractMappingTests {
         #expect(Convert.describe(MailError.Invalid(message: "Add who it is to.")) == "Add who it is to.")
     }
 
+    @Test func searchHitsCarryTheirLinkChipAndFilePagesTheirSenders() {
+        let row = DoormatCore.MailRow(
+            id: 7, ids: [7], account: "alice@doormat.test", senderName: "Pen Store", senderEmail: "orders@pen.example",
+            subject: "Order 58213", preview: "", receivedAt: Date(timeIntervalSince1970: 1_800_000_000), seen: true,
+            flagged: false, hasAttachment: true, place: .archive, code: nil)
+        let hit = DoormatCore.SearchHit(row: row, hit: "Track", hitMarks: [], subjectMarks: [], senderMarks: [],
+                                        link: DoormatCore.LinkChip(label: "Track parcel", url: "https://t.example/1"))
+        let senders = [DoormatCore.SenderCount(name: "Pen Store", email: "orders@pen.example", count: 2)]
+        let page = Convert.searchPage(DoormatCore.SearchPage(hits: [hit], senders: senders))
+        #expect(page.hits.first?.link == .make(label: "Track parcel", url: "https://t.example/1"))
+        #expect(page.senders == [.make(name: "Pen Store", email: "orders@pen.example", count: 2)])
+        let file = DoormatCore.FileRow(file: DoormatCore.MailFile(id: 4, name: "receipt.pdf", mimeType: "application/pdf", size: 9),
+                                       row: row, nameMarks: [DoormatCore.TextMark(start: 0, end: 4)])
+        let files = Convert.filePage(DoormatCore.FilePage(files: [file], senders: senders))
+        #expect(files.files.map(\.id) == [4])
+        #expect(files.files.first?.nameMarks == [.make(start: 0, end: 4)])
+        #expect(files.senders.map(\.count) == [2])
+    }
+
     @Test func theObserverPassesFilesAndTheOutboxOn() {
         let files = Mutex<[FileOutcome]>([])
         let sent = Mutex<[(Int64, DoormatKit.OutgoingState)]>([])
@@ -99,13 +118,19 @@ struct ContractMappingTests {
     @Test func theNewCallsWorkOnAnEmptyStore() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("doormat-contract-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let caches = folder.appendingPathExtension("caches")
+        defer {
+            try? FileManager.default.removeItem(at: folder)
+            try? FileManager.default.removeItem(at: caches)
+        }
         let core = CoreAdapter(path: folder.appendingPathComponent("doormat.db").path,
-                               keychain: folder.appendingPathComponent("test.keychain-db").path)
+                               keychain: folder.appendingPathComponent("test.keychain-db").path, caches: caches.path)
         #expect(try core.junk(limit: 10).isEmpty)
         let board = try core.board(limit: 10)
         #expect(board.dated.isEmpty && board.undated.isEmpty && board.junk == 0)
         #expect(try core.search("pen", sender: nil, after: nil, limit: 10).hits.isEmpty)
-        #expect(try core.searchFiles("", after: nil, limit: 10).isEmpty)
+        #expect(try core.searchFilesPage("", sender: nil, after: nil, limit: 10) == .make(files: [], senders: []))
+        #expect(try core.searchFilesPage("pen", sender: "a@b.example", after: nil, limit: 10).files.isEmpty)
         #expect(try core.cachedFile(id: 1) == nil)
         core.fetchFile(id: 1)
     }

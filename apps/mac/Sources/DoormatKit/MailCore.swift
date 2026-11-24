@@ -50,8 +50,10 @@ public struct SearchHit: Identifiable, Equatable, Sendable {
   public var hitMarks: [TextMark]
   public var subjectMarks: [TextMark]
   public var senderMarks: [TextMark]  // in row.senderName
+  public var link: LinkChip? = nil    // the message's one useful link ("Track parcel"), when it has one
   public var id: Int64 { row.id }
 }
+public struct LinkChip: Equatable, Sendable { public var label: String; public var url: String }
 public struct SenderCount: Equatable, Sendable { public var name: String; public var email: String; public var count: Int }  // "Only from" chips
 public struct SearchPage: Equatable, Sendable { public var hits: [SearchHit]; public var senders: [SenderCount] }  // senders: first page only, top 4
 public struct FileRow: Identifiable, Equatable, Sendable {
@@ -60,6 +62,7 @@ public struct FileRow: Identifiable, Equatable, Sendable {
   public var nameMarks: [TextMark]
   public var id: Int64 { file.id }
 }
+public struct FilePage: Equatable, Sendable { public var files: [FileRow]; public var senders: [SenderCount] }  // senders: first page only, top 4
 public struct Draft: Equatable, Sendable {
   public var replyTo: Int64?        // the message replied to; nil for a new email
   public var from: String?          // nil until chosen
@@ -88,7 +91,8 @@ public protocol MailCore: AnyObject, Sendable {
   func board(limit: Int) throws -> Board
   // Every word matches the start of a word, erased mail left out, newest first; only from `sender` when given.
   func search(_ query: String, sender: String?, after: PageAfter?, limit: Int) throws -> SearchPage
-  func searchFiles(_ query: String, after: PageAfter?, limit: Int) throws -> [FileRow]   // empty query: every file
+  // Files whose name, sender or subject match (every file for an empty query); only from `sender` when given.
+  func searchFilesPage(_ query: String, sender: String?, after: PageAfter?, limit: Int) throws -> FilePage
   func fetchFile(id: Int64)   // download into the cache; onFile reports it
   func cachedFile(id: Int64) throws -> URL?
   func replyDraft(id: Int64) throws -> Draft

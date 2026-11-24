@@ -74,12 +74,22 @@ struct FakeFeatureTests {
     }
 
     @Test func filesAreFoundByNameSenderOrSubjectAndCanBeFetched() async throws {
-        let all = try core.searchFiles("", after: nil, limit: 50)
-        #expect(all.count == 7)
-        let receipt = try core.searchFiles("rece", after: nil, limit: 50)
+        let all = try core.searchFilesPage("", sender: nil, after: nil, limit: 50)
+        #expect(all.files.count == 7)
+        #expect(all.senders.count > 1, "the first page counts the senders of every file")
+        let receipt = try core.searchFilesPage("rece", sender: nil, after: nil, limit: 50).files
         #expect(receipt.map(\.file.name) == ["receipt-58213.pdf"])
         #expect(receipt.first?.nameMarks == [TextMark(start: 0, end: 4)])
-        #expect(try core.searchFiles("hetzner", after: nil, limit: 50).map(\.file.name) == ["R0048213.pdf", "R0047102.pdf"])
+        let hetzner = try core.searchFilesPage("hetzner", sender: nil, after: nil, limit: 50)
+        #expect(hetzner.files.map(\.file.name) == ["R0048213.pdf", "R0047102.pdf"])
+        #expect(hetzner.senders.map(\.count) == [2])
+        let top = all.senders[0]
+        let only = try core.searchFilesPage("", sender: top.email.uppercased(), after: nil, limit: 50)
+        #expect(only.files.count == top.count)
+        #expect(only.files.allSatisfy { $0.row.senderEmail.caseInsensitiveCompare(top.email) == .orderedSame })
+        let next = try core.searchFilesPage("", sender: nil, after: PageAfter(receivedAt: all.files[0].row.receivedAt, id: all.files[0].id), limit: 50)
+        #expect(next.files.count == 6)
+        #expect(next.senders.isEmpty)
 
         let heard = Mutex<[(Int64, FileOutcome)]>([])
         core.start(onChange: {}, onState: { _ in }, onArrival: { _ in }, onFile: { id, outcome in heard.withLock { $0.append((id, outcome)) } },

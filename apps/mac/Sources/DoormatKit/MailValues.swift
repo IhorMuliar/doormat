@@ -80,8 +80,21 @@ extension PageAfter {
 
 extension SearchHit {
     public static func make(row: MailRow, hit: String, hitMarks: [TextMark], subjectMarks: [TextMark],
-                            senderMarks: [TextMark]) -> SearchHit {
-        SearchHit(row: row, hit: hit, hitMarks: hitMarks, subjectMarks: subjectMarks, senderMarks: senderMarks)
+                            senderMarks: [TextMark], link: LinkChip? = nil) -> SearchHit {
+        SearchHit(row: row, hit: hit, hitMarks: hitMarks, subjectMarks: subjectMarks, senderMarks: senderMarks,
+                  link: link)
+    }
+}
+
+extension LinkChip {
+    public static func make(label: String, url: String) -> LinkChip {
+        LinkChip(label: label, url: url)
+    }
+}
+
+extension FilePage {
+    public static func make(files: [FileRow], senders: [SenderCount]) -> FilePage {
+        FilePage(files: files, senders: senders)
     }
 }
 

@@ -9,7 +9,7 @@ import DoormatKit
 /// Pen Store  me@mydomain.example  Put away              12 Nov
 /// Order 58213 has shipped: Lamy Safari fountain pen
 /// Good news: your order 58213 is on its way.
-/// [482913 copy]                                (only with a code)
+/// [482913 copy] [Track parcel ↗]       (only with a code or a link)
 /// ```
 /// A file:
 /// ```
@@ -28,10 +28,11 @@ final class ResultCell: NSTableCellView {
 
     static func height(for item: SearchItem, state: SearchModel.FileState?) -> CGFloat {
         if item.isFile { return fileHeight + (state == nil ? 0 : line) }
-        return messageHeight + (item.row.code == nil ? 0 : chipLine)
+        return messageHeight + (item.row.code == nil && item.link == nil ? 0 : chipLine)
     }
 
     var copyCode: (Int64) -> Void = { _ in }
+    var openLink: (Int64) -> Void = { _ in }
 
     private let title = RowCell.label(size: NSFont.systemFontSize, color: .labelColor)
     private let account = RowCell.label(size: NSFont.smallSystemFontSize, color: .secondaryLabelColor)
@@ -40,6 +41,7 @@ final class ResultCell: NSTableCellView {
     private let second = RowCell.label(size: NSFont.systemFontSize, color: .labelColor)
     private let third = RowCell.label(size: NSFont.systemFontSize, color: .secondaryLabelColor)
     private let code = NSButton(title: "", target: nil, action: nil)
+    private let link = NSButton(title: "", target: nil, action: nil)
     private var item: SearchItem?
     private var state: SearchModel.FileState?
 
@@ -61,7 +63,12 @@ final class ResultCell: NSTableCellView {
         code.target = self
         code.action = #selector(copyClicked)
         code.toolTip = "Copy the code"
-        for view in [title, account, place, time, second, third, code] as [NSView] { addSubview(view) }
+        link.bezelStyle = .inline
+        link.controlSize = .small
+        link.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        link.target = self
+        link.action = #selector(linkClicked)
+        for view in [title, account, place, time, second, third, code, link] as [NSView] { addSubview(view) }
     }
 
     required init?(coder: NSCoder) { fatalError("ResultCell is built in code") }
@@ -103,6 +110,7 @@ final class ResultCell: NSTableCellView {
                 third.isHidden = true
             }
             code.isHidden = true
+            link.isHidden = true
         } else {
             title.attributedStringValue = Self.marked(item.sender, font: Self.titleFont, color: primary)
             account.stringValue = item.row.account
@@ -115,6 +123,13 @@ final class ResultCell: NSTableCellView {
                 code.isHidden = false
             } else {
                 code.isHidden = true
+            }
+            if let chip = item.link {
+                link.title = "\(chip.label) ↗"
+                link.toolTip = chip.url
+                link.isHidden = false
+            } else {
+                link.isHidden = true
             }
         }
     }
@@ -141,15 +156,23 @@ final class ResultCell: NSTableCellView {
         place.frame = NSRect(x: x, y: y1 + 2, width: max(0, min(placeW, timeX - gap - x)), height: 15)
         second.frame = NSRect(x: pad, y: y1 + Self.line, width: w - 2 * pad, height: 17)
         third.frame = NSRect(x: pad, y: y1 + 2 * Self.line, width: w - 2 * pad, height: 17)
-        if !code.isHidden {
-            let size = code.cell?.cellSize ?? code.fittingSize
-            code.frame = NSRect(x: pad, y: y1 + 3 * Self.line + 1, width: min(size.width, w - 2 * pad), height: size.height)
+        var chipX = pad
+        for chip in [code, link] where !chip.isHidden {
+            let size = chip.cell?.cellSize ?? chip.fittingSize
+            let width = max(0, min(size.width, w - pad - chipX))
+            chip.frame = NSRect(x: chipX, y: y1 + 3 * Self.line + 1, width: width, height: size.height)
+            chipX += width + gap
         }
     }
 
     @objc private func copyClicked() {
         guard let item else { return }
         copyCode(item.id)
+    }
+
+    @objc private func linkClicked() {
+        guard let item else { return }
+        openLink(item.id)
     }
 
     /// The text with its matched spans highlighted.

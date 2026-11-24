@@ -400,6 +400,37 @@ struct SearchModelTests {
         #expect(search.opened?.row.id == 20)
     }
 
+    @Test func theLinkChipOpensItsWebLinkOnly() {
+        type("parcel")
+        let parcel = search.items.first { $0.id == 9 }
+        #expect(parcel?.link == .make(label: "Track parcel", url: "https://tracking.delivery.example/204500193381"))
+        #expect(search.linkURL(9)?.absoluteString == "https://tracking.delivery.example/204500193381")
+        #expect(core.snapshot(of: 9)?.place == .inbox, "the letter stays where it is")
+        #expect(panel.view == .find)
+        #expect(search.linkURL(999) == nil)
+    }
+
+    @Test func filesModeHasItsOwnOnlyFromChips() {
+        panel.handle(.toggleFiles)
+        worker.drain()
+        let chips = search.chips
+        #expect(chips.count >= 2, "files from several senders")
+        let top = chips[0]
+        search.toggleSender(top.email)
+        worker.drain()
+        #expect(search.sender == top.email)
+        #expect(search.items.count == top.count)
+        #expect(search.items.allSatisfy { $0.isFile && $0.row.senderEmail == top.email })
+        #expect(search.chips == chips, "the chips stay while one is on")
+        search.toggleSender(top.email)
+        worker.drain()
+        #expect(search.items.count == 7)
+        search.toggleSender(top.email)
+        worker.drain()
+        search.toggleFiles()
+        #expect(search.sender == nil, "Files off turns the chip off")
+    }
+
     // MARK: Files
 
     @Test func filesModeListsEveryFileThenWhatIsTyped() {
@@ -413,7 +444,7 @@ struct SearchModelTests {
         #expect(search.items.map { $0.file?.name } == ["receipt-58213.pdf"])
         #expect(search.items.first?.fileName?.marks == [0..<4])
         #expect(search.caption?.title == "Files · 1")
-        #expect(search.chips.isEmpty)
+        #expect(search.chips.isEmpty, "one sender: no chips")
         #expect(panel.actions.actions.map(\.title) == ["Quick Look", "Save to Downloads", "Open its letter"])
         search.toggleFiles()
         worker.drain()

@@ -91,9 +91,25 @@ struct CoreAdapterTests {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     }
 
+    /// The test's own caches folder (never the app's), beside the store's
+    /// folder: the core refuses one inside it.
+    private var caches: URL { folder.appendingPathExtension("caches") }
+
     private func adapter() -> CoreAdapter {
         CoreAdapter(path: folder.appendingPathComponent("doormat.db").path,
-                    keychain: folder.appendingPathComponent("test.keychain-db").path)
+                    keychain: folder.appendingPathComponent("test.keychain-db").path, caches: caches.path)
+    }
+
+    @Test func downloadedFilesGoToTheCachesFolderGivenAndOneInsideTheStoreIsRefused() throws {
+        defer { try? FileManager.default.removeItem(at: caches) }
+        let core = adapter()
+        #expect(try core.cachedFile(id: 1) == nil)
+        #expect(FileManager.default.fileExists(atPath: caches.path), "given to the core when the store opened")
+        // A folder inside the store's own is refused, and the store still works.
+        let inside = CoreAdapter(path: folder.appendingPathComponent("other.db").path,
+                                 keychain: folder.appendingPathComponent("test.keychain-db").path,
+                                 caches: folder.appendingPathComponent("caches").path)
+        #expect(try inside.catchUp(limit: 5).isEmpty)
     }
 
     @Test func anEmptyStoreListsNothing() throws {

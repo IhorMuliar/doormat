@@ -10,6 +10,10 @@ import Foundation
 /// - `DOORMAT_DB=path`: another store. `DOORMAT_KEYCHAIN=path`: passwords
 ///   from that keychain file instead (development; never the login one).
 /// - `DOORMAT_SYNC_INTERVAL=seconds`: time between sync passes (default 60).
+/// - `DOORMAT_CACHES=path`: the caches folder for downloaded files instead of
+///   the app's own (`~/Library/Caches/Doormat` for the owner's build,
+///   `~/Library/Caches/<bundle id>` for any other, so the test build never
+///   shares the owner's).
 /// - `--fake-core` or `DOORMAT_CORE=fake`: the in-memory fake core instead;
 ///   `DOORMAT_FAKE_ROWS=N`, `DOORMAT_FAKE_ARRIVE=seconds`,
 ///   `DOORMAT_FAKE_ARRIVE_BATCH=N` (letters per arrival) and
@@ -43,6 +47,7 @@ struct LaunchOptions {
     var database: String
     var keychain: String?
     var syncInterval: Double
+    var caches: String
     var measure: Bool
     var bench: Bench.Mode?
 
@@ -73,6 +78,7 @@ struct LaunchOptions {
         database = env["DOORMAT_DB"] ?? Self.defaultDatabase
         keychain = env["DOORMAT_KEYCHAIN"]
         syncInterval = env["DOORMAT_SYNC_INTERVAL"].flatMap(Double.init).map { max(1, $0) } ?? 60
+        caches = env["DOORMAT_CACHES"] ?? Self.cachesFolder(bundleID: bundleID)
         measure = bench != nil || arguments.contains("--measure") || env["DOORMAT_MEASURE"] == "1"
     }
 
@@ -82,9 +88,20 @@ struct LaunchOptions {
             .appendingPathComponent("Library/Application Support/Doormat/doormat.db").path
     }
 
+    /// The app's own caches folder: the core's default for the owner's
+    /// build, one named after the bundle for any other.
+    static func cachesFolder(bundleID: String?) -> String {
+        let library = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches")
+        let name = bundleID == ownerBundleID ? "Doormat" : (bundleID ?? "local.doormat.unbundled")
+        return library.appendingPathComponent(name).path
+    }
+
     /// The core this launch runs on.
     func makeCore() -> any MailCore {
-        guard fakeCore else { return CoreAdapter(path: database, keychain: keychain, interval: syncInterval) }
+        guard fakeCore else {
+            return CoreAdapter(path: database, keychain: keychain, interval: syncInterval, caches: caches)
+        }
         return FakeMailCore(
             sample: fakeRows.map { .bulk($0) } ?? .desk,
             arrivalEvery: fakeArrivalEvery,

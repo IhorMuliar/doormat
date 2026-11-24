@@ -54,6 +54,8 @@ public struct SearchItem: Identifiable, Equatable, Sendable {
     public var fileName: MarkedText?
     /// "On the mat", "On the board", "Put away", "Junk", "Erased".
     public var place: String
+    /// Messages: the one useful link, as a chip ("Track parcel ↗").
+    public var link: LinkChip?
 
     public var isFile: Bool { file != nil }
 
@@ -66,6 +68,7 @@ public struct SearchItem: Identifiable, Equatable, Sendable {
         self.hit = MarkedText(hit.hit, bytes: hit.hitMarks)
         fileName = nil
         place = Self.place(of: hit.row)
+        link = hit.link
     }
 
     public init(file: FileRow) {
@@ -77,6 +80,7 @@ public struct SearchItem: Identifiable, Equatable, Sendable {
         hit = MarkedText("")
         fileName = MarkedText(file.file.name, bytes: file.nameMarks)
         place = Self.place(of: file.row)
+        link = nil
     }
 
     /// Where a message is, as the result's tag says it.

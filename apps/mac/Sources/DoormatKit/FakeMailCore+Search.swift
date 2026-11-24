@@ -12,39 +12,26 @@ extension FakeMailCore {
             let matches = s.messages.values
                 .filter { $0.row.place != .trash && TextMatch.all(words, in: Self.haystack($0)) }
                 .sorted { Self.newestFirst($0.row, $1.row) }
-            var senders: [SenderCount] = []
-            if after == nil {
-                var byEmail: [String: SenderCount] = [:]
-                var order: [String] = []
-                for m in matches {
-                    let key = m.row.senderEmail.lowercased()
-                    if byEmail[key] == nil {
-                        order.append(key)
-                        byEmail[key] = SenderCount(name: m.row.senderName, email: m.row.senderEmail, count: 0)
-                    }
-                    byEmail[key]?.count += 1
-                }
-                senders = order.compactMap { byEmail[$0] }.enumerated()
-                    .sorted { $0.element.count != $1.element.count ? $0.element.count > $1.element.count : $0.offset < $1.offset }
-                    .prefix(4).map(\.element)
-            }
+            let senders = after == nil ? Self.topSenders(matches.map(\.row)) : []
             let page = matches
-                .filter { m in sender.map { m.row.senderEmail.caseInsensitiveCompare($0) == .orderedSame } ?? true }
+                .filter { m in Self.from(m.row, sender) }
                 .filter { Self.isAfter($0.row, after) }
                 .prefix(limit)
                 .map { m in
                     let line = Self.hitLine(m.text, words)
                     return SearchHit(row: m.row, hit: line.text, hitMarks: line.marks,
                                      subjectMarks: TextMatch.marks(words, in: m.row.subject),
-                                     senderMarks: TextMatch.marks(words, in: m.row.senderName))
+                                     senderMarks: TextMatch.marks(words, in: m.row.senderName),
+                                     link: Self.usefulLink(m))
                 }
             return SearchPage(hits: Array(page), senders: senders)
         }
     }
 
     /// Files whose name, sender or subject match; every file for an empty
-    /// query. Inline images are not files here either.
-    public func searchFiles(_ query: String, after: PageAfter?, limit: Int) throws -> [FileRow] {
+    /// query. Inline images are not files here either. The first page
+    /// counts the senders of every matching file, as for messages.
+    public func searchFilesPage(_ query: String, sender: String?, after: PageAfter?, limit: Int) throws -> FilePage {
         try state.withLock { s in
             if s.failReads { throw FakeError.unreadable }
             let words = TextMatch.words(query)
@@ -56,11 +43,53 @@ extension FakeMailCore {
                     rows.append(FileRow(file: f, row: m.row, nameMarks: TextMatch.marks(words, in: f.name)))
                 }
             }
-            return Array(rows
-                .sorted { a, b in a.row.receivedAt != b.row.receivedAt ? a.row.receivedAt > b.row.receivedAt : a.file.id > b.file.id }
+            rows.sort { a, b in a.row.receivedAt != b.row.receivedAt ? a.row.receivedAt > b.row.receivedAt : a.file.id > b.file.id }
+            let senders = after == nil ? Self.topSenders(rows.map(\.row)) : []
+            let page = rows
+                .filter { Self.from($0.row, sender) }
                 .filter { r in after.map { r.row.receivedAt < $0.receivedAt || (r.row.receivedAt == $0.receivedAt && r.file.id < $0.id) } ?? true }
-                .prefix(limit))
+                .prefix(limit)
+            return FilePage(files: Array(page), senders: senders)
         }
+    }
+
+    /// The top 4 senders of `rows` (newest first): most first, ties by
+    /// the newest match; the name of the newest.
+    static func topSenders(_ rows: [MailRow]) -> [SenderCount] {
+        var byEmail: [String: SenderCount] = [:]
+        var order: [String] = []
+        for row in rows {
+            let key = row.senderEmail.lowercased()
+            if byEmail[key] == nil {
+                order.append(key)
+                byEmail[key] = SenderCount(name: row.senderName, email: row.senderEmail, count: 0)
+            }
+            byEmail[key]?.count += 1
+        }
+        return order.compactMap { byEmail[$0] }.enumerated()
+            .sorted { $0.element.count != $1.element.count ? $0.element.count > $1.element.count : $0.offset < $1.offset }
+            .prefix(4).map(\.element)
+    }
+
+    static func from(_ row: MailRow, _ sender: String?) -> Bool {
+        sender.map { row.senderEmail.caseInsensitiveCompare($0) == .orderedSame } ?? true
+    }
+
+    /// The core's rule, shortened: the only web link whose label is not a
+    /// footer's or a setting's.
+    static func usefulLink(_ m: Message) -> LinkChip? {
+        let skip = ["unsubscribe", "manage", "privacy", "preferences", "browser", "help", "support"]
+        let bytes = Array(m.text.utf8)
+        let found = m.links.compactMap { link -> LinkChip? in
+            let url = link.url.lowercased()
+            guard url.hasPrefix("https://") || url.hasPrefix("http://"),
+                  link.start >= 0, link.start < link.end, link.end <= bytes.count,
+                  let label = String(bytes: bytes[link.start..<link.end], encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespaces), !label.isEmpty,
+                  !skip.contains(where: { label.lowercased().contains($0) }) else { return nil }
+            return LinkChip(label: label, url: link.url)
+        }
+        return found.count == 1 ? found[0] : nil
     }
 
     /// What a message is found by: subject, sender, recipients, text, file names.
