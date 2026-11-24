@@ -1,17 +1,35 @@
-//! Sending (RFC 8621 sections 6 and 7): identities, the copy in Sent, the
-//! submission, and finding a sent message again by its `Message-ID`.
+//! Sending (RFC 8621 sections 6 and 7): identities, the submission, and
+//! finding a sent message again by its `Message-ID`.
 //!
-//! A send is three steps. The message is uploaded as a blob; one request
-//! then imports it into the Sent mailbox with `$seen` and creates an
-//! `EmailSubmission` for it. Nothing can have gone out before that request,
-//! so every failure up to it is [`BackendError::Refused`] (or `Auth` /
-//! `Config`, which say the same). From that request on, an answer that is
-//! lost, cut off or a server error means the server may have queued the
-//! mail: that is [`BackendError::Network`], and the caller asks
-//! [`find_sent`](JmapBackend::find_sent_message) before trying again. Only
-//! an answer in which the server says it did not submit is `Refused`, and
-//! then the copy in Sent is destroyed, so it cannot later be taken for
-//! proof that the mail went.
+//! A send is done the standard way, in three steps. The message is
+//! uploaded as a blob. One request then imports it into the Drafts mailbox
+//! with `$draft` and `$seen`, and creates an `EmailSubmission` for it whose
+//! `onSuccessUpdateEmail` moves it from Drafts to Sent and clears `$draft`
+//! (Stalwart 0.16 applies it in the same request, and answers with an
+//! implicit `Email/set` under the submission's call id). So a copy in Sent
+//! is always one the server submitted; a copy left in Drafts proves
+//! nothing.
+//!
+//! How a failure is reported (see `Backend::send`):
+//!
+//! - Before the request that imports and submits is written (the session,
+//!   the identities, the upload, no connection made): [`BackendError::NotSent`],
+//!   or `Auth`, `Config`, `RateLimited`, which say the same. A blob the
+//!   server reads and will not take (a 4xx to the upload) is `Refused`.
+//! - That request turned away as a whole with a 4xx: `Refused` (or `Auth`,
+//!   `RateLimited`): it ran none of its calls.
+//! - From that request on, an answer that is lost, cut off or a server
+//!   error means the server may have queued the mail:
+//!   [`BackendError::Network`], and the caller asks
+//!   [`find_sent`](JmapBackend::find_sent_message) instead of sending again.
+//! - Only an answer in which the server says it did not submit is
+//!   `Refused`; then the Drafts copy is destroyed, and the answer to the
+//!   destroy is checked, so a leftover is reported, never assumed gone.
+//!
+//! `find_sent` counts a copy only when it is in Sent or has an
+//! `EmailSubmission`. A Drafts copy that was submitted but not moved is
+//! moved to Sent and counted; one with no submission is a leftover of an
+//! attempt that never submitted, and is destroyed.
 //!
 //! **Which identity.** Stalwart 0.16 accepts a submission only when its
 //! envelope `mailFrom` equals the identity's email exactly (`forbiddenFrom`
@@ -26,6 +44,8 @@
 //! is tried first with the address itself, as RFC 8621 servers that
 //! support wildcards expect; Stalwart refuses that with `forbiddenFrom`,
 //! and the submission is made again from the fallback identity.
+
+use std::collections::HashSet;
 
 use doormat_model::{Address, Backend, BackendError, BackendResult, Identity, Outgoing, RemoteId};
 use serde_json::{Value, json};
@@ -44,6 +64,10 @@ const USING: &[&str] = &[CORE, MAIL, SUBMISSION];
 /// headers for search unless `indexEmailFields` lists `headers` (it does
 /// not by default), so its `header` filter matches nothing at all.
 const SCAN: usize = 256;
+
+/// How many of the newest messages in Drafts `find_sent` reads, for a copy
+/// submitted but not moved, or a leftover to clean up.
+const DRAFT_SCAN: usize = 64;
 
 /// An identity and the envelope sender to use with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,11 +139,27 @@ fn domain_of(address: &str) -> Option<&str> {
         .filter(|d| !d.is_empty())
 }
 
-/// A failure before the import: nothing can have been sent.
+/// A failure before the request that imports and submits was written:
+/// nothing can have been sent. Kinds that already say so stay.
 fn before(e: BackendError) -> BackendError {
     match e {
-        BackendError::Auth(_) | BackendError::Config(_) | BackendError::Refused(_) => e,
-        other => BackendError::Refused(format!("nothing was sent: {other}")),
+        BackendError::Auth(_)
+        | BackendError::Config(_)
+        | BackendError::Refused(_)
+        | BackendError::RateLimited
+        | BackendError::NotSent(_) => e,
+        other => BackendError::NotSent(other.to_string()),
+    }
+}
+
+/// The request was turned away as a whole with a 4xx: it ran nothing.
+fn rejected(e: BackendError) -> BackendError {
+    match e {
+        BackendError::Auth(_)
+        | BackendError::Config(_)
+        | BackendError::Refused(_)
+        | BackendError::RateLimited => e,
+        other => BackendError::Refused(format!("the server turned the request away: {other}")),
     }
 }
 
@@ -127,6 +167,7 @@ fn before(e: BackendError) -> BackendError {
 fn failed(f: Failed) -> BackendError {
     match f {
         Failed::NotRun(e) => before(e),
+        Failed::Rejected(e) => rejected(e),
         Failed::Unknown(e) => unknown(e),
     }
 }
@@ -158,10 +199,30 @@ fn describe_method(e: &MethodError) -> String {
     }
 }
 
+/// The two mailboxes a send goes through.
+#[derive(Debug, Clone)]
+struct Boxes {
+    drafts: String,
+    sent: String,
+}
+
+impl Boxes {
+    /// The patch that files a submitted copy: out of Drafts, into Sent,
+    /// `$draft` cleared, `$seen` set.
+    fn file_in_sent(&self) -> Value {
+        json!({
+            format!("mailboxIds/{}", self.drafts): null,
+            format!("mailboxIds/{}", self.sent): true,
+            "keywords/$draft": null,
+            "keywords/$seen": true,
+        })
+    }
+}
+
 /// What one import-and-submit (or submit) request came to.
 enum Step {
-    /// Submitted: the id of the copy in Sent.
-    Sent(String),
+    /// Submitted as `email`; `filed` when the server also moved it to Sent.
+    Sent { email: String, filed: bool },
     /// Not imported, so not submitted either.
     NotImported(SetError),
     /// Imported as `email`, and the server said it did not submit it.
@@ -170,6 +231,8 @@ enum Step {
         why: String,
         forbidden_from: bool,
     },
+    /// Imported as `email`; the submission's request was never written.
+    NotSubmitted { email: String, why: BackendError },
 }
 
 impl JmapBackend {
@@ -199,12 +262,17 @@ impl JmapBackend {
 
         let mut fresh_roles = false;
         loop {
-            let sent =
-                self.role_ids().await.map_err(before)?.sent.ok_or_else(|| {
+            let roles = self.role_ids().await.map_err(before)?;
+            let boxes = Boxes {
+                sent: roles.sent.ok_or_else(|| {
                     BackendError::Refused("the account has no Sent mailbox".into())
-                })?;
+                })?,
+                drafts: roles.drafts.ok_or_else(|| {
+                    BackendError::Refused("the account has no Drafts mailbox".into())
+                })?,
+            };
             let step = self
-                .import_and_submit(&account, &blob, &sent, &plan.first, &m.rcpt_to)
+                .import_and_submit(&account, &blob, &boxes, &plan.first, &m.rcpt_to)
                 .await?;
             let step = match step {
                 Step::NotImported(e)
@@ -212,7 +280,7 @@ impl JmapBackend {
                         && e.kind == "invalidProperties"
                         && super::mentions(&e, "mailboxIds") =>
                 {
-                    // The cached Sent mailbox is gone: resolve the roles
+                    // The cached Drafts mailbox is gone: resolve the roles
                     // again and import once more. Nothing was submitted.
                     *self.roles.lock().await = None;
                     fresh_roles = true;
@@ -224,7 +292,10 @@ impl JmapBackend {
                     why,
                 } => match &plan.fallback {
                     Some(fallback) => {
-                        match self.submit(&account, &email, fallback, &m.rcpt_to).await? {
+                        match self
+                            .submit(&account, &email, &boxes, fallback, &m.rcpt_to)
+                            .await?
+                        {
                             Step::Refused { why, .. } => Step::Refused {
                                 email,
                                 why,
@@ -242,7 +313,14 @@ impl JmapBackend {
                 other => other,
             };
             return match step {
-                Step::Sent(id) => Ok(id),
+                Step::Sent { email, filed } => {
+                    if !filed {
+                        // Sent either way; a copy left in Drafts still has
+                        // its submission, which `find_sent` counts.
+                        let _ = self.file_in_sent(&account, &email, &boxes).await;
+                    }
+                    Ok(email)
+                }
                 Step::NotImported(e) => Err(BackendError::Refused(format!(
                     "the server did not take the message: {}",
                     describe(&e)
@@ -250,22 +328,29 @@ impl JmapBackend {
                 Step::Refused { email, why, .. } => {
                     let note = match self.destroy(&account, &email).await {
                         Ok(()) => String::new(),
-                        Err(e) => format!(" (its copy in Sent is left: {e})"),
+                        Err(e) => format!(" (its copy in Drafts is left: {e})"),
                     };
                     Err(BackendError::Refused(format!(
                         "the server did not send it: {why}{note}"
                     )))
                 }
+                Step::NotSubmitted { email, why } => {
+                    // Never submitted: the copy goes, and if it cannot, it
+                    // is a leftover `find_sent` never counts.
+                    let _ = self.destroy(&account, &email).await;
+                    Err(why)
+                }
             };
         }
     }
 
-    /// One request: the import into Sent and the submission of the copy.
+    /// One request: the import into Drafts and the submission of the copy,
+    /// which moves it to Sent once made.
     async fn import_and_submit(
         &self,
         account: &str,
         blob: &str,
-        sent: &str,
+        boxes: &Boxes,
         from: &From,
         rcpt_to: &[String],
     ) -> BackendResult<Step> {
@@ -273,15 +358,15 @@ impl JmapBackend {
             "accountId": account,
             "emails": { "e": {
                 "blobId": blob,
-                "mailboxIds": { sent: true },
-                "keywords": { "$seen": true },
+                "mailboxIds": { boxes.drafts.clone(): true },
+                "keywords": { "$draft": true, "$seen": true },
             } },
         });
         let calls = vec![
             ("Email/import", import, "i".to_owned()),
             (
                 "EmailSubmission/set",
-                submission(account, "#e", from, rcpt_to),
+                submission(account, "#e", boxes, from, rcpt_to),
                 "s".to_owned(),
             ),
         ];
@@ -317,27 +402,34 @@ impl JmapBackend {
         self.submitted(account, email, &mut r).await
     }
 
-    /// A submission of an email already in Sent.
+    /// A submission of an email already imported into Drafts.
     async fn submit(
         &self,
         account: &str,
         email: &str,
+        boxes: &Boxes,
         from: &From,
         rcpt_to: &[String],
     ) -> BackendResult<Step> {
         let calls = vec![(
             "EmailSubmission/set",
-            submission(account, email, from, rcpt_to),
+            submission(account, email, boxes, from, rcpt_to),
             "s".to_owned(),
         )];
         let mut r = match self.client.request_checked(USING, calls).await {
             Ok(r) => r,
-            // Not run, so not submitted; the copy in Sent is the caller's
-            // to destroy.
+            // Not run, so not submitted; the Drafts copy is the caller's to
+            // destroy.
             Err(Failed::NotRun(e)) => {
+                return Ok(Step::NotSubmitted {
+                    email: email.to_owned(),
+                    why: before(e),
+                });
+            }
+            Err(Failed::Rejected(e)) => {
                 return Ok(Step::Refused {
                     email: email.to_owned(),
-                    why: format!("nothing was sent: {e}"),
+                    why: rejected(e).to_string(),
                     forbidden_from: false,
                 });
             }
@@ -346,7 +438,8 @@ impl JmapBackend {
         self.submitted(account, email.to_owned(), &mut r).await
     }
 
-    /// Reads the answer to the submission (call `s`) of `email`.
+    /// Reads the answer to the submission (call `s`) of `email`, and the
+    /// implicit `Email/set` that filed it in Sent.
     async fn submitted(
         &self,
         account: &str,
@@ -379,7 +472,11 @@ impl JmapBackend {
                     forbidden_from: false,
                 });
             }
-            return Ok(Step::Sent(email));
+            let filed = matches!(
+                r.take_implicit::<SetResponse>("s", "Email/set"),
+                Some(Ok(update)) if update.updated.as_ref().is_some_and(|u| u.contains_key(&email))
+            );
+            return Ok(Step::Sent { email, filed });
         }
         match set.not_created.and_then(|mut n| n.remove("s")) {
             Some(e) => Ok(Step::Refused {
@@ -419,6 +516,7 @@ impl JmapBackend {
         Some(replies.join("; "))
     }
 
+    /// Destroys `email`, and fails unless the server says it did.
     async fn destroy(&self, account: &str, email: &str) -> BackendResult<()> {
         let call = (
             "Email/set",
@@ -426,8 +524,39 @@ impl JmapBackend {
             "d".to_owned(),
         );
         let mut r = self.client.request(USING, vec![call]).await?;
-        let _: Value = r.ok("d")?;
-        Ok(())
+        let set: SetResponse = r.ok("d")?;
+        if set
+            .destroyed
+            .as_ref()
+            .is_some_and(|d| d.iter().any(|i| i == email))
+        {
+            return Ok(());
+        }
+        match set.not_destroyed.and_then(|mut n| n.remove(email)) {
+            Some(e) => Err(BackendError::Refused(format!(
+                "the server did not destroy it: {}",
+                describe(&e)
+            ))),
+            None => Err(BackendError::Protocol(
+                "the server did not say it destroyed it".into(),
+            )),
+        }
+    }
+
+    /// Moves a submitted copy from Drafts to Sent (see [`Boxes::file_in_sent`]).
+    async fn file_in_sent(&self, account: &str, email: &str, boxes: &Boxes) -> BackendResult<()> {
+        let call = (
+            "Email/set",
+            json!({ "accountId": account, "update": { email: boxes.file_in_sent() } }),
+            "f".to_owned(),
+        );
+        let mut r = self.client.request(USING, vec![call]).await?;
+        let set: SetResponse = r.ok("f")?;
+        if set.updated.as_ref().is_some_and(|u| u.contains_key(email)) {
+            Ok(())
+        } else {
+            Err(BackendError::Protocol(format!("{email} was not moved to Sent")))
+        }
     }
 
     async fn identity_list(&self, account: &str) -> BackendResult<Vec<IdentityWire>> {
@@ -465,11 +594,12 @@ impl JmapBackend {
             .collect())
     }
 
-    /// The copy in Sent whose `Message-ID` is `message_id`. Reads the
-    /// mailboxes afresh, so a Sent mailbox replaced since the send is the
-    /// one searched. Asks the header search and, because Stalwart's
-    /// finds nothing by default, also reads the newest [`SCAN`] messages
-    /// in Sent, in the same request.
+    /// The sent message whose `Message-ID` is `message_id` (see the module
+    /// docs for what counts). Reads the mailboxes afresh, so a Sent mailbox
+    /// replaced since the send is the one searched. Asks the header search
+    /// and, because Stalwart's finds nothing by default, also reads the
+    /// newest [`SCAN`] messages in Sent and [`DRAFT_SCAN`] in Drafts, in
+    /// the same request; then asks which candidates have a submission.
     pub(super) async fn find_sent_message(
         &self,
         message_id: &str,
@@ -483,43 +613,47 @@ impl JmapBackend {
         }
         let account = self.account().await?;
         self.mailboxes().await?;
-        let Some(sent) = self.role_ids().await?.sent else {
+        let roles = self.role_ids().await?;
+        let Some(sent) = roles.sent else {
             return Ok(None);
         };
         let get = |query: &str| {
             json!({
                 "accountId": account,
                 "#ids": { "resultOf": query, "name": "Email/query", "path": "/ids" },
-                "properties": ["id", "messageId"],
+                "properties": ["id", "messageId", "mailboxIds", "keywords"],
             })
         };
-        let calls = vec![
+        let newest = |mailbox: &str, limit: usize| {
+            json!({
+                "accountId": account,
+                "filter": { "inMailbox": mailbox },
+                "sort": [{ "property": "receivedAt", "isAscending": false }],
+                "limit": limit,
+            })
+        };
+        let mut calls = vec![
             (
                 "Email/query",
                 json!({
                     "accountId": account,
-                    "filter": { "inMailbox": sent, "header": ["Message-ID", format!("<{wanted}>")] },
+                    "filter": { "header": ["Message-ID", format!("<{wanted}>")] },
                     "limit": 10,
                 }),
                 "h".to_owned(),
             ),
             ("Email/get", get("h"), "hg".to_owned()),
-            (
-                "Email/query",
-                json!({
-                    "accountId": account,
-                    "filter": { "inMailbox": sent },
-                    "sort": [{ "property": "receivedAt", "isAscending": false }],
-                    "limit": SCAN,
-                }),
-                "n".to_owned(),
-            ),
+            ("Email/query", newest(&sent, SCAN), "n".to_owned()),
             ("Email/get", get("n"), "ng".to_owned()),
         ];
+        if let Some(drafts) = &roles.drafts {
+            calls.push(("Email/query", newest(drafts, DRAFT_SCAN), "d".to_owned()));
+            calls.push(("Email/get", get("d"), "dg".to_owned()));
+        }
         let mut r = self.client.request(USING, calls).await?;
         let mut found = Vec::new();
-        // A server without header search may refuse the filter; the scan
-        // below still answers.
+        // A server without header search may refuse the filter; the scans
+        // below still answer.
         if let Ok(Ok(_)) = r.take::<QueryResponse>("h")
             && let Ok(Ok(got)) = r.take::<GetResponse<Value>>("hg")
         {
@@ -527,18 +661,87 @@ impl JmapBackend {
         }
         let _: QueryResponse = r.ok("n")?;
         found.extend(r.ok::<GetResponse<Value>>("ng")?.list);
-        Ok(found.iter().find_map(|e| {
-            let ids = e["messageId"].as_array()?;
-            ids.iter()
-                .any(|v| v.as_str() == Some(wanted))
-                .then(|| e["id"].as_str().map(str::to_owned))?
-        }))
+        if roles.drafts.is_some() {
+            let _: QueryResponse = r.ok("d")?;
+            found.extend(r.ok::<GetResponse<Value>>("dg")?.list);
+        }
+        let mut seen = HashSet::new();
+        let candidates: Vec<&Value> = found
+            .iter()
+            .filter(|e| {
+                e["messageId"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(wanted)))
+            })
+            .filter(|e| e["id"].as_str().is_some_and(|id| seen.insert(id.to_owned())))
+            .collect();
+        let id_of = |e: &Value| e["id"].as_str().unwrap_or_default().to_owned();
+        let in_box = |e: &Value, mailbox: &str| e["mailboxIds"][mailbox] == true;
+        if let Some(copy) = candidates.iter().find(|e| in_box(e, &sent)) {
+            return Ok(Some(id_of(copy)));
+        }
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        // Outside Sent (in Drafts, or moved elsewhere): only a submission
+        // makes it a sent message.
+        let ids: Vec<String> = candidates.iter().map(|e| id_of(e)).collect();
+        let submitted = self.submitted_emails(&account, &ids).await?;
+        let drafts = roles.drafts.as_deref();
+        if let Some(copy) = candidates.iter().find(|e| submitted.contains(&id_of(e))) {
+            let id = id_of(copy);
+            if let Some(drafts) = drafts.filter(|d| in_box(copy, d)) {
+                let boxes = Boxes {
+                    drafts: drafts.to_owned(),
+                    sent: sent.clone(),
+                };
+                let _ = self.file_in_sent(&account, &id, &boxes).await;
+            }
+            return Ok(Some(id));
+        }
+        // Leftovers of an attempt that never submitted: a copy in Drafts
+        // still marked `$draft`. Anything else with this id (the arrival
+        // of mail sent to oneself) is left alone.
+        for copy in &candidates {
+            if drafts.is_some_and(|d| in_box(copy, d)) && copy["keywords"]["$draft"] == true {
+                let _ = self.destroy(&account, &id_of(copy)).await;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Which of `emails` have an `EmailSubmission`.
+    async fn submitted_emails(&self, account: &str, emails: &[String]) -> BackendResult<HashSet<String>> {
+        let calls = vec![
+            (
+                "EmailSubmission/query",
+                json!({ "accountId": account, "filter": { "emailIds": emails } }),
+                "q".to_owned(),
+            ),
+            (
+                "EmailSubmission/get",
+                json!({
+                    "accountId": account,
+                    "#ids": { "resultOf": "q", "name": "EmailSubmission/query", "path": "/ids" },
+                    "properties": ["id", "emailId"],
+                }),
+                "g".to_owned(),
+            ),
+        ];
+        let mut r = self.client.request(USING, calls).await?;
+        let _: QueryResponse = r.ok("q")?;
+        let got: GetResponse<Value> = r.ok("g")?;
+        Ok(got
+            .list
+            .iter()
+            .filter_map(|s| s["emailId"].as_str().map(str::to_owned))
+            .collect())
     }
 }
 
 /// The `EmailSubmission/set` arguments creating `s` for `email` (an id, or
-/// `#e` for the import in the same request).
-fn submission(account: &str, email: &str, from: &From, rcpt_to: &[String]) -> Value {
+/// `#e` for the import in the same request), filing it in Sent once made.
+fn submission(account: &str, email: &str, boxes: &Boxes, from: &From, rcpt_to: &[String]) -> Value {
     let rcpt: Vec<Value> = rcpt_to.iter().map(|r| json!({ "email": r })).collect();
     json!({
         "accountId": account,
@@ -547,6 +750,7 @@ fn submission(account: &str, email: &str, from: &From, rcpt_to: &[String]) -> Va
             "emailId": email,
             "envelope": { "mailFrom": { "email": from.mail_from }, "rcptTo": rcpt },
         } },
+        "onSuccessUpdateEmail": { "#s": boxes.file_in_sent() },
     })
 }
 
@@ -626,38 +830,48 @@ mod tests {
     }
 
     #[test]
-    fn failures_before_the_import_say_nothing_was_sent() {
+    fn failures_before_the_request_that_submits_are_not_sent() {
+        // Before it: nothing can have left.
+        for e in [
+            BackendError::Network("dns error".into()),
+            BackendError::Protocol("malformed session".into()),
+        ] {
+            assert!(matches!(before(e), BackendError::NotSent(_)));
+        }
+        assert!(matches!(before(BackendError::Auth("x".into())), BackendError::Auth(_)));
+        assert!(matches!(before(BackendError::Config("x".into())), BackendError::Config(_)));
+        assert!(matches!(before(BackendError::RateLimited), BackendError::RateLimited));
         assert!(matches!(
-            before(BackendError::Network("x".into())),
+            before(BackendError::Refused("413 Payload Too Large".into())),
             BackendError::Refused(_)
         ));
         assert!(matches!(
-            before(BackendError::Protocol("x".into())),
+            failed(Failed::NotRun(BackendError::Network("connection refused".into()))),
+            BackendError::NotSent(_)
+        ));
+        // Turned away as a whole with a 4xx: a refusal, nothing ran.
+        assert!(matches!(
+            failed(Failed::Rejected(BackendError::Protocol("400 Bad Request".into()))),
             BackendError::Refused(_)
         ));
-        assert!(matches!(
-            before(BackendError::Auth("x".into())),
-            BackendError::Auth(_)
-        ));
-        assert!(matches!(
-            before(BackendError::Config("x".into())),
-            BackendError::Config(_)
-        ));
+        assert!(matches!(failed(Failed::Rejected(BackendError::RateLimited)), BackendError::RateLimited));
+        // After it went out: unknown.
         assert!(matches!(
             failed(Failed::Unknown(BackendError::Protocol("cut off".into()))),
             BackendError::Network(_)
         ));
-        assert!(matches!(
-            failed(Failed::NotRun(BackendError::RateLimited)),
-            BackendError::Refused(_)
-        ));
     }
 
     #[test]
-    fn the_submission_names_identity_envelope_and_email() {
+    fn the_submission_names_identity_envelope_and_email_and_files_it_in_sent() {
+        let boxes = Boxes {
+            drafts: "dr".into(),
+            sent: "se".into(),
+        };
         let s = submission(
             "A",
             "#e",
+            &boxes,
             &from("i", "x@home.example"),
             &["r@x.example".into()],
         );
@@ -670,6 +884,10 @@ mod tests {
         assert_eq!(
             s["create"]["s"]["envelope"]["rcptTo"][0]["email"],
             "r@x.example"
+        );
+        assert_eq!(
+            s["onSuccessUpdateEmail"]["#s"],
+            json!({ "mailboxIds/dr": null, "mailboxIds/se": true, "keywords/$draft": null, "keywords/$seen": true })
         );
     }
 }

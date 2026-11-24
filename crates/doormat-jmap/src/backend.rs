@@ -187,6 +187,10 @@ struct RoleIds {
     /// Where `send` files its copy; `None` for an account without one,
     /// which then cannot send.
     sent: Option<String>,
+    /// Where `send` imports the message before it is submitted (it moves
+    /// to `sent` once the submission is made); `None` for an account
+    /// without one, which then cannot send.
+    drafts: Option<String>,
 }
 
 impl JmapBackend {
@@ -760,6 +764,7 @@ impl Backend for JmapBackend {
             trash: find(Role::Trash)?,
             junk: pick(&list, Role::Junk),
             sent: pick(&list, Role::Sent),
+            drafts: pick(&list, Role::Drafts),
         };
         *self.roles.lock().await = Some(ids);
         Ok(list)

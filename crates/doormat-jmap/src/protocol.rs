@@ -145,6 +145,10 @@ pub(crate) struct SetResponse {
     pub not_created: Option<HashMap<String, SetError>>,
     #[serde(default)]
     pub not_updated: Option<HashMap<String, SetError>>,
+    #[serde(default)]
+    pub destroyed: Option<Vec<String>>,
+    #[serde(default)]
+    pub not_destroyed: Option<HashMap<String, SetError>>,
 }
 
 /// Why one object in a `/set` call was not changed (RFC 8620 section 5.3).

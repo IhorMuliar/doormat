@@ -384,6 +384,25 @@ impl Account {
     }
 }
 
+/// Uploads `raw` (ASCII) as a blob of the account; its id.
+pub async fn upload(a: &Account, raw: &[u8]) -> String {
+    let text = std::str::from_utf8(raw).expect("ASCII message");
+    let v = post(
+        &a.http,
+        &a.address,
+        &a.password,
+        BLOB,
+        json!([["Blob/upload", { "accountId": a.account_id, "create": {
+            "b": { "data": [{ "data:asText": text }], "type": "message/rfc822" },
+        } }, "u"]]),
+    )
+    .await;
+    resp(&v, "u")["created"]["b"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("upload: {v}"))
+        .to_owned()
+}
+
 pub fn utc(ts: i64) -> String {
     // Test-side formatting of whole seconds, independent of the crate's own.
     let days = ts.div_euclid(86_400);

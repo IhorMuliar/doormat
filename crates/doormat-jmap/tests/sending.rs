@@ -108,6 +108,89 @@ async fn envelope_from(a: &Account, email: &str) -> String {
         .to_owned()
 }
 
+/// The ids of the messages in the mailbox with `role`.
+async fn in_mailbox(a: &Account, role: &str) -> Vec<String> {
+    let mailbox = a.mailbox(role).await.unwrap();
+    let v = a
+        .jmap(json!([["Email/query", { "accountId": a.account_id, "filter": { "inMailbox": mailbox } }, "q"]]))
+        .await;
+    resp(&v, "q")["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i.as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn keywords(a: &Account, email: &str) -> serde_json::Value {
+    let v = a
+        .jmap(json!([["Email/get", { "accountId": a.account_id, "ids": [email], "properties": ["keywords"] }, "g"]]))
+        .await;
+    resp(&v, "g")["list"][0]["keywords"].clone()
+}
+
+/// Imports `raw` into Drafts as a draft, as an attempt that never
+/// submitted leaves it; with `submit`, also submits it without filing it,
+/// as an attempt cut off between the two would.
+async fn leave_in_drafts(a: &Account, raw: &[u8], submit: bool) -> String {
+    let drafts = a.mailbox("drafts").await.unwrap();
+    let v = a
+        .jmap_submission(json!([["Identity/get", { "accountId": a.account_id }, "i"]]))
+        .await;
+    let identity = resp(&v, "i")["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["email"] == a.address.as_str())
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let blob = support::upload(a, raw).await;
+    let mut calls = vec![json!(["Email/import", { "accountId": a.account_id, "emails": { "e": {
+        "blobId": blob, "mailboxIds": { drafts: true }, "keywords": { "$draft": true, "$seen": true },
+    } } }, "e"])];
+    if submit {
+        calls.push(json!(["EmailSubmission/set", { "accountId": a.account_id, "create": { "s": {
+            "identityId": identity, "emailId": "#e",
+            "envelope": { "mailFrom": { "email": a.address }, "rcptTo": [{ "email": a.address }] },
+        } } }, "s"]));
+    }
+    let v = a.jmap_submission(json!(calls)).await;
+    if submit {
+        assert!(resp(&v, "s")["created"]["s"]["id"].is_string(), "{v}");
+    }
+    resp(&v, "e")["created"]["e"]["id"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+async fn a_drafts_copy_counts_as_sent_only_with_a_submission() {
+    let server = server_or_skip!();
+    let a = server.account("drafts").await;
+    let b = a.backend(50);
+
+    // Never submitted: not sent, and cleaned up.
+    let id = message_id("leftover");
+    let left = leave_in_drafts(&a, &raw(&a.address, &a.address, "Leftover", &id, None), false).await;
+    assert_eq!(in_mailbox(&a, "drafts").await, vec![left]);
+    assert_eq!(b.find_sent(&id).await.unwrap(), None);
+    assert!(in_mailbox(&a, "drafts").await.is_empty(), "the leftover is destroyed");
+    assert!(a.all_ids().await.is_empty());
+
+    // Submitted but not filed: sent, and moved to Sent.
+    let id = message_id("unfiled");
+    let copy = leave_in_drafts(&a, &raw(&a.address, &a.address, "Unfiled", &id, None), true).await;
+    assert_eq!(b.find_sent(&id).await.unwrap().as_deref(), Some(copy.as_str()));
+    assert_eq!(in_mailbox(&a, "sent").await, vec![copy.clone()]);
+    assert!(in_mailbox(&a, "drafts").await.is_empty());
+    assert_eq!(keywords(&a, &copy).await, json!({ "$seen": true }));
+    // Its arrival in the inbox, with the same Message-ID, is left alone.
+    let both = with_id(&a, &b, &id, 2).await;
+    assert_eq!(both.len(), 2);
+    assert_eq!(b.find_sent(&id).await.unwrap().as_deref(), Some(copy.as_str()));
+    server.remove(a).await;
+}
+
 #[tokio::test]
 async fn a_message_sent_to_itself_arrives_and_leaves_a_sent_copy() {
     let server = server_or_skip!();
@@ -128,6 +211,10 @@ async fn a_message_sent_to_itself_arrives_and_leaves_a_sent_copy() {
     let copy = both.iter().find(|m| m.remote_id == sent).expect("the Sent copy");
     assert_eq!(copy.mailbox_ids, vec![sent_box]);
     assert!(copy.seen, "the Sent copy is $seen");
+    // Imported into Drafts and filed in Sent by the submission's
+    // onSuccessUpdateEmail: no longer a draft, nothing left in Drafts.
+    assert_eq!(keywords(&a, &sent).await, json!({ "$seen": true }));
+    assert!(in_mailbox(&a, "drafts").await.is_empty());
     assert_eq!(copy.subject, "To myself");
     assert_eq!(copy.from[0].email, a.address);
     assert_eq!(copy.from[0].name.as_deref(), Some("Tester"));
@@ -207,6 +294,9 @@ async fn a_wildcard_identity_is_tried_and_falls_back() {
     let both = with_id(&a, &b, &id, 2).await;
     assert!(both.iter().any(|m| m.remote_id != sent && m.from[0].email == any));
     assert_eq!(envelope_from(&a, &sent).await, a.address);
+    // The fallback's submission filed it in Sent too.
+    assert_eq!(in_mailbox(&a, "sent").await, vec![sent.clone()]);
+    assert!(in_mailbox(&a, "drafts").await.is_empty());
     server.remove(a).await;
 }
 
@@ -226,7 +316,7 @@ async fn a_refused_recipient_is_refused_and_leaves_no_copy() {
         matches!(&err, BackendError::Refused(m) if m.contains("550")),
         "{err:?}"
     );
-    assert!(a.all_ids().await.is_empty(), "the Sent copy was destroyed");
+    assert!(a.all_ids().await.is_empty(), "the copy was destroyed, in Drafts or Sent");
     assert_eq!(b.find_sent(&id).await.unwrap(), None);
 
     // No recipients at all: refused before anything is uploaded.

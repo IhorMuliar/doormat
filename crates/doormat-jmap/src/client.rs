@@ -120,6 +120,11 @@ pub(crate) enum Failed {
     /// made, the session could not be read, or the request was turned away
     /// with a 4xx status before it was processed.
     NotRun(BackendError),
+    /// The server read the request and turned it away as a whole with a
+    /// 4xx status (credentials, limits, a request it will not take), so it
+    /// ran none of the calls. Sending the same request again would get the
+    /// same answer, except after a rate limit.
+    Rejected(BackendError),
     /// The server may have run some or all of the calls: the connection
     /// broke or timed out after the request went out, the answer was a
     /// server error, or it could not be read.
@@ -129,7 +134,7 @@ pub(crate) enum Failed {
 impl Failed {
     pub(crate) fn into_inner(self) -> BackendError {
         match self {
-            Failed::NotRun(e) | Failed::Unknown(e) => e,
+            Failed::NotRun(e) | Failed::Rejected(e) | Failed::Unknown(e) => e,
         }
     }
 }
@@ -139,24 +144,44 @@ pub(crate) type Call = (&'static str, Value, String);
 
 /// The responses of one request, looked up by call id.
 pub(crate) struct Responses {
-    by_id: HashMap<String, (String, Value)>,
+    /// Every response by call id, in the order the server gave them. A
+    /// call may have more than one: `EmailSubmission/set` with
+    /// `onSuccessUpdateEmail` is followed by an implicit `Email/set` under
+    /// the same id (RFC 8621 section 7.5).
+    by_id: HashMap<String, Vec<(String, Value)>>,
     /// The method each call id was sent as; a response under another name
     /// (other than `error`) does not answer that call.
     sent: HashMap<String, &'static str>,
 }
 
 impl Responses {
+    fn new(responses: Vec<(String, Value, String)>, sent: HashMap<String, &'static str>) -> Self {
+        let mut by_id: HashMap<String, Vec<(String, Value)>> = HashMap::new();
+        for (name, args, id) in responses {
+            by_id.entry(id).or_default().push((name, args));
+        }
+        Responses { by_id, sent }
+    }
+
     /// The typed result of call `id`, or the method error the server
     /// returned for it.
     pub(crate) fn take<T: DeserializeOwned>(
         &mut self,
         id: &str,
     ) -> BackendResult<Result<T, MethodError>> {
-        let (name, args) = self
-            .by_id
-            .remove(id)
-            .ok_or_else(|| BackendError::Protocol(format!("no response for call {id}")))?;
         let sent = self.sent.get(id).copied().unwrap_or_default();
+        let list = self
+            .by_id
+            .get_mut(id)
+            .filter(|l| !l.is_empty())
+            .ok_or_else(|| BackendError::Protocol(format!("no response for call {id}")))?;
+        // The call's own answer (or its error) comes first; an implicit
+        // response after it is left for `take_implicit`.
+        let at = list
+            .iter()
+            .position(|(n, _)| n == sent || n == "error")
+            .unwrap_or(0);
+        let (name, args) = list.remove(at);
         if name != "error" && name != sent {
             return Err(BackendError::Protocol(format!(
                 "call {id} was {sent}, the response is {name}"
@@ -170,6 +195,21 @@ impl Responses {
         serde_json::from_value(args)
             .map(Ok)
             .map_err(|e| BackendError::Protocol(format!("malformed {name} response: {e}")))
+    }
+
+    /// The implicit response named `name` that the server added under call
+    /// `id` (see [`Responses`]), if it gave one.
+    pub(crate) fn take_implicit<T: DeserializeOwned>(
+        &mut self,
+        id: &str,
+        name: &str,
+    ) -> Option<BackendResult<T>> {
+        let list = self.by_id.get_mut(id)?;
+        let at = list.iter().position(|(n, _)| n == name)?;
+        let (_, args) = list.remove(at);
+        Some(serde_json::from_value(args).map_err(|e| {
+            BackendError::Protocol(format!("malformed implicit {name} response: {e}"))
+        }))
     }
 
     /// Like [`Responses::take`], with method errors mapped by [`method_error`].
@@ -359,7 +399,7 @@ impl Client {
                 // limits, a malformed request); a 5xx may come from a proxy
                 // that gave up while the server was still working on it.
                 if status.is_client_error() {
-                    Failed::NotRun(e)
+                    Failed::Rejected(e)
                 } else {
                     Failed::Unknown(e)
                 }
@@ -384,12 +424,7 @@ impl Client {
                 *slot = None;
             }
         }
-        let by_id = wire
-            .method_responses
-            .into_iter()
-            .map(|(name, args, id)| (id, (name, args)))
-            .collect();
-        Ok(Responses { by_id, sent })
+        Ok(Responses::new(wire.method_responses, sent))
     }
 
     /// Uploads `data` as one blob of type `kind` to the session's
@@ -409,7 +444,13 @@ impl Client {
             .send()
             .await
             .map_err(transport_error)?;
-        let response = check_status(response).await?;
+        let status = response.status();
+        let response = check_status(response).await.map_err(|e| match e {
+            // The server read the blob and will not take it (too large,
+            // over quota): a refusal, not a failure to reach it.
+            BackendError::Protocol(m) if status.is_client_error() => BackendError::Refused(m),
+            other => other,
+        })?;
         let bytes = response.bytes().await.map_err(transport_error)?;
         let wire: UploadWire = serde_json::from_slice(&bytes)
             .map_err(|e| BackendError::Protocol(format!("malformed upload answer: {e}")))?;
@@ -748,14 +789,31 @@ mod tests {
 
     fn responses(json: &str, sent: &[(&str, &'static str)]) -> Responses {
         let wire: ResponseWire = serde_json::from_str(json).unwrap();
-        Responses {
-            by_id: wire
-                .method_responses
-                .into_iter()
-                .map(|(name, args, id)| (id, (name, args)))
-                .collect(),
-            sent: sent.iter().map(|(id, n)| (id.to_string(), *n)).collect(),
-        }
+        Responses::new(
+            wire.method_responses,
+            sent.iter().map(|(id, n)| (id.to_string(), *n)).collect(),
+        )
+    }
+
+    /// `onSuccessUpdateEmail`'s implicit `Email/set` comes under the
+    /// submission's call id, after it: each is read by its own name.
+    #[test]
+    fn an_implicit_response_under_the_same_id_is_kept_apart() {
+        use crate::protocol::SetResponse;
+        let json = r#"{"methodResponses":[
+            ["EmailSubmission/set",{"created":{"s":{"id":"S1"}}},"s"],
+            ["Email/set",{"updated":{"M1":null}},"s"]]}"#;
+        let mut r = responses(json, &[("s", "EmailSubmission/set")]);
+        let sub: SetResponse = r.ok("s").unwrap();
+        assert!(sub.created.unwrap().contains_key("s"));
+        let set: SetResponse = r.take_implicit("s", "Email/set").unwrap().unwrap();
+        assert!(set.updated.unwrap().contains_key("M1"));
+        assert!(r.take_implicit::<SetResponse>("s", "Email/set").is_none());
+        // Without the implicit one, nothing is made up.
+        let json = r#"{"methodResponses":[["EmailSubmission/set",{"created":{}},"s"]]}"#;
+        let mut r = responses(json, &[("s", "EmailSubmission/set")]);
+        assert!(r.take_implicit::<SetResponse>("s", "Email/set").is_none());
+        assert!(r.ok::<SetResponse>("s").is_ok());
     }
 
     #[test]
