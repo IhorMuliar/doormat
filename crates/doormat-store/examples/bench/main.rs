@@ -7,7 +7,8 @@
 //! ```
 //!
 //! Sections: the real store at each size (insert rate, file size with the
-//! FTS share, search, list, dismiss and cold-start latency, pragmas), then
+//! FTS share, search, a whole search keystroke as the window makes it, list,
+//! board, arrival addresses, dismiss and cold-start latency, pragmas), then
 //! FTS layout experiments on FTS-only files built from the same corpus.
 
 mod corpus;
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 use corpus::{ACCOUNTS, Corpus};
 use doormat_model::Action;
 use doormat_model::AccountKind;
-use doormat_store::{Body, ListKind, MessageId, Store};
+use doormat_store::{Body, ListKind, MessageId, SearchOptions, Store};
 
 pub const SEED: u64 = 0x00d0_0a11;
 const BATCH: usize = 1000;
@@ -198,6 +199,12 @@ struct StoreResult {
     file_bytes: u64,
     space: Vec<(String, u64)>,
     search: Vec<((f64, f64, f64), f64)>,
+    /// What one keystroke in the search field costs (see `keystroke`), and
+    /// its parts: the filtered page, the hit lines, the sender counts.
+    keystroke: Vec<[(f64, f64, f64); 4]>,
+    /// The From picker's arrival addresses, and the board.
+    arrivals: (f64, f64, f64),
+    board: (f64, f64, f64),
     list: (f64, f64, f64),
     dismiss: (f64, f64, f64),
     cold_inner: (f64, f64, f64),
@@ -268,6 +275,9 @@ fn bench_store(corpus: &Corpus, sets: &[QuerySet], dir: &Path, n: usize, html: b
             file_bytes,
             space,
             search: Vec::new(),
+            keystroke: Vec::new(),
+            arrivals: (0.0, 0.0, 0.0),
+            board: (0.0, 0.0, 0.0),
             list: (0.0, 0.0, 0.0),
             dismiss: (0.0, 0.0, 0.0),
             cold_inner: (0.0, 0.0, 0.0),
@@ -304,6 +314,41 @@ fn bench_store(corpus: &Corpus, sets: &[QuerySet], dir: &Path, n: usize, html: b
             / set.queries.len() as f64;
         search.push((percentiles(&mut samples), matches));
     }
+
+    // A keystroke in the search field, as the core's `search_page` makes
+    // it: one page with Trash left out, its hit lines, the top senders of
+    // every match, and the marks of each row's subject and sender.
+    let mut keystroke = Vec::new();
+    for set in sets {
+        for q in &set.queries {
+            keystroke_once(&store, q);
+        }
+        let mut parts: [Vec<Duration>; 4] = Default::default();
+        for _ in 0..20 {
+            for q in &set.queries {
+                for (all, part) in parts.iter_mut().zip(keystroke_once(&store, q)) {
+                    all.push(part);
+                }
+            }
+        }
+        keystroke.push(parts.map(|mut p| percentiles(&mut p)));
+    }
+
+    let domains: Vec<String> = ["owner.example", "gmail.example", "work.example", "other.example"].map(String::from).to_vec();
+    let mut samples = Vec::new();
+    for _ in 0..50 {
+        let t = Instant::now();
+        std::hint::black_box(store.arrival_addresses(&domains, 20).expect("arrivals"));
+        samples.push(t.elapsed());
+    }
+    let arrivals = percentiles(&mut samples);
+    let mut samples = Vec::new();
+    for _ in 0..200 {
+        let t = Instant::now();
+        std::hint::black_box(store.board(1_800_000_000, LIMIT).expect("board"));
+        samples.push(t.elapsed());
+    }
+    let board = percentiles(&mut samples);
 
     // Inbox list.
     let mut samples = Vec::new();
@@ -352,11 +397,40 @@ fn bench_store(corpus: &Corpus, sets: &[QuerySet], dir: &Path, n: usize, html: b
         file_bytes,
         space,
         search,
+        keystroke,
+        arrivals,
+        board,
         list,
         dismiss,
         cold_inner: percentiles(&mut inner),
         cold_process: percentiles(&mut process),
     }
+}
+
+/// One search keystroke: (whole, page, hit lines, senders).
+fn keystroke_once(store: &Store, q: &str) -> [Duration; 4] {
+    let options = SearchOptions::default();
+    let start = Instant::now();
+    let (page, lines, senders) = store
+        .snapshot(|s| {
+            let t = Instant::now();
+            let rows = s.search_with(q, &options, LIMIT, None)?;
+            let page = t.elapsed();
+            let t = Instant::now();
+            let ids: Vec<MessageId> = rows.iter().map(|r| r.id).collect();
+            std::hint::black_box(s.hit_lines(&ids, q)?);
+            let lines = t.elapsed();
+            let t = Instant::now();
+            std::hint::black_box(s.search_senders(q, &options, 4)?);
+            let senders = t.elapsed();
+            for r in &rows {
+                std::hint::black_box(doormat_store::marks(&r.subject, q));
+                std::hint::black_box(doormat_store::marks(r.sender_name.as_deref().unwrap_or(""), q));
+            }
+            Ok((page, lines, senders))
+        })
+        .expect("keystroke");
+    [start.elapsed(), page, lines, senders]
 }
 
 /// The child of the cold-start measurement: open, list the inbox, report.
@@ -414,6 +488,17 @@ fn print_store_tables(results: &[StoreResult], sets: &[QuerySet]) {
         println!();
     }
 
+    println!("\n## Search keystroke (page without Trash + hit lines + top 4 senders over every match + marks), ms p50 / p95 / p99\n");
+    for r in results {
+        println!("### {} messages\n", r.n);
+        println!("| Query | Keystroke | Page | Hit lines | Senders |");
+        println!("|---|---:|---:|---:|---:|");
+        for (set, k) in sets.iter().zip(&r.keystroke) {
+            println!("| {} | {} | {} | {} | {} |", set.name, fmt3(k[0]), fmt3(k[1]), fmt3(k[2]), fmt3(k[3]));
+        }
+        println!();
+    }
+
     println!("\n## Lists, dismiss and cold start, ms p50 / p95 / p99\n");
     print!("| Operation |");
     for r in results {
@@ -433,6 +518,8 @@ fn print_store_tables(results: &[StoreResult], sets: &[QuerySet]) {
         println!();
     };
     line(&format!("Inbox list, {LIMIT} rows"), &|r| r.list);
+    line(&format!("Board, {LIMIT} rows a list"), &|r| r.board);
+    line("Arrival addresses (From picker), 4 domains", &|r| r.arrivals);
     line("Dismiss (local txn + queue insert)", &|r| r.dismiss);
     line("Cold start: open + first inbox list, in process", &|r| r.cold_inner);
     line("Cold start: whole child process, spawn to exit", &|r| r.cold_process);

@@ -35,7 +35,7 @@ pub(crate) const PREFIX: &str = "1 2 3";
 pub(crate) const VERSION: i64 = MIGRATIONS.len() as i64;
 
 /// The migrations, in order. Never edit one that has shipped; append.
-const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9];
+const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10];
 
 /// Version 1. (Its accounts and message details gained columns in version
 /// 2.)
@@ -411,6 +411,22 @@ CREATE INDEX outbox_due ON outbox(account_id, not_before) WHERE state <= 1;
 DELETE FROM settings WHERE key = 'converter_version';
 "#;
 
+/// Version 10: two indexes, for search and the From picker. Only adds.
+///
+/// - `messages_search`: `messages_time`'s `(id, received_at)` plus the
+///   list role and the sender address. Search reads its matches through
+///   it, and with Trash left out (the default) and the "Only from" filter
+///   it must look at both for every match; this way it never reads the
+///   wide message rows, and counting matches by sender is a scan of it.
+/// - `message_details_delivered`: the addresses mail was delivered to,
+///   without case, so the owner's per-site aliases are listed from the
+///   index instead of a scan of every message's details.
+const V10: &str = r#"
+CREATE INDEX messages_search ON messages(id, received_at, role, sender_email);
+CREATE INDEX message_details_delivered ON message_details(delivered_to COLLATE NOCASE)
+    WHERE delivered_to IS NOT NULL;
+"#;
+
 /// Brings the schema up to [`VERSION`].
 ///
 /// Each step runs in an immediate (write-locked) transaction that reads the
@@ -601,6 +617,55 @@ mod tests {
         .unwrap();
         conn.execute("DELETE FROM accounts WHERE id = 1", []).unwrap();
         assert_eq!(count("SELECT count(*) FROM outbox"), 0);
+    }
+
+    /// A version-9 store keeps everything (mail, queued actions, the
+    /// outbox) and gains the two indexes, which search and the From picker
+    /// then read through.
+    #[test]
+    fn version_ten_adds_the_search_and_arrival_indexes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        for m in &MIGRATIONS[..9] {
+            conn.execute_batch(&m.replace("{TOKENIZE}", TOKENIZE).replace("{PREFIX}", PREFIX)).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 9).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts (kind, address, cursor) VALUES ('jmap', 'a@b', 'c1');
+             INSERT INTO mailboxes (account_id, remote_id, name, role) VALUES (1, 'in', 'Inbox', 2);
+             INSERT INTO messages (account_id, remote_id, received_at, role, seen, flagged, has_attachments,
+                                   sender_email, subject, preview, fts_hash, until)
+                 VALUES (1, 'r1', 100, 2, 0, 1, 0, 'x@shop.example', 'Ticket', 'p', 7, 86400);
+             INSERT INTO message_details (message_id, size, in_reply_to, refs, from_addrs, to_addrs, cc_addrs,
+                                          reply_to_addrs, body_text, delivered_to)
+                 VALUES (1, 10, '[]', '[]', '[]', '[]', '[]', '[]', 'text', 'Shop@Me.example');
+             INSERT INTO message_fts (rowid, subject, sender, recipients, body, attachments)
+                 VALUES (1, 'Ticket', 'x@shop.example', '', 'text', '');
+             INSERT INTO pending_ops (account_id, remote_id, action, class, created_at) VALUES (1, 'r1', 'dismiss', 0, 1);
+             INSERT INTO outbox (account_id, kind, payload, not_before, created_at) VALUES (1, 'send', '{}', 5, 1);",
+        )
+        .unwrap();
+        migrate(&mut conn).unwrap();
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(count("PRAGMA user_version"), VERSION);
+        assert_eq!(count("SELECT count(*) FROM sqlite_schema WHERE name IN ('messages_search', 'message_details_delivered')"), 2);
+        assert_eq!(count("SELECT count(*) FROM messages WHERE until = 86400 AND sender_email = 'x@shop.example'"), 1);
+        assert_eq!(count("SELECT count(*) FROM message_details WHERE delivered_to = 'Shop@Me.example'"), 1);
+        assert_eq!(count("SELECT count(*) FROM pending_ops"), 1);
+        assert_eq!(count("SELECT count(*) FROM outbox WHERE state = 0"), 1);
+        assert_eq!(count("SELECT count(*) FROM message_fts WHERE message_fts MATCH 'tick*'"), 1);
+        let plan: String = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT delivered_to, count(*) FROM message_details
+                 INDEXED BY message_details_delivered
+                 WHERE delivered_to IS NOT NULL GROUP BY delivered_to COLLATE NOCASE",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect::<Vec<_>>()
+            .join("; ");
+        assert!(plan.contains("COVERING INDEX message_details_delivered"), "{plan}");
     }
 
     /// Several processes opening an old file at the same moment: every one

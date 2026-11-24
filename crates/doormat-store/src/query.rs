@@ -1,5 +1,8 @@
 //! Reading: the lists, one message, and search.
 
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+
 use doormat_model::{AttachmentMeta, Role, Timestamp};
 use rusqlite::{OptionalExtension, Row, params};
 
@@ -159,12 +162,9 @@ const MAX_TERMS: usize = 16;
 /// which the tokenizer treats as a separator, counts as none), because an
 /// empty phrase would match nothing and empty the whole result.
 pub fn fts_query(input: &str) -> Option<String> {
-    let terms: Vec<String> = input
-        // Control characters (NUL included, which would end the query
-        // string inside FTS5) separate words like spaces do.
-        .split(|c: char| c.is_whitespace() || c.is_control())
-        .filter(|w| w.chars().any(is_token_char))
-        .take(MAX_TERMS)
+    // Control characters (NUL included, which would end the query string
+    // inside FTS5) separate words like spaces do.
+    let terms: Vec<String> = typed_words(input)
         .map(|w| format!("\"{}\"*", w.replace('"', "\"\"")))
         .collect();
     if terms.is_empty() {
@@ -174,19 +174,20 @@ pub fn fts_query(input: &str) -> Option<String> {
     }
 }
 
-/// A character that makes a token for the index's tokenizer: FTS5's
-/// `unicode61` keeps the general categories `L*`, `N*` and `Co`, minus its
-/// extra separators (see `schema::TOKENIZE`). Marks (`M*`) do not count:
-/// Rust's `is_alphanumeric` accepts some of them (U+0345 is alphabetic),
-/// and a term of marks alone would become an empty phrase.
+/// A character that makes a token for the index's tokenizer (see
+/// [`crate::fold`]): a word with none of them cannot match anything.
 fn is_token_char(c: char) -> bool {
-    use icu_properties::CodePointMapData;
-    use icu_properties::props::{GeneralCategory, GeneralCategoryGroup};
-    let gc = CodePointMapData::<GeneralCategory>::new().get(c);
-    (GeneralCategoryGroup::Letter.contains(gc)
-        || GeneralCategoryGroup::Number.contains(gc)
-        || GeneralCategoryGroup::PrivateUse.contains(gc))
-        && !crate::schema::SEPARATORS.contains(c)
+    crate::fold::is_token_char(c)
+}
+
+/// The typed words of `input` as `fts_query` takes them (split on
+/// whitespace and control characters, words with no token character
+/// dropped, at most [`MAX_TERMS`]).
+fn typed_words(input: &str) -> impl Iterator<Item = &str> {
+    input
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| w.chars().any(is_token_char))
+        .take(MAX_TERMS)
 }
 
 const ROW_COLUMNS: &str = "m.id, m.account_id, m.received_at, m.sender_name, m.sender_email, \
@@ -242,6 +243,12 @@ fn list_filter(kind: ListKind, prefix: &str) -> String {
     }
 }
 
+/// The board's condition (see [`ListKind::Board`]), for the board's
+/// expiry.
+pub(crate) fn board_filter(prefix: &str) -> String {
+    list_filter(ListKind::Board, prefix)
+}
+
 /// The index a list must be read through, when the planner cannot be left
 /// to choose. Without statistics SQLite takes `messages_role` for unseen
 /// junk, which walks every junk message, seen or not, to find the unseen
@@ -249,7 +256,10 @@ fn list_filter(kind: ListKind, prefix: &str) -> String {
 fn list_index(kind: ListKind) -> &'static str {
     match kind {
         ListKind::UnseenJunk => "INDEXED BY messages_junk_unseen",
-        ListKind::Inbox | ListKind::Junk | ListKind::Flagged | ListKind::Board => "",
+        // Pins are a few of all the mail; without this the planner walks
+        // every message out of the inbox (`messages_role`) to find them.
+        ListKind::Board => "INDEXED BY messages_flagged",
+        ListKind::Inbox | ListKind::Junk | ListKind::Flagged => "",
     }
 }
 
@@ -683,22 +693,197 @@ pub struct BoardRows {
 /// tokenizer separates on treated alike. For subjects, senders and file
 /// names, which the window highlights.
 pub fn marks(text: &str, query: &str) -> Vec<Mark> {
-    // CONTRACT STUB (store)
-    let _ = (text, query);
-    Vec::new()
+    let words = Words::new(query);
+    if words.0.is_empty() {
+        return Vec::new();
+    }
+    words.marks(text)
 }
+
+/// The typed words of a query, each as the folded tokens the index's
+/// phrase query has (`amazon.co` is `amazon`, then the prefix `co`).
+struct Words(Vec<Vec<Vec<char>>>);
+
+impl Words {
+    fn new(query: &str) -> Self {
+        Words(
+            typed_words(query)
+                .map(|w| crate::fold::tokens(w).into_iter().map(|t| t.folded).collect::<Vec<_>>())
+                .filter(|w| !w.is_empty())
+                .collect(),
+        )
+    }
+
+    /// Where any word matches in `text`, ordered, overlapping and touching
+    /// ranges merged. A word matches where its tokens are consecutive tokens
+    /// of the text, all but the last whole and the last as a prefix, as FTS5
+    /// matches the phrase `"w1 w2"*`; the mark runs from the first token's
+    /// start to the end of the matched prefix.
+    fn marks(&self, text: &str) -> Vec<Mark> {
+        let tokens = crate::fold::tokens(text);
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        for word in &self.0 {
+            let k = word.len();
+            if tokens.len() < k {
+                continue;
+            }
+            let (whole, last) = word.split_at(k - 1);
+            let last = &last[0];
+            for i in 0..=tokens.len() - k {
+                let tail = &tokens[i + k - 1];
+                if whole.iter().zip(&tokens[i..]).all(|(w, t)| *w == t.folded) && tail.folded.starts_with(last) {
+                    found.push((tokens[i].start, tail.ends[last.len() - 1]));
+                }
+            }
+        }
+        found.sort_unstable();
+        let mut out: Vec<Mark> = Vec::new();
+        for (start, end) in found {
+            match out.last_mut() {
+                Some(m) if start <= m.end as usize => m.end = m.end.max(end as u32),
+                _ => out.push(Mark { start: start as u32, end: end as u32 }),
+            }
+        }
+        out
+    }
+}
+
+/// The longest hit line, in characters, `…` included.
+const HIT_LINE_CHARS: usize = 200;
+
+/// How many characters of a long line are kept before its first match.
+const HIT_CONTEXT: usize = 30;
+
+/// The hit line of one message's text (see [`HitLine`]).
+fn hit_line(text: &str, words: &Words) -> (String, Vec<Mark>) {
+    let mut first: Option<String> = None;
+    for line in text.split('\n') {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            continue;
+        }
+        if !words.0.is_empty() {
+            let marks = words.marks(&line);
+            if !marks.is_empty() {
+                return cut(&line, &marks);
+            }
+        }
+        if first.is_none() {
+            first = Some(line);
+            if words.0.is_empty() {
+                break;
+            }
+        }
+    }
+    first.map_or_else(|| (String::new(), Vec::new()), |l| cut(&l, &[]))
+}
+
+/// `line` cut to [`HIT_LINE_CHARS`] around its first mark, with `…` where
+/// something was cut, and the marks moved to the cut line.
+fn cut(line: &str, marks: &[Mark]) -> (String, Vec<Mark>) {
+    let bytes: Vec<usize> = line.char_indices().map(|(i, _)| i).chain(std::iter::once(line.len())).collect();
+    let n = bytes.len() - 1;
+    if n <= HIT_LINE_CHARS {
+        return (line.to_owned(), marks.to_vec());
+    }
+    let first = marks.first().map_or(0, |m| bytes.partition_point(|&b| b < m.start as usize));
+    // Leave some context before the first match, but use the whole window
+    // when the match is near the end; start at a word where one starts.
+    let mut start = first.saturating_sub(HIT_CONTEXT).min(n - (HIT_LINE_CHARS - 1));
+    if start > 0
+        && let Some(space) = line[bytes[start]..bytes[first]].find(' ')
+    {
+        start = bytes.partition_point(|&b| b <= bytes[start] + space);
+    }
+    let lead = start > 0;
+    let room = HIT_LINE_CHARS - usize::from(lead);
+    let (end, tail) = if n - start <= room { (n, false) } else { (start + room - 1, true) };
+    let (from, to) = (bytes[start], bytes[end]);
+    let mut out = String::with_capacity(to - from + 6);
+    if lead {
+        out.push('…');
+    }
+    let shift = out.len();
+    out.push_str(&line[from..to]);
+    if tail {
+        out.push('…');
+    }
+    let marks = marks
+        .iter()
+        .filter_map(|m| {
+            let (s, e) = ((m.start as usize).max(from), (m.end as usize).min(to));
+            (s < e).then(|| Mark { start: (s - from + shift) as u32, end: (e - from + shift) as u32 })
+        })
+        .collect();
+    (out, marks)
+}
+
+/// What one walk over a search's matches found (see
+/// `Store::walk_matches`).
+struct Walk {
+    /// The ids of the newest matches asked for, newest first.
+    page: Vec<i64>,
+    /// Every sender among the matches: (matches, newest (date, id)), most
+    /// matches first, then newest first.
+    groups: Vec<(u64, (i64, i64))>,
+}
+
+/// The sender counts of the last walk over a search's matches, so that
+/// [`Store::search_senders`] right after the first page of the same search
+/// (as the window asks for them, in one snapshot) does not walk every match
+/// again. Valid only while nothing was written since (see
+/// `Store::version`): a commit by any connection, or a write by this one,
+/// makes the next call walk again.
+pub(crate) struct SenderMemo {
+    fts: String,
+    include_trash: bool,
+    version: (i64, u64),
+    groups: Vec<(u64, (i64, i64))>,
+}
+
+/// The search filters of [`SearchOptions`] on the message `s`, with the
+/// two options as `?5` (include Trash) and `?6` (sender, or NULL).
+const OPTION_FILTER: &str = "(?5 OR s.role IS NOT 0) AND (?6 IS NULL OR s.sender_email = ?6 COLLATE NOCASE)";
+
+/// The narrow index search reads its matches through: id, date, list role
+/// and sender (schema version 10), so ordering and filtering thousands of
+/// matches never reads the wide message rows.
+const SEARCH_INDEX: &str = "INDEXED BY messages_search";
+
+/// A day, in seconds: a pin's `until` is the start of its last day.
+pub(crate) const DAY: i64 = 86_400;
 
 impl Store {
     /// The board (see [`BoardRows`]), each part up to `limit` rows, from
     /// one snapshot. `now` decides which dates are still to come.
     pub fn board(&self, now: Timestamp, limit: usize) -> Result<BoardRows> {
-        // CONTRACT STUB (store)
-        let _ = (now, limit);
-        Ok(BoardRows::default())
+        let filter = list_filter(ListKind::Board, "m.");
+        let index = list_index(ListKind::Board);
+        let dated_sql = format!(
+            "SELECT {ROW_COLUMNS} FROM messages m {index} WHERE {filter} AND m.until IS NOT NULL AND m.until > ?1 - {DAY}
+             ORDER BY m.until, m.received_at DESC, m.id DESC LIMIT ?2"
+        );
+        let undated_sql = format!(
+            "SELECT {ROW_COLUMNS} FROM messages m {index} WHERE {filter} AND (m.until IS NULL OR m.until <= ?1 - {DAY})
+             ORDER BY m.received_at DESC, m.id DESC LIMIT ?2"
+        );
+        self.snapshot(|s| {
+            let read = |sql: &str| -> Result<Vec<MessageRow>> {
+                let mut stmt = s.conn.prepare_cached(sql)?;
+                let rows = stmt.query_map(params![now, limit as i64], message_row)?;
+                rows.map(|r| finish(r?)).collect()
+            };
+            Ok(BoardRows { dated: read(&dated_sql)?, undated: read(&undated_sql)? })
+        })
     }
 
     /// [`Store::search`] narrowed by `options`: Trash left out unless
-    /// asked for, only one sender when given. Same order and paging.
+    /// asked for, only one sender when given. Same order and paging. The
+    /// filters are part of the query, so every page but the last is full.
+    ///
+    /// The first page (`before` = `None`) walks every match once and, in
+    /// the same walk, counts them by sender for [`Store::search_senders`],
+    /// which the window asks for right after it (see [`SenderMemo`]).
     pub fn search_with(
         &self,
         query: &str,
@@ -706,22 +891,38 @@ impl Store {
         limit: usize,
         before: Option<ListPosition>,
     ) -> Result<Vec<MessageRow>> {
-        // CONTRACT STUB (store): filters one page of `search` after the
-        // fact, so a page can come back short. Do it in SQL.
-        let rows = self.search(query, limit, before)?;
-        Ok(rows
-            .into_iter()
-            .filter(|r| options.include_trash || r.role != Some(Role::Trash))
-            .filter(|r| {
-                options.sender.as_deref().is_none_or(|s| {
-                    r.sender_email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(s))
-                })
-            })
-            .collect())
+        let Some(fts) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        if before.is_none() {
+            return self.snapshot(|s| {
+                let walk = s.walk_matches(&fts, options.include_trash, options.sender.as_deref(), limit)?;
+                let mut rows = Vec::with_capacity(walk.page.len());
+                for id in &walk.page {
+                    rows.extend(row_in(&s.conn, MessageId(*id))?);
+                }
+                Ok(rows)
+            });
+        }
+        let sql = format!(
+            "SELECT {ROW_COLUMNS} FROM messages m WHERE m.id IN (
+                 SELECT s.id FROM message_fts JOIN messages s {SEARCH_INDEX} ON s.id = message_fts.rowid
+                 WHERE message_fts MATCH ?1 AND (s.received_at, s.id) < (?2, ?3) AND {OPTION_FILTER}
+                 ORDER BY s.received_at DESC, s.id DESC LIMIT ?4)
+             ORDER BY m.received_at DESC, m.id DESC"
+        );
+        let (at, id) = bound(before);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(
+            params![fts, at, id, limit as i64, options.include_trash, options.sender],
+            message_row,
+        )?;
+        rows.map(|r| finish(r?)).collect()
     }
 
     /// [`Store::search_files`] narrowed by `options` (files of erased mail
-    /// left out unless asked for; one sender).
+    /// left out unless asked for; one sender), in the query, so pages are
+    /// full.
     pub fn search_files_with(
         &self,
         query: &str,
@@ -729,34 +930,174 @@ impl Store {
         limit: usize,
         before: Option<ListPosition>,
     ) -> Result<Vec<AttachmentRow>> {
-        // CONTRACT STUB (store): filters one page after the fact.
-        let rows = self.search_files(query, limit, before)?;
-        Ok(rows
-            .into_iter()
-            .filter(|r| options.include_trash || r.message.role != Some(Role::Trash))
-            .filter(|r| {
-                options.sender.as_deref().is_none_or(|s| {
-                    r.message.sender_email.as_deref().is_some_and(|e| e.eq_ignore_ascii_case(s))
-                })
+        let fts = fts_query(query);
+        if fts.is_none() && !query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        // The message is joined through the narrow search index; CROSS JOIN
+        // keeps the attachments (in date order, or the matches) outermost.
+        let ids = if fts.is_some() {
+            format!(
+                "SELECT a.id FROM attachment_fts CROSS JOIN attachments a ON a.id = attachment_fts.rowid
+                 CROSS JOIN messages s {SEARCH_INDEX} ON s.id = a.message_id
+                 WHERE attachment_fts MATCH ?4 AND (a.received_at, a.id) < (?1, ?2) AND {OPTION_FILTER}
+                 ORDER BY a.received_at DESC, a.id DESC LIMIT ?3"
+            )
+        } else {
+            format!(
+                "SELECT a.id FROM attachments a INDEXED BY attachments_files
+                 CROSS JOIN messages s {SEARCH_INDEX} ON s.id = a.message_id
+                 WHERE a.inline = 0 AND (a.received_at, a.id) < (?1, ?2) AND ?4 IS NULL AND {OPTION_FILTER}
+                 ORDER BY a.received_at DESC, a.id DESC LIMIT ?3"
+            )
+        };
+        let sql = format!(
+            "SELECT {ROW_COLUMNS}, a.id, a.name, a.mime_type, a.size, a.remote_ref
+             FROM attachments a JOIN messages m ON m.id = a.message_id
+             WHERE a.id IN ({ids}) ORDER BY a.received_at DESC, a.id DESC"
+        );
+        let (at, id) = bound(before);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(
+            params![at, id, limit as i64, fts, options.include_trash, options.sender],
+            |r| {
+                Ok((
+                    message_row(r)?,
+                    AttachmentId(r.get(ROW_WIDTH)?),
+                    r.get::<_, Option<String>>(ROW_WIDTH + 1)?,
+                    r.get::<_, String>(ROW_WIDTH + 2)?,
+                    r.get::<_, i64>(ROW_WIDTH + 3)?,
+                    r.get::<_, String>(ROW_WIDTH + 4)?,
+                ))
+            },
+        )?;
+        rows.map(|r| {
+            let (row, id, name, mime_type, size, remote_ref) = r?;
+            Ok(AttachmentRow {
+                id,
+                message: finish(row)?,
+                name,
+                mime_type,
+                size: size.max(0) as u64,
+                remote_ref,
             })
-            .collect())
+        })
+        .collect()
     }
 
     /// The `n` senders with the most matches of `query` under `options`
     /// (its `sender` ignored), most first, ties by the newest match. Counts
-    /// every match, not one page.
+    /// every match, not one page. Addresses are grouped without ASCII case;
+    /// each comes as its newest match spells it, with that match's name.
+    /// Matches without a sender address (none, or an empty one) are not
+    /// counted: there is nothing to filter them by.
     pub fn search_senders(&self, query: &str, options: &SearchOptions, n: usize) -> Result<Vec<SenderCount>> {
-        // CONTRACT STUB (store)
-        let _ = (query, options, n);
-        Ok(Vec::new())
+        let Some(fts) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        self.snapshot(|s| {
+            let version = s.version()?;
+            let memo = s.sender_memo.borrow_mut().take();
+            let groups = match memo {
+                Some(m) if m.fts == fts && m.include_trash == options.include_trash && m.version == version => m.groups,
+                _ => s.walk_matches(&fts, options.include_trash, None, 0)?.groups,
+            };
+            let mut newest = s.conn.prepare_cached("SELECT sender_email, sender_name FROM messages WHERE id = ?1")?;
+            let out = groups
+                .iter()
+                .take(n)
+                .map(|&(count, (_, id))| {
+                    let (email, name): (String, Option<String>) = newest.query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                    Ok(SenderCount { name, email, messages: count })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            *s.sender_memo.borrow_mut() = Some(SenderMemo { fts, include_trash: options.include_trash, version, groups });
+            Ok(out)
+        })
+    }
+
+    /// What tells two reads of this connection apart: SQLite's
+    /// `data_version` (another connection committed) and this connection's
+    /// count of changed rows (it wrote itself).
+    fn version(&self) -> Result<(i64, u64)> {
+        let data: i64 = self.conn.prepare_cached("PRAGMA data_version")?.query_row([], |r| r.get(0))?;
+        Ok((data, self.conn.total_changes()))
+    }
+
+    /// Walks every match of `fts` (Trash left out unless `include_trash`)
+    /// once through the narrow search index: the newest `limit` of those
+    /// from `sender` (any, when `None`) by (date, id), newest first, and
+    /// all matches counted by sender address, kept in [`SenderMemo`].
+    ///
+    /// SQLite would sort every match by address to group them, which at
+    /// 50,000 messages cost most of a keystroke for a short prefix; here a
+    /// group's count and newest match are kept, and the newest match's
+    /// address and name are read only for the senders shown.
+    fn walk_matches(&self, fts: &str, include_trash: bool, sender: Option<&str>, limit: usize) -> Result<Walk> {
+        let version = self.version()?;
+        let sql = format!(
+            "SELECT s.id, s.received_at, s.sender_email
+             FROM message_fts JOIN messages s {SEARCH_INDEX} ON s.id = message_fts.rowid
+             WHERE message_fts MATCH ?1 AND (?2 OR s.role IS NOT 0)"
+        );
+        // Lower-cased address -> (matches, newest (received_at, id)).
+        let mut groups: HashMap<Vec<u8>, (u64, (i64, i64))> = HashMap::new();
+        let mut top: BinaryHeap<Reverse<(i64, i64)>> = BinaryHeap::with_capacity(limit.min(1024) + 1);
+        let mut key = Vec::new();
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params![fts, include_trash])?;
+        while let Some(r) = rows.next()? {
+            let at = (r.get::<_, i64>(1)?, r.get::<_, i64>(0)?);
+            let email = match r.get_ref(2)? {
+                rusqlite::types::ValueRef::Text(e) => e,
+                _ => &[],
+            };
+            if limit > 0 && sender.is_none_or(|w| w.as_bytes().eq_ignore_ascii_case(email)) {
+                top.push(Reverse(at));
+                if top.len() > limit {
+                    top.pop();
+                }
+            }
+            if email.is_empty() {
+                continue;
+            }
+            key.clear();
+            key.extend(email.iter().map(u8::to_ascii_lowercase));
+            match groups.get_mut(key.as_slice()) {
+                Some((count, newest)) => {
+                    *count += 1;
+                    *newest = (*newest).max(at);
+                }
+                None => {
+                    groups.insert(key.clone(), (1, at));
+                }
+            }
+        }
+        let mut groups: Vec<(u64, (i64, i64))> = groups.into_values().collect();
+        groups.sort_unstable_by(|a, b| b.cmp(a));
+        let mut page: Vec<(i64, i64)> = top.into_iter().map(|Reverse(at)| at).collect();
+        page.sort_unstable_by(|a, b| b.cmp(a));
+        *self.sender_memo.borrow_mut() =
+            Some(SenderMemo { fts: fts.to_owned(), include_trash, version, groups: groups.clone() });
+        Ok(Walk { page: page.into_iter().map(|(_, id)| id).collect(), groups })
     }
 
     /// The hit line of each of `ids` for `query` (see [`HitLine`]), in the
     /// order of `ids`; unknown ids are left out.
     pub fn hit_lines(&self, ids: &[MessageId], query: &str) -> Result<Vec<HitLine>> {
-        // CONTRACT STUB (store)
-        let _ = (ids, query);
-        Ok(Vec::new())
+        let words = Words::new(query);
+        self.snapshot(|s| {
+            let mut stmt = s.conn.prepare_cached("SELECT body_text FROM message_details WHERE message_id = ?1")?;
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                let Some(text) = stmt.query_row([id.0], |r| r.get::<_, String>(0)).optional()? else {
+                    continue;
+                };
+                let (line, marks) = hit_line(&text, &words);
+                out.push(HitLine { id: *id, line, marks });
+            }
+            Ok(out)
+        })
     }
 
     /// One attachment with its message's row, or `None` when it is not
@@ -798,15 +1139,72 @@ impl Store {
     /// most first, at most `limit`: the owner's per-site aliases, for the
     /// From picker.
     pub fn arrival_addresses(&self, domains: &[String], limit: usize) -> Result<Vec<(String, u64)>> {
-        // CONTRACT STUB (store)
-        let _ = (domains, limit);
-        Ok(Vec::new())
+        if domains.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        // Grouped without ASCII case through `message_details_delivered`
+        // (schema version 10), a scan of the distinct addresses only; the
+        // few distinct values are filtered by domain here.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT delivered_to, count(*) FROM message_details INDEXED BY message_details_delivered
+             WHERE delivered_to IS NOT NULL GROUP BY delivered_to COLLATE NOCASE",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (address, n) = row?;
+            let domain = address.rsplit_once('@').map(|(_, d)| d.trim());
+            if domain.is_some_and(|d| domains.iter().any(|w| w.trim().eq_ignore_ascii_case(d))) {
+                out.push((address, n.max(0) as u64));
+            }
+        }
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.truncate(limit);
+        Ok(out)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fts_query;
+    use super::{fts_query, marks};
+
+    /// Random texts and typed words over an alphabet chosen to hit the
+    /// tokenizer's corners (case, composed and decomposed diacritics,
+    /// Cyrillic letters that do not fold, the three apostrophes, inner
+    /// punctuation): `marks` finds a word exactly when FTS5 matches it.
+    #[test]
+    fn marks_agree_with_the_index_on_random_input() {
+        let alphabet = [
+            "a", "A", "b", "e", "é", "e\u{301}", "É", "s", "š", "Š", "z", "ž", "\u{328}", "п", "П", "я", "ї", "і", "и",
+            "ґ", "г", "'", "’", "ʼ", ".", "-", " ", " ", "1", "ß", "ǅ", "\"",
+        ];
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!("CREATE VIRTUAL TABLE t USING fts5(x, tokenize = \"{}\", prefix = '{}');", crate::schema::TOKENIZE, crate::schema::PREFIX))
+            .unwrap();
+        let mut seed: u64 = 0x5eed_1234_abcd_0001;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut checked = 0;
+        for round in 0..3000 {
+            let text: String = (0..1 + next(14)).map(|_| alphabet[next(alphabet.len())]).collect();
+            let word: String = (0..1 + next(4)).map(|_| alphabet[next(alphabet.len())]).filter(|c| *c != " ").collect();
+            let Some(fts) = fts_query(&word) else { continue };
+            conn.execute("DELETE FROM t", []).unwrap();
+            conn.execute("INSERT INTO t (rowid, x) VALUES (1, ?1)", [&text]).unwrap();
+            let matched: bool = conn.query_row("SELECT count(*) FROM t WHERE t MATCH ?1", [&fts], |r| r.get::<_, i64>(0)).unwrap() > 0;
+            let ms = marks(&text, &word);
+            assert_eq!(matched, !ms.is_empty(), "round {round}: text {text:?}, word {word:?}, marks {ms:?}");
+            for m in &ms {
+                assert!(text.is_char_boundary(m.start as usize) && text.is_char_boundary(m.end as usize));
+            }
+            checked += 1;
+        }
+        assert!(checked > 2000, "{checked}");
+    }
 
     #[test]
     fn query_quotes_every_word_as_a_prefix() {

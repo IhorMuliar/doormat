@@ -199,6 +199,9 @@ fn apply_one(tx: &Connection, message: MessageId, action: &Action) -> Result<Ope
     Ok(OperationId(tx.last_insert_rowid()))
 }
 
+/// The setting holding when [`Store::take_down_expired`] last ran.
+const BOARD_CHECKED_AT: &str = "board_checked_at";
+
 pub(crate) fn now() -> Timestamp {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -267,10 +270,43 @@ impl Store {
     /// The time of the call is kept in the settings, so a pin whose day was
     /// already over when it was pinned is never taken down by itself, and
     /// the first call ever takes nothing down. Returns how many.
+    ///
+    /// The setting never goes back: with the clock set back, the next calls
+    /// take nothing down until it passes the last call again, so no pin's
+    /// day is counted twice.
     pub fn take_down_expired(&mut self, now: Timestamp) -> Result<usize> {
-        // CONTRACT STUB (store)
-        let _ = now;
-        Ok(0)
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let started = std::time::Instant::now();
+        let last: Option<Timestamp> = tx
+            .prepare_cached("SELECT value FROM settings WHERE key = ?1")?
+            .query_row([BOARD_CHECKED_AT], |r| r.get::<_, String>(0))
+            .optional()?
+            .map(|v| v.parse().map_err(|_| StoreError::Corrupt(format!("{BOARD_CHECKED_AT} {v:?}"))))
+            .transpose()?;
+        let mut taken = 0;
+        if let Some(last) = last.filter(|&l| l < now) {
+            let day = crate::query::DAY;
+            let due: Vec<i64> = tx
+                .prepare_cached(&format!(
+                    "SELECT m.id FROM messages m INDEXED BY messages_flagged WHERE {} AND m.until IS NOT NULL
+                     AND m.until > ?1 - {day} AND m.until <= ?2 - {day} ORDER BY m.id",
+                    crate::query::board_filter("m.")
+                ))?
+                .query_map(params![last, now], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for id in &due {
+                apply_one(&tx, MessageId(*id), &Action::SetFlagged(false))?;
+            }
+            taken = due.len();
+        }
+        let checked = last.map_or(now, |l| l.max(now));
+        tx.prepare_cached(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )?
+        .execute(params![BOARD_CHECKED_AT, checked.to_string()])?;
+        tx.commit()?;
+        crate::note_write(&self.longest_write, started);
+        Ok(taken)
     }
 
     /// Puts the message away (as [`apply_action`](Store::apply_action)

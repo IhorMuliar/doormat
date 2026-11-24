@@ -37,12 +37,13 @@
 
 mod actions;
 mod changes;
+mod fold;
 mod outbox;
 mod query;
 mod schema;
 mod sync;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -86,9 +87,6 @@ pub enum StoreError {
     /// file produces this.
     #[error("corrupt store: {0}")]
     Corrupt(String),
-    /// This call is not written yet (a stub of the contract step).
-    #[error("not built yet: {0}")]
-    NotBuilt(&'static str),
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -289,6 +287,8 @@ pub struct Store {
     /// The longest this connection has held the write lock in one
     /// transaction since the last [`Store::take_longest_write`].
     longest_write: Cell<Duration>,
+    /// The last search's sender counts (see `query::SenderMemo`).
+    sender_memo: RefCell<Option<query::SenderMemo>>,
 }
 
 impl Store {
@@ -323,6 +323,7 @@ impl Store {
         Ok(Store {
             conn,
             longest_write: Cell::new(Duration::ZERO),
+            sender_memo: RefCell::new(None),
         })
     }
 

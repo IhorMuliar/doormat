@@ -9,7 +9,9 @@
 
 use doormat_model::Timestamp;
 
-use crate::{AccountId, Result, Store, StoreError};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use crate::{AccountId, Result, Store, StoreError, actions};
 
 /// The store's id for an outbox entry. Never reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -80,9 +82,107 @@ pub enum OutboxOutcome<'a> {
     GaveUp { error: &'a str },
 }
 
+/// Finished entries (sent, failed, cancelled) are kept this long after
+/// they finish, then pruned.
+const KEEP_FINISHED: Timestamp = 7 * 86_400;
+
+const ENTRY_COLUMNS: &str = "id, account_id, kind, payload, message_id, not_before, attempts, state, last_error, \
+     remote_id, created_at, finished_at";
+
+impl OutboxKind {
+    fn encode(self) -> &'static str {
+        match self {
+            OutboxKind::Send => "send",
+            OutboxKind::Unsubscribe => "unsubscribe",
+        }
+    }
+
+    fn decode(s: &str) -> Result<Self> {
+        match s {
+            "send" => Ok(OutboxKind::Send),
+            "unsubscribe" => Ok(OutboxKind::Unsubscribe),
+            other => Err(StoreError::Corrupt(format!("outbox kind {other:?}"))),
+        }
+    }
+}
+
+impl OutboxState {
+    const QUEUED: i64 = 0;
+    const SENDING: i64 = 1;
+    const SENT: i64 = 2;
+    const FAILED: i64 = 3;
+    const CANCELLED: i64 = 4;
+
+    fn decode(v: i64) -> Result<Self> {
+        Ok(match v {
+            Self::QUEUED => OutboxState::Queued,
+            Self::SENDING => OutboxState::Sending,
+            Self::SENT => OutboxState::Sent,
+            Self::FAILED => OutboxState::Failed,
+            Self::CANCELLED => OutboxState::Cancelled,
+            other => return Err(StoreError::Corrupt(format!("outbox state {other}"))),
+        })
+    }
+}
+
+type EntryRow = (
+    (i64, i64, String, String, Option<String>, i64),
+    (i64, i64, Option<String>, Option<String>, i64, Option<i64>),
+);
+
+fn entry_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EntryRow> {
+    Ok((
+        (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?),
+        (r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?),
+    ))
+}
+
+fn entry_from(row: EntryRow) -> Result<OutboxEntry> {
+    let (
+        (id, account, kind, payload, message_id, not_before),
+        (attempts, state, last_error, remote_id, created_at, finished_at),
+    ) = row;
+    Ok(OutboxEntry {
+        id: OutboxId(id),
+        account: AccountId(account),
+        kind: OutboxKind::decode(&kind)?,
+        payload,
+        message_id,
+        not_before,
+        attempts: u32::try_from(attempts).unwrap_or(u32::MAX),
+        state: OutboxState::decode(state)?,
+        last_error,
+        remote_id,
+        created_at,
+        finished_at,
+    })
+}
+
+/// Runs `f` as one immediate write transaction committed with a full sync
+/// to the disk (`synchronous = FULL`, `fullfsync`), then goes back to the
+/// store's usual `NORMAL`. In WAL mode `NORMAL` survives a crash of the
+/// process but may lose the last commits to a power cut; for the outbox
+/// that could undo a "sending" written before the message left (and so
+/// send it twice), a take-back (and send what was taken back) or a queued
+/// message (and lose it). These writes are a few per message sent.
+fn durably<R>(conn: &mut Connection, f: impl FnOnce(&Connection) -> Result<R>) -> Result<R> {
+    conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA fullfsync = ON;")?;
+    let out = (|| -> Result<R> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let r = f(&tx)?;
+        tx.commit()?;
+        Ok(r)
+    })();
+    let restored = conn.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA fullfsync = OFF;");
+    let r = out?;
+    restored?;
+    Ok(r)
+}
+
 impl Store {
     /// Queues an entry for `account`, to be carried out from `not_before`
-    /// (now plus the take-back window). Returns its id.
+    /// (now plus the take-back window). Returns its id. Committed durably
+    /// (see `durably`).
     pub fn queue_outgoing(
         &mut self,
         account: AccountId,
@@ -91,63 +191,129 @@ impl Store {
         message_id: Option<&str>,
         not_before: Timestamp,
     ) -> Result<OutboxId> {
-        // CONTRACT STUB (store)
-        let _ = (account, kind, payload, message_id, not_before);
-        Err(StoreError::NotBuilt("queue_outgoing"))
+        durably(&mut self.conn, |tx| {
+            let known = tx.prepare_cached("SELECT 1 FROM accounts WHERE id = ?1")?.exists([account.0])?;
+            if !known {
+                return Err(StoreError::UnknownAccount(account));
+            }
+            tx.prepare_cached(
+                "INSERT INTO outbox (account_id, kind, payload, message_id, not_before, state, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
+            )?
+            .execute(params![account.0, kind.encode(), payload, message_id, not_before, actions::now()])?;
+            Ok(OutboxId(tx.last_insert_rowid()))
+        })
     }
 
     /// Takes a queued entry back: `Cancelled`, and true. False, with
     /// nothing changed, once it is `Sending` or later (or unknown): it may
     /// be on its way, so the window says it could not be taken back.
+    ///
+    /// The check and the write are one statement under SQLite's write
+    /// lock, as in [`start_outgoing`](Store::start_outgoing): of a cancel
+    /// and a start racing on one entry (from two connections or two
+    /// processes) exactly one wins.
     pub fn cancel_outgoing(&mut self, id: OutboxId) -> Result<bool> {
-        // CONTRACT STUB (store)
-        let _ = id;
-        Err(StoreError::NotBuilt("cancel_outgoing"))
+        durably(&mut self.conn, |tx| {
+            let n = tx
+                .prepare_cached("UPDATE outbox SET state = 4, finished_at = ?2 WHERE id = ?1 AND state = 0")?
+                .execute(params![id.0, actions::now()])?;
+            Ok(n == 1)
+        })
     }
 
     /// The oldest entry of `account` due at `now` (`Queued` or `Sending`,
     /// `not_before <= now`), or `None`. Its `state` tells the sender
     /// whether an earlier attempt may have reached the server.
     pub fn next_outgoing(&self, account: AccountId, now: Timestamp) -> Result<Option<OutboxEntry>> {
-        // CONTRACT STUB (store)
-        let _ = (account, now);
-        Ok(None)
+        self.conn
+            .prepare_cached(&format!(
+                "SELECT {ENTRY_COLUMNS} FROM outbox WHERE account_id = ?1 AND state <= 1 AND not_before <= ?2
+                 ORDER BY id LIMIT 1"
+            ))?
+            .query_row(params![account.0, now], entry_row)
+            .optional()?
+            .map(entry_from)
+            .transpose()
     }
 
     /// The earliest `not_before` of any `Queued` or `Sending` entry, so the
     /// sync loop knows when to wake for it.
     pub fn next_outgoing_time(&self) -> Result<Option<Timestamp>> {
-        // CONTRACT STUB (store)
-        Ok(None)
+        Ok(self
+            .conn
+            .prepare_cached("SELECT min(not_before) FROM outbox WHERE state <= 1")?
+            .query_row([], |r| r.get(0))?)
     }
 
     /// Starts an attempt: a `Queued` or `Sending` entry becomes `Sending`
-    /// with one more attempt, committed before the caller sends. False when
-    /// it is cancelled, finished or gone: then do nothing.
+    /// with one more attempt, committed (durably, see `durably`) before the
+    /// caller sends. False when it is cancelled, finished or gone: then do
+    /// nothing. A process that dies after this, whatever it got to do,
+    /// leaves the entry `Sending`.
     pub fn start_outgoing(&mut self, id: OutboxId) -> Result<bool> {
-        // CONTRACT STUB (store)
-        let _ = id;
-        Err(StoreError::NotBuilt("start_outgoing"))
+        durably(&mut self.conn, |tx| {
+            let n = tx
+                .prepare_cached("UPDATE outbox SET state = 1, attempts = attempts + 1 WHERE id = ?1 AND state <= 1")?
+                .execute([id.0])?;
+            Ok(n == 1)
+        })
     }
 
-    /// Records how an attempt ended (see [`OutboxOutcome`]).
+    /// Records how an attempt ended (see [`OutboxOutcome`]). Only an entry
+    /// with an attempt started (`Sending`) changes, except that `GaveUp`
+    /// also ends one still `Queued`; an unknown id, or one already
+    /// finished or cancelled, is left alone. Also prunes entries finished more
+    /// than seven days ago.
     pub fn finish_outgoing(&mut self, id: OutboxId, outcome: OutboxOutcome<'_>) -> Result<()> {
-        // CONTRACT STUB (store)
-        let _ = (id, outcome);
-        Err(StoreError::NotBuilt("finish_outgoing"))
+        let now = actions::now();
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let started = std::time::Instant::now();
+        match outcome {
+            OutboxOutcome::Sent { remote_id } => tx
+                .prepare_cached(
+                    "UPDATE outbox SET state = 2, remote_id = ?2, finished_at = ?3, last_error = NULL
+                     WHERE id = ?1 AND state = 1",
+                )?
+                .execute(params![id.0, remote_id, now])?,
+            OutboxOutcome::Unknown { error, retry_at } => tx
+                .prepare_cached("UPDATE outbox SET not_before = ?2, last_error = ?3 WHERE id = ?1 AND state = 1")?
+                .execute(params![id.0, retry_at, error])?,
+            OutboxOutcome::Refused { error, retry_at } => tx
+                .prepare_cached(
+                    "UPDATE outbox SET state = 0, not_before = ?2, last_error = ?3 WHERE id = ?1 AND state = 1",
+                )?
+                .execute(params![id.0, retry_at, error])?,
+            OutboxOutcome::GaveUp { error } => tx
+                .prepare_cached(
+                    "UPDATE outbox SET state = 3, finished_at = ?2, last_error = ?3 WHERE id = ?1 AND state <= 1",
+                )?
+                .execute(params![id.0, now, error])?,
+        };
+        tx.prepare_cached("DELETE FROM outbox WHERE state >= 2 AND finished_at < ?1")?
+            .execute([now - KEEP_FINISHED])?;
+        tx.commit()?;
+        crate::note_write(&self.longest_write, started);
+        Ok(())
     }
 
     /// One entry, or `None` when there is no such id (any more).
     pub fn outgoing(&self, id: OutboxId) -> Result<Option<OutboxEntry>> {
-        // CONTRACT STUB (store)
-        let _ = id;
-        Ok(None)
+        self.conn
+            .prepare_cached(&format!("SELECT {ENTRY_COLUMNS} FROM outbox WHERE id = ?1"))?
+            .query_row([id.0], entry_row)
+            .optional()?
+            .map(entry_from)
+            .transpose()
     }
 
     /// Every entry kept, oldest first (finished ones are pruned some days
     /// after they finish).
     pub fn outbox(&self) -> Result<Vec<OutboxEntry>> {
-        // CONTRACT STUB (store)
-        Ok(Vec::new())
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!("SELECT {ENTRY_COLUMNS} FROM outbox ORDER BY id"))?;
+        let rows = stmt.query_map([], entry_row)?;
+        rows.map(|r| entry_from(r?)).collect()
     }
 }
