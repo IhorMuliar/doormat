@@ -1,5 +1,5 @@
 //! The one-click unsubscribe against a local HTTP sink: what it sends, how
-//! it reads the answer, which redirects it follows, and the addresses it
+//! it reads the answer (a redirect is never followed), and the addresses it
 //! refuses before connecting. The sink is plain HTTP on the loopback
 //! address, which only the test policy may reach; the strict policy the
 //! app uses is checked to refuse it.
@@ -158,15 +158,16 @@ async fn it_posts_one_click_and_nothing_else() {
 }
 
 #[tokio::test]
-async fn answers_map_to_done_refused_or_try_again() {
+async fn only_a_2xx_is_done_and_every_other_answer_fails() {
     for (answer, expect) in [
         (Answer::Status(202, "Accepted"), "ok"),
         (Answer::Status(204, "No Content"), "ok"),
+        (Answer::Status(304, "Not Modified"), "refused"),
         (Answer::Status(404, "Not Found"), "refused"),
         (Answer::Status(410, "Gone"), "refused"),
-        (Answer::Status(429, "Too Many Requests"), "network"),
-        (Answer::Status(500, "Internal Server Error"), "network"),
-        (Answer::Status(503, "Service Unavailable"), "network"),
+        (Answer::Status(429, "Too Many Requests"), "refused"),
+        (Answer::Status(500, "Internal Server Error"), "refused"),
+        (Answer::Status(503, "Service Unavailable"), "refused"),
     ] {
         let s = sink(vec![answer]).await;
         let got = match one_click_unsubscribe_with(&s.url("/u"), &loopback()).await {
@@ -180,28 +181,13 @@ async fn answers_map_to_done_refused_or_try_again() {
 }
 
 #[tokio::test]
-async fn redirects_go_only_to_the_same_host() {
-    // The same host: followed.
-    let s = sink(vec![Answer::Redirect("/done".into()), Answer::Status(200, "OK")]).await;
-    one_click_unsubscribe_with(&s.url("/u"), &loopback()).await.unwrap();
-    assert_eq!(s.seen().len(), 2);
-
-    // Another host, even one that resolves to the same place: refused,
-    // and never requested.
-    let s = sink(vec![Answer::Redirect("http://other.test:{port}/x".into()), Answer::Status(200, "OK")]).await;
-    let e = one_click_unsubscribe_with(&s.url("/u"), &loopback()).await.unwrap_err();
-    assert!(matches!(e, BackendError::Refused(_)), "{e}");
-    assert_eq!(s.seen().len(), 1);
-
-    // An IP literal on the same port: refused.
-    let s = sink(vec![Answer::Redirect("http://127.0.0.1:{port}/x".into()), Answer::Status(200, "OK")]).await;
-    assert!(matches!(one_click_unsubscribe_with(&s.url("/u"), &loopback()).await, Err(BackendError::Refused(_))));
-    assert_eq!(s.seen().len(), 1);
-
-    // Endless redirects end.
-    let s = sink(vec![Answer::Redirect("/again".into())]).await;
-    assert!(matches!(one_click_unsubscribe_with(&s.url("/u"), &loopback()).await, Err(BackendError::Refused(_))));
-    assert!(s.seen().len() <= 4);
+async fn no_redirect_is_ever_followed() {
+    for to in ["/done", "http://sink.test:{port}/done", "http://other.test:{port}/x", "http://127.0.0.1:{port}/x"] {
+        let s = sink(vec![Answer::Redirect(to.into()), Answer::Status(200, "OK")]).await;
+        let e = one_click_unsubscribe_with(&s.url("/u"), &loopback()).await.unwrap_err();
+        assert!(matches!(&e, BackendError::Refused(why) if why.contains("302")), "{to}: {e}");
+        assert_eq!(s.seen().len(), 1, "{to}: only the first request is made");
+    }
 }
 
 #[tokio::test]

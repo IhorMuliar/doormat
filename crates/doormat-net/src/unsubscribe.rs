@@ -13,13 +13,15 @@
 //!   an IPv6 form of one of those), nothing connects at all. The connection
 //!   uses exactly the addresses checked, so a second lookup cannot swap in
 //!   another.
-//! - **Redirects**: followed only to `https:` on the same host, at most 3;
-//!   any other is refused.
+//! - **Redirects**: none is followed. RFC 8058 has the sender's own link
+//!   take the request; a page that sends it on elsewhere is not that.
 //! - **Bounds**: 10 s for the whole request, at most 16 KiB of the answer
 //!   read (the rest is never downloaded).
-//! - **Outcome**: a 2xx is done. A 4xx, a redirect elsewhere, or a host
-//!   that is not public is [`BackendError::Refused`]: asking again will not
-//!   help. A 5xx, a 429, a timeout or no network is [`BackendError::Network`].
+//! - **Outcome**: a 2xx is done. Any other answer (a redirect, a 4xx, a
+//!   429, a 5xx) or a host that is not public is [`BackendError::Refused`]
+//!   and is not asked again: the sender's page answered, and not with
+//!   done. Only no answer at all (a timeout, no network) is
+//!   [`BackendError::Network`], which the outbox tries again.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -34,9 +36,6 @@ pub const UNSUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How much of the answer is read before the connection is dropped.
 pub const UNSUBSCRIBE_READ_LIMIT: usize = 16 * 1024;
-
-/// How many redirects (to the same host) are followed.
-const MAX_REDIRECTS: usize = 3;
 
 /// What [`one_click_unsubscribe_with`] may reach. The default is the only
 /// one the app uses; the other exists so tests can reach a sink on the
@@ -207,15 +206,6 @@ fn checked_url(url: &str, policy: &UnsubscribePolicy) -> Result<Url, BackendErro
     Ok(u)
 }
 
-/// True when `next` is somewhere a redirect from `first` may go.
-fn same_site(first: &Url, next: &Url, policy: &UnsubscribePolicy) -> bool {
-    policy.scheme_allowed(next.scheme())
-        && next.domain().is_some()
-        && next.username().is_empty()
-        && next.password().is_none()
-        && next.host_str().map(str::to_ascii_lowercase) == first.host_str().map(str::to_ascii_lowercase)
-}
-
 /// Whether a refusal of ours is somewhere in the error's sources.
 fn refused_address(e: &(dyn std::error::Error + 'static)) -> Option<String> {
     let mut at: Option<&(dyn std::error::Error + 'static)> = Some(e);
@@ -231,10 +221,10 @@ fn refused_address(e: &(dyn std::error::Error + 'static)) -> Option<String> {
 /// Makes a one-click unsubscribe (RFC 8058) to `url` under the default,
 /// strict policy (see the module docs): an HTTPS `POST` of
 /// `List-Unsubscribe=One-Click`, with no cookies and no credentials, to a
-/// public address only, following redirects only to `https:` on the same
-/// host, within 10 s. A 2xx is done; a 4xx, a redirect elsewhere or an
-/// address that is not public is [`BackendError::Refused`] (retrying will
-/// not help); anything else is [`BackendError::Network`].
+/// public address only, following no redirect, within 10 s. A 2xx is
+/// done; any other answer, or an address that is not public, is
+/// [`BackendError::Refused`] (not asked again); no answer at all is
+/// [`BackendError::Network`].
 pub async fn one_click_unsubscribe(url: &str) -> Result<(), BackendError> {
     one_click_unsubscribe_with(url, &UnsubscribePolicy::default()).await
 }
@@ -242,8 +232,6 @@ pub async fn one_click_unsubscribe(url: &str) -> Result<(), BackendError> {
 /// [`one_click_unsubscribe`] under `policy`.
 pub async fn one_click_unsubscribe_with(url: &str, policy: &UnsubscribePolicy) -> Result<(), BackendError> {
     let target = checked_url(url, policy)?;
-    let first = target.clone();
-    let redirects = policy.clone();
     let client = crate::client_builder()
         .timeout(policy.timeout)
         .connect_timeout(policy.timeout)
@@ -254,15 +242,7 @@ pub async fn one_click_unsubscribe_with(url: &str, policy: &UnsubscribePolicy) -
             loopback: policy.loopback,
             hosts: policy.hosts.clone(),
         }))
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() > MAX_REDIRECTS {
-                attempt.error("too many redirects")
-            } else if same_site(&first, attempt.url(), &redirects) {
-                attempt.follow()
-            } else {
-                attempt.error("it redirected to another site")
-            }
-        }))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| BackendError::Network(format!("cannot make the HTTP client: {e}")))?;
     let sent = client
@@ -276,9 +256,6 @@ pub async fn one_click_unsubscribe_with(url: &str, policy: &UnsubscribePolicy) -
         Err(e) => {
             if let Some(why) = refused_address(&e) {
                 return Err(BackendError::Refused(why));
-            }
-            if e.is_redirect() {
-                return Err(BackendError::Refused("the unsubscribe page redirected to another site".into()));
             }
             return Err(crate::transport_error(e));
         }
@@ -295,8 +272,8 @@ pub async fn one_click_unsubscribe_with(url: &str, policy: &UnsubscribePolicy) -
     drop(response);
     if status.is_success() {
         Ok(())
-    } else if status.as_u16() == 429 || status.is_server_error() {
-        Err(BackendError::Network(format!("the unsubscribe page answered {status}")))
+    } else if status.is_redirection() {
+        Err(BackendError::Refused(format!("the unsubscribe page answered {status}, sending it elsewhere")))
     } else {
         Err(BackendError::Refused(format!("the unsubscribe page answered {status}")))
     }
