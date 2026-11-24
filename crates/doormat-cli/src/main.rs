@@ -102,9 +102,11 @@ Writing
                         read from stdin; a reply to mail on the mat puts
                         it away
   senders               the addresses and domains you can send from
-  outbox [cancel <entry>]
+  outbox [cancel <entry> | discard <entry>]
                         sends and unsubscribes, waiting or done (kept a
-                        week); cancel takes one back while it waits
+                        week), then the drafts of sends that did not go
+                        out, kept until the app or `discard` lets them go;
+                        cancel takes one back while it waits
   unsubscribe <id> [--delay S]
                         one-click unsubscribe from a junk message's sender
                         (only when trustworthy); the message is erased
@@ -361,6 +363,7 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
                 reply_to: None,
                 from,
                 from_is_arrival: false,
+                account: None,
                 to,
                 subject,
                 text: read_text()?,
@@ -436,9 +439,20 @@ fn run(command: &str, args: &mut Args, db: &PathBuf, started: Instant) -> Res {
                     let ids = args.ids()?;
                     for id in ids {
                         if core.cancel_outgoing(id)? {
-                            println!("outbox entry {id} taken back; nothing was sent");
+                            println!("outbox entry {id} taken back; nothing was sent; its draft is kept (`doormat outbox`)");
                         } else {
                             println!("outbox entry {id} is already on its way or done; it cannot be taken back");
+                        }
+                    }
+                    Ok(())
+                }
+                Some("discard") => {
+                    let ids = args.ids()?;
+                    for id in ids {
+                        if core.discard_outgoing(id)? {
+                            println!("outbox entry {id}: its draft is let go");
+                        } else {
+                            println!("outbox entry {id} is not a send that failed or was taken back");
                         }
                     }
                     Ok(())
@@ -1113,7 +1127,7 @@ fn outbox(core: &Doormat) -> Res {
     for e in entries {
         let state = match e.state {
             doormat_core::OutboxState::Queued => "waiting",
-            doormat_core::OutboxState::Sending => "sending (asks the server before any retry)",
+            doormat_core::OutboxState::Sending => "sending, outcome not known yet (looked for, never sent again)",
             doormat_core::OutboxState::Sent => "sent",
             doormat_core::OutboxState::Failed => "failed",
             doormat_core::OutboxState::Cancelled => "taken back",
@@ -1137,6 +1151,30 @@ fn outbox(core: &Doormat) -> Res {
         if let Some(err) = e.last_error.filter(|_| e.state != doormat_core::OutboxState::Sent) {
             line.push_str(&format!("; last: {}", out::line(&err)));
         }
+        println!("{line}");
+    }
+    let drafts = core.unfinished_drafts()?;
+    if !drafts.is_empty() {
+        println!();
+        println!("drafts kept from sends that did not go out (`doormat outbox discard <entry>` lets one go):");
+    }
+    for u in drafts {
+        let d = &u.draft;
+        let mut line = format!(
+            "{:>4}  from {} to {}: {}",
+            u.id,
+            d.from.as_deref().unwrap_or("?"),
+            d.to.join(", "),
+            out::line(&d.subject)
+        );
+        if let Some(r) = d.reply_to {
+            line.push_str(&format!(" (reply to {r})"));
+        }
+        line.push_str(&format!(", {} character(s)", d.text.chars().count()));
+        for f in &d.files {
+            line.push_str(&format!(", file {}", f.display()));
+        }
+        line.push_str(&format!("; {}", u.reason.as_deref().unwrap_or("taken back")));
         println!("{line}");
     }
     Ok(())

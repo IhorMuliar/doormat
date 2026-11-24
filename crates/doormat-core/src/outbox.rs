@@ -7,6 +7,15 @@
 //! is queued. So the take-back window and every retry send exactly those
 //! bytes, with the same `Message-ID`, and never read the original files
 //! again: a file moved or changed after Send does not change what goes.
+//!
+//! The draft itself is kept too, so it is never lost: its text and
+//! addresses in the entry's payload, its files copied into
+//! `<folder>/files/<n>/<name>`. A send that fails, may not have gone, or is
+//! taken back keeps all of it until the window says it has the draft back
+//! (`Local::discard_outgoing`); only a sent one's folder goes by itself.
+//!
+//! `<database>` is the database's canonical path, so every spelling of
+//! it (a symlink, `..`) shares one outbox folder.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,7 +32,11 @@ pub(crate) const SEND_DOMAINS: &str = "send_domains";
 /// The file a send's built message is kept in, inside its folder.
 pub(crate) const MESSAGE_FILE: &str = "message.eml";
 
-/// The folder beside the database that holds the outbox's messages.
+/// The folder inside an entry's folder that keeps the draft's files.
+pub(crate) const FILES_DIR: &str = "files";
+
+/// The folder beside the database that holds the outbox's messages. `db`
+/// should be the canonical path (see `Local::outbox_dir`).
 pub fn outbox_root(db: &Path) -> PathBuf {
     let mut p = db.as_os_str().to_owned();
     p.push(".outbox");
@@ -45,18 +58,28 @@ pub(crate) struct SendPayload {
     pub thread_id: Option<String>,
     /// The local id of the message replied to.
     pub reply_to: Option<i64>,
+    /// The draft's text, as written.
+    pub text: String,
+    /// `from` was the address the replied message was delivered to.
+    pub from_is_arrival: bool,
+    /// The draft's files, as paths under the folder
+    /// (`files/<n>/<name>`).
+    pub files: Vec<String>,
 }
 
 impl SendPayload {
     pub fn to_json(&self) -> String {
         serde_json::json!({
-            "v": 1,
+            "v": 2,
             "folder": self.folder,
             "from": self.from,
             "to": self.to,
             "subject": self.subject,
             "thread_id": self.thread_id,
             "reply_to": self.reply_to,
+            "text": self.text,
+            "from_is_arrival": self.from_is_arrival,
+            "files": self.files,
         })
         .to_string()
     }
@@ -74,6 +97,14 @@ impl SendPayload {
             subject: v["subject"].as_str().unwrap_or_default().to_owned(),
             thread_id: v["thread_id"].as_str().map(str::to_owned),
             reply_to: v["reply_to"].as_i64(),
+            text: v["text"].as_str().unwrap_or_default().to_owned(),
+            from_is_arrival: v["from_is_arrival"].as_bool().unwrap_or_default(),
+            // Only paths the outbox wrote: `files/<n>/<name>`, one plain
+            // name, so none points outside the folder.
+            files: v["files"]
+                .as_array()
+                .map(|list| list.iter().filter_map(|f| f.as_str()).filter(|f| safe_file(f)).map(str::to_owned).collect())
+                .unwrap_or_default(),
         })
     }
 
@@ -81,6 +112,49 @@ impl SendPayload {
     pub fn message_path(&self, root: &Path) -> PathBuf {
         root.join(&self.folder).join(MESSAGE_FILE)
     }
+
+    /// Where its kept files are, under `root`.
+    pub fn file_paths(&self, root: &Path) -> Vec<PathBuf> {
+        let dir = root.join(&self.folder);
+        self.files.iter().map(|f| dir.join(f)).collect()
+    }
+}
+
+/// A file path the outbox writes inside an entry's folder:
+/// `files/<digits>/<one plain name>`.
+fn safe_file(path: &str) -> bool {
+    let mut parts = path.split('/');
+    let (Some(dir), Some(n), Some(name), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    dir == FILES_DIR
+        && !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['\\', '\0'])
+}
+
+/// Copies the draft's files (already read) into `<root>/<folder>/files/`,
+/// each under its own name in a numbered folder, and returns their paths
+/// under the folder.
+pub(crate) fn keep_files(root: &Path, folder: &str, files: &[(String, &[u8])]) -> std::io::Result<Vec<String>> {
+    let mut kept = Vec::with_capacity(files.len());
+    for (n, (name, bytes)) in files.iter().enumerate() {
+        let name: String = name.chars().filter(|c| *c != '/' && *c != '\\' && *c != '\0').collect();
+        let name = if name.is_empty() || name == "." || name == ".." { "file".to_owned() } else { name };
+        let rel = format!("{FILES_DIR}/{n}/{name}");
+        let path = root.join(folder).join(&rel);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut f = std::fs::File::create(&path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        kept.push(rel);
+    }
+    Ok(kept)
 }
 
 /// An unsubscribe waiting in the outbox.
@@ -143,9 +217,11 @@ pub(crate) fn remove_folder(root: &Path, payload: &str) {
     }
 }
 
-/// Removes folders under `root` that no live entry names and that are
-/// older than an hour (left by a crash between writing a message and
-/// queueing it, or before a finished entry's folder was removed).
+/// Removes folders under `root` that no kept entry names (one queued, on
+/// its way, or a failed or taken-back send whose draft the window has not
+/// taken back) and that are older than an hour (left by a crash between
+/// writing a message and queueing it, or before a finished entry's folder
+/// was removed).
 pub(crate) fn remove_orphans(root: &Path, live: &[String]) {
     let Ok(entries) = std::fs::read_dir(root) else { return };
     let hour = std::time::Duration::from_secs(3600);
@@ -224,9 +300,18 @@ mod tests {
             subject: "Re: hi".into(),
             thread_id: Some("t1".into()),
             reply_to: Some(7),
+            text: "Thanks.\n".into(),
+            from_is_arrival: true,
+            files: vec!["files/0/a.pdf".into()],
         };
         assert_eq!(SendPayload::parse(&p.to_json()), Some(p));
         assert_eq!(SendPayload::parse(r#"{"folder":"../x","from":"a@b","to":[]}"#), None);
+        // A version-1 payload reads with no text and no files.
+        let v1 = SendPayload::parse(r#"{"v":1,"folder":"ab","from":"a@b","to":["c@d"],"subject":"s"}"#).unwrap();
+        assert_eq!((v1.text.as_str(), v1.files.len(), v1.from_is_arrival), ("", 0, false));
+        // Kept file paths never leave the folder.
+        let odd = r#"{"folder":"ab","from":"a@b","to":[],"files":["files/0/ok.txt","../x","files/1/../../x","files/x/y","/etc/passwd","files/2/a/b"]}"#;
+        assert_eq!(SendPayload::parse(odd).unwrap().files, ["files/0/ok.txt"]);
         assert!(!safe_folder("a/b") && !safe_folder("") && !safe_folder(".x"));
         let u = UnsubscribePayload { url: "https://x.example/u".into(), message: 3 };
         assert_eq!(UnsubscribePayload::parse(&u.to_json()), Some(u));

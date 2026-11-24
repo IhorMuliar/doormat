@@ -445,11 +445,29 @@ pub struct Draft {
     /// `from` is the address the replied message was delivered to ("the
     /// address it was sent to").
     pub from_is_arrival: bool,
+    /// The account that sends it. A reply starts with the account that
+    /// received the message, so it stays in its thread even when another
+    /// account sends from the same address too. `None`: the account that
+    /// sends `from` (see `Local::sending_account`).
+    pub account: Option<i64>,
     pub to: Vec<String>,
     pub subject: String,
     pub text: String,
     /// Files to attach, by path; copied into the outbox when queued.
     pub files: Vec<std::path::PathBuf>,
+}
+
+/// A send that did not go out and whose draft the window has not taken
+/// back yet (see `Local::unfinished_drafts`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedDraft {
+    /// The outbox id, for `Local::discard_outgoing`.
+    pub id: i64,
+    /// The draft as it was queued; its files are the copies kept in the
+    /// outbox.
+    pub draft: Draft,
+    /// Why it did not go, as a sentence; `None` when it was taken back.
+    pub reason: Option<String>,
 }
 
 /// Where an address the owner can send from comes from.

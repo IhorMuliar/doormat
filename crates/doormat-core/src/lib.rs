@@ -47,10 +47,10 @@ pub use api::{
     InstantMail,
     LinkView, Location, MailList, Mark, MessageSummary, MessageView, OutcomeError, OutgoingState, PagePosition, Person,
     SearchHit, SearchOptions, SearchPage, SenderAddress, SenderChoices, SenderCount, SenderDomain, SenderKind,
-    SyncOutcome, UserAction, VerifyOutcome,
+    SyncOutcome, UnfinishedDraft, UserAction, VerifyOutcome,
 };
 pub use doormat_model::AccountKind;
-pub use compose::{ADD_TO, CHOOSE_FROM, FILES_TOO_LARGE, NO_UNSUBSCRIBE};
+pub use compose::{ADD_TO, ALREADY_UNSUBSCRIBING, CHOOSE_FROM, FILES_TOO_LARGE, NOT_IN_JUNK, NO_UNSUBSCRIBE};
 pub use doormat_store::{OutboxEntry, OutboxKind, OutboxState, StoreError};
 pub use engine::{PassReport, SyncOptions, VerifyReport};
 pub use facade::{CoreError, CoreResult, Doormat, SecretSource};

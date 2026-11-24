@@ -5,22 +5,23 @@
 //!
 //! - An entry is made `Sending` (committed to the disk) before any request
 //!   that could send it. After a crash, a timeout, a lost connection, a 5xx
-//!   or an answer that cannot be read, it stays `Sending`, and the next
-//!   attempt first asks the server whether it has the message
-//!   (`Backend::find_sent` by its `Message-ID`). Only an answer of "no" lets
-//!   it be sent again; when the server cannot tell, the entry waits and it
-//!   asks again, never sending blind.
-//! - JMAP's `find_sent` reads the newest 256 messages in Sent, so the
-//!   question is asked soon: retries wait at most [`OUTBOX_RETRY_MAX`]. A
-//!   `Sending` entry older than [`UNSURE_AFTER`] whose message the server
-//!   cannot find is given up on rather than sent: by then it may have
-//!   scrolled out of what the server searches.
-//! - A failure that says nothing left this Mac (no network, no DNS, no
-//!   connection made, a rate limit, a request turned away before it was
-//!   read) puts the entry back to `Queued` and it is tried again after
-//!   backoff, for as long as it takes, never given up on by count.
+//!   or an answer that cannot be read, it stays `Sending`, its outcome
+//!   unknown, and it is never sent again: a sent copy may simply not be
+//!   visible yet (Gmail), or lie beyond what the server searches (JMAP reads
+//!   the newest 256 in Sent). The following passes only ask the server
+//!   whether it has the message (`Backend::find_sent` by its `Message-ID`),
+//!   with backoff, for [`UNSURE_FOR`]: found, it is sent; still not found
+//!   then, it ends as "may not have been sent", its draft kept for the
+//!   window with a sentence telling the owner to look in Sent. While the
+//!   server cannot answer at all, it keeps waiting and asking.
+//! - Only a failure that is certain nothing left this Mac
+//!   (`BackendError::NotSent`: no sign-in, no DNS, no connection; a rate
+//!   limit; refused credentials or settings) puts the entry back to
+//!   `Queued`, and it is tried again after backoff for as long as it takes,
+//!   never given up on.
 //! - A clear refusal (the server read the message and said no) fails the
-//!   entry at once, with a sentence for the owner.
+//!   entry at once, with a sentence for the owner; the window gets the
+//!   draft back.
 //! - The built message is sent as it was queued: same bytes, same
 //!   `Message-ID`, so asking for it by id always asks for this message.
 
@@ -42,32 +43,29 @@ pub const OUTBOX_RETRY_MIN: Duration = Duration::from_secs(30);
 /// `find_sent` looks.
 pub const OUTBOX_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 
-/// A `Sending` entry this old whose message the server does not find is
-/// given up on, not sent again: it may have gone out and since left the
-/// part of Sent the server searches.
-pub const UNSURE_AFTER: i64 = 3 * 86_400;
+/// How long after its outcome became unknown a send is looked for before
+/// it ends as "may not have been sent" (it is never sent again).
+pub const UNSURE_FOR: i64 = 15 * 60;
+
+/// The sentence for a send whose outcome stayed unknown.
+pub const MAY_NOT_HAVE_BEEN_SENT: &str = "It may not have been sent. Look in Sent before sending it again.";
 
 /// An unsubscribe that keeps failing for want of an answer is given up on
 /// after this long: the sender's page is down, and junk mail is not worth
 /// days of trying.
 const UNSUBSCRIBE_GIVE_UP: i64 = 86_400;
 
-/// What JMAP puts before a failure that came before the message was
-/// handed over (see doormat-jmap's `send`).
-const NOTHING_SENT: &str = "nothing was sent: ";
-
 /// How a failed send attempt is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendFailure {
-    /// Nothing left this Mac, or the server turned the request away
-    /// before reading it: back to `Queued`, tried again after backoff.
+    /// Nothing left this Mac: back to `Queued`, tried again after backoff.
     NothingSent,
     /// The account's credentials or set-up: like `NothingSent`, and the
     /// pass reports the account's error.
     Account,
     /// The server read it and said no: failed at once.
     Refused,
-    /// It may have gone: ask the server before anything else.
+    /// It may have gone: never sent again, only looked for.
     Unknown,
 }
 
@@ -77,20 +75,7 @@ pub fn classify_send_error(e: &BackendError) -> SendFailure {
     match e {
         BackendError::RateLimited | BackendError::NotSent(_) => SendFailure::NothingSent,
         BackendError::Auth(_) | BackendError::Config(_) => SendFailure::Account,
-        BackendError::Refused(m) => match m.find(NOTHING_SENT) {
-            Some(i) => {
-                let why = &m[i + NOTHING_SENT.len()..];
-                if why.starts_with("network:") || why.starts_with("rate limited") {
-                    SendFailure::NothingSent
-                } else {
-                    // Turned away as a request (a 4xx, an answer that made
-                    // no sense) before anything was sent: trying the same
-                    // request again will not help.
-                    SendFailure::Refused
-                }
-            }
-            None => SendFailure::Refused,
-        },
+        BackendError::Refused(_) => SendFailure::Refused,
         BackendError::Network(_) | BackendError::Protocol(_) | BackendError::NotFound(_) | BackendError::CursorExpired => {
             SendFailure::Unknown
         }
@@ -105,6 +90,15 @@ fn reason(e: &BackendError) -> String {
     }
 }
 
+
+/// When a send whose outcome became unknown at `since` is looked for
+/// again: with the outbox's backoff counted from `since`, and never later
+/// than the end of [`UNSURE_FOR`], so the last question comes on time.
+fn look_again_at(since: i64, now: i64) -> i64 {
+    let end = since.saturating_add(UNSURE_FOR);
+    let next = retry_at(since, now);
+    if now < end { next.min(end) } else { next }
+}
 
 /// How often an account's identities are read again.
 const IDENTITIES_EVERY: i64 = 86_400;
@@ -165,39 +159,43 @@ impl<B: Backend> AccountSync<'_, B> {
             return Ok(Step::Next);
         };
         // Sending already: an earlier attempt may have reached the server.
+        // It is never sent again, only looked for.
         if entry.state == OutboxState::Sending {
-            match self.backend.find_sent(&message_id).await {
+            let since = entry.unsure_since.unwrap_or(now);
+            return match self.backend.find_sent(&message_id).await {
                 Ok(Some(remote)) => {
                     self.finish(entry.id, OutboxOutcome::Sent { remote_id: Some(&remote) })?;
                     report.outgoing_sent += 1;
                     self.store_sent_copy(&remote).await?;
-                    return Ok(Step::Next);
+                    Ok(Step::Next)
                 }
-                Ok(None) if now.saturating_sub(entry.created_at) > UNSURE_AFTER => {
-                    self.finish(entry.id, OutboxOutcome::GaveUp {
-                        error: "It may not have been sent. Look in Sent before writing it again.",
-                    })?;
+                Ok(None) if now.saturating_sub(since) >= UNSURE_FOR => {
+                    self.finish(entry.id, OutboxOutcome::GaveUp { error: MAY_NOT_HAVE_BEEN_SENT })?;
                     report.outgoing_failed += 1;
-                    return Ok(Step::Next);
+                    Ok(Step::Next)
                 }
-                Ok(None) => {}
-                Err(e) => {
-                    // The server cannot tell: wait and ask again, never send blind.
-                    let error = format!("waiting to ask the server whether it went: {e}");
-                    self.finish(entry.id, OutboxOutcome::Unknown { error: &error, retry_at: retry_at(entry.created_at, now) })?;
+                Ok(None) => {
+                    let error = "not in Sent yet; looking again";
+                    self.finish(entry.id, OutboxOutcome::Unknown { error, retry_at: look_again_at(since, now), since })?;
                     report.outgoing_waiting += 1;
-                    return match classify_send_error(&e) {
+                    Ok(Step::Next)
+                }
+                Err(e) => {
+                    // The server cannot tell: wait and ask again.
+                    let error = format!("waiting to ask the server whether it went: {e}");
+                    self.finish(entry.id, OutboxOutcome::Unknown { error: &error, retry_at: look_again_at(since, now), since })?;
+                    report.outgoing_waiting += 1;
+                    match classify_send_error(&e) {
                         SendFailure::Account => Err(SyncError::Backend(e)),
                         _ => Ok(Step::Stop),
-                    };
+                    }
                 }
-            }
+            };
         }
         let raw = match std::fs::read(payload.message_path(self.outbox.unwrap_or(std::path::Path::new("")))) {
             Ok(raw) => raw,
             Err(e) => {
-                // GaveUp ends a Queued entry or a Sending one (after the
-                // server said it does not have it).
+                // Only a Queued entry gets here: nothing was sent.
                 let error = format!("The message to send was lost before it went ({e}).");
                 self.finish(entry.id, OutboxOutcome::GaveUp { error: &error })?;
                 report.outgoing_failed += 1;
@@ -229,7 +227,7 @@ impl<B: Backend> AccountSync<'_, B> {
             Err(e) => match classify_send_error(&e) {
                 SendFailure::Unknown => {
                     let error = e.to_string();
-                    self.finish(entry.id, OutboxOutcome::Unknown { error: &error, retry_at: retry_at(entry.created_at, now) })?;
+                    self.finish(entry.id, OutboxOutcome::Unknown { error: &error, retry_at: look_again_at(now, now), since: now })?;
                     report.outgoing_waiting += 1;
                     Ok(Step::Stop)
                 }
@@ -349,22 +347,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failures_are_read_on_the_side_of_asking_first() {
+    fn failures_are_read_on_the_side_of_never_sending_twice() {
         use BackendError as E;
         let c = |e: E| classify_send_error(&e);
         assert_eq!(c(E::RateLimited), SendFailure::NothingSent);
-        assert_eq!(c(E::Refused("nothing was sent: network: error sending request".into())), SendFailure::NothingSent);
-        assert_eq!(c(E::Refused("nothing was sent: rate limited".into())), SendFailure::NothingSent);
-        assert_eq!(
-            c(E::Refused("the server did not send it: nothing was sent: network: connection refused".into())),
-            SendFailure::NothingSent
-        );
-        assert_eq!(c(E::Refused("nothing was sent: protocol: 413 Payload Too Large".into())), SendFailure::Refused);
+        assert_eq!(c(E::NotSent("dns error".into())), SendFailure::NothingSent);
+        // Only the typed error says nothing went, never a reason's words.
+        assert_eq!(c(E::Refused("nothing was sent: network: error sending request".into())), SendFailure::Refused);
         assert_eq!(c(E::Refused("the server did not send it: forbiddenFrom".into())), SendFailure::Refused);
         assert_eq!(c(E::Auth("password".into())), SendFailure::Account);
         assert_eq!(c(E::Config("url".into())), SendFailure::Account);
         for e in [E::Network("timeout".into()), E::Network("502 Bad Gateway".into()), E::Protocol("garbled".into()), E::CursorExpired] {
             assert_eq!(c(e), SendFailure::Unknown);
         }
+    }
+
+    #[test]
+    fn an_unsure_send_is_looked_for_with_backoff_and_last_at_the_end() {
+        assert_eq!(look_again_at(1000, 1000), 1030);
+        assert_eq!(look_again_at(1000, 1600), 1900);
+        assert_eq!(look_again_at(1000, 1850), 1900, "the last question comes when the time is up");
+        assert_eq!(look_again_at(1000, 1950), 2250, "past the end (the server could not answer): on as before");
     }
 }

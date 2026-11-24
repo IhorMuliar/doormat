@@ -49,7 +49,6 @@ impl SyncObserver for Observer {
 struct World {
     _dir: tempfile::TempDir,
     caches: tempfile::TempDir,
-    db: PathBuf,
     local: Local,
     account: AccountId,
     fake: Arc<Fake>,
@@ -80,7 +79,7 @@ fn world(prepare: impl FnOnce(&mut Store, AccountId, &Fake)) -> World {
         ..LoopOptions::default()
     };
     let sync = SyncLoop::start(syncer, Arc::new(Observer(Mutex::new(tx))), options).unwrap();
-    World { _dir: dir, caches, db, local, account, fake, events, sync }
+    World { _dir: dir, caches, local, account, fake, events, sync }
 }
 
 impl World {
@@ -137,8 +136,9 @@ fn a_send_goes_when_its_window_ends_and_is_reported_once() {
     w.sync.sync_now();
     let later = w.until_idle();
     assert!(!later.iter().any(|e| matches!(e, Event::Outgoing(..))));
-    let root = doormat_core::outbox::outbox_root(&w.db);
-    assert_eq!(std::fs::read_dir(&root).map(|d| d.count()).unwrap_or(0), 0);
+    let root = w.local.outbox_dir();
+    assert!(root.is_dir(), "the outbox folder is beside the canonical database path");
+    assert_eq!(std::fs::read_dir(root).map(|d| d.count()).unwrap_or(0), 0);
 }
 
 #[test]
@@ -161,6 +161,14 @@ fn a_refused_send_is_reported_with_its_sentence_and_a_taken_back_one_never_goes(
     let rest = w.until_idle();
     assert!(!rest.iter().any(|e| matches!(e, Event::Outgoing(..))), "a cancelled entry is not news: {rest:?}");
     assert_eq!(w.fake.sends(), 1);
+    // Both drafts are kept, files and all, for the window to take back:
+    // the loop's clean-up of ended entries leaves them be.
+    let kept: Vec<(i64, Option<String>)> =
+        w.local.unfinished_drafts().unwrap().into_iter().map(|u| (u.id, u.reason)).collect();
+    assert_eq!(kept, [(id, Some("The server did not send it: forbiddenFrom.".into())), (back, None)]);
+    assert_eq!(std::fs::read_dir(w.local.outbox_dir()).unwrap().count(), 2);
+    assert!(w.local.discard_outgoing(id).unwrap() && w.local.discard_outgoing(back).unwrap());
+    assert_eq!(std::fs::read_dir(w.local.outbox_dir()).unwrap().count(), 0);
 }
 
 #[test]

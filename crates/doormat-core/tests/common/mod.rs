@@ -45,6 +45,9 @@ pub enum SendDoes {
 #[derive(Debug)]
 pub enum FindDoes {
     Answer,
+    /// Answers that it has no such message, even when it does (Gmail's
+    /// sent copy not visible yet, or beyond JMAP's scan).
+    NotYet,
     Fail(BackendError),
 }
 
@@ -194,6 +197,7 @@ impl Backend for FakeBackend {
         self.0.find_calls.fetch_add(1, Ordering::SeqCst);
         match self.0.find_script.lock().unwrap().pop_front().unwrap_or(FindDoes::Answer) {
             FindDoes::Answer => Ok(self.0.sent.lock().unwrap().get(message_id).map(|(id, _)| id.clone())),
+            FindDoes::NotYet => Ok(None),
             FindDoes::Fail(e) => Err(e),
         }
     }

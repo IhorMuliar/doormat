@@ -1,7 +1,8 @@
 //! The outbox against a fake server, for every way a send can fail: the
-//! rule under test is that a message is delivered at most once, whatever
-//! the server answers or fails to answer, and that nothing is given up on
-//! while no clear answer came.
+//! rules under test are that a message is delivered at most once, whatever
+//! the server answers or fails to answer (once its outcome is unknown it is
+//! never sent again, only looked for), that one certain never to have left
+//! is retried for as long as it takes, and that no draft is ever lost.
 
 mod common;
 
@@ -11,7 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{Fake, FakeBackend, FindDoes, SendDoes, Sink};
-use doormat_core::engine::{AccountSync, OUTBOX_RETRY_MAX, OUTBOX_RETRY_MIN, SyncError, SyncOptions, UNSURE_AFTER};
+use doormat_core::engine::{
+    AccountSync, MAY_NOT_HAVE_BEEN_SENT, OUTBOX_RETRY_MAX, OUTBOX_RETRY_MIN, SyncError, SyncOptions, UNSURE_FOR,
+};
 use doormat_core::{CoreError, Draft, Local};
 use doormat_model::{AccountKind, BackendError, FetchedMessage, Role};
 use doormat_store::{AccountId, Body, OutboxEntry, OutboxId, OutboxState, Store};
@@ -82,7 +85,7 @@ impl World {
 
     /// One pass (push, outbox, mailboxes, pull) as the syncer runs it.
     async fn pass(&mut self) -> Result<doormat_core::PassReport, SyncError> {
-        let root = doormat_core::outbox::outbox_root(&self.db);
+        let root = self.local.outbox_dir().to_path_buf();
         let backend = FakeBackend(self.fake.clone());
         AccountSync::new(&mut self.store, self.account, &backend, &self.options)
             .with_outbox(&root)
@@ -109,7 +112,12 @@ impl World {
     fn folder_exists(&self, id: i64) -> bool {
         let e = self.entry(id);
         let v: serde_json::Value = serde_json::from_str(&e.payload).unwrap();
-        doormat_core::outbox::outbox_root(&self.db).join(v["folder"].as_str().unwrap()).exists()
+        self.local.outbox_dir().join(v["folder"].as_str().unwrap()).exists()
+    }
+
+    /// The draft kept for outbox entry `id`, if the window has it to take back.
+    fn unfinished(&self, id: i64) -> Option<doormat_core::UnfinishedDraft> {
+        self.local.unfinished_drafts().unwrap().into_iter().find(|u| u.id == id)
     }
 }
 
@@ -201,14 +209,43 @@ async fn a_crash_while_sending_asks_the_server_first() {
     assert_eq!(w.entry(id).state, OutboxState::Sent);
     assert_eq!((w.fake.sends(), w.fake.finds(), w.fake.delivered(&mid)), (0, 1, 1));
 
-    // It had not: the server says so, and it goes once.
+    // It had not: it is still never sent blind, only looked for, and
+    // after a while its draft comes back for the owner to check Sent.
     let mut w = World::new();
     let id = w.queue("crash before", 0);
-    let mid = w.message_id(id);
     assert!(w.store.start_outgoing(OutboxId(id)).unwrap());
     w.pass().await.unwrap();
+    assert_eq!(w.entry(id).state, OutboxState::Sending);
+    assert_eq!((w.fake.sends(), w.fake.finds()), (0, 1));
+    while w.entry(id).state == OutboxState::Sending {
+        w.until_due(id);
+        w.pass().await.unwrap();
+    }
+    assert_eq!(w.entry(id).state, OutboxState::Failed);
+    assert_eq!(w.fake.sends(), 0);
+}
+
+#[tokio::test]
+async fn a_sent_copy_that_shows_up_late_is_found_and_never_sent_again() {
+    let mut w = World::new();
+    let id = w.queue("late copy", 0);
+    let mid = w.message_id(id);
+    w.fake.script_send([SendDoes::AcceptThenFail(BackendError::Network("operation timed out".into()))]);
+    // The server has it, but does not show it for the first few questions.
+    w.fake.script_find((0..4).map(|_| FindDoes::NotYet));
+    w.pass().await.unwrap();
+    for asked in 1..=4 {
+        w.until_due(id);
+        w.pass().await.unwrap();
+        let e = w.entry(id);
+        assert_eq!(e.state, OutboxState::Sending, "question {asked}");
+        assert!(e.unsure_since.is_some());
+        assert_eq!(w.fake.sends(), 1, "question {asked}: never sent again");
+    }
+    w.until_due(id);
+    w.pass().await.unwrap();
     assert_eq!(w.entry(id).state, OutboxState::Sent);
-    assert_eq!((w.fake.sends(), w.fake.finds(), w.fake.delivered(&mid)), (1, 1, 1));
+    assert_eq!((w.fake.sends(), w.fake.finds(), w.fake.delivered(&mid)), (1, 5, 1));
 }
 
 #[tokio::test]
@@ -226,11 +263,15 @@ async fn a_clear_refusal_fails_at_once_with_a_sentence() {
     advance(86_400);
     w.pass().await.unwrap();
     assert_eq!(w.fake.sends(), 1, "a failed entry never goes again");
-    // A request turned away before anything was sent, as a request (a 4xx).
+    // A request turned away as a request (a 4xx) before anything was sent.
     let id = w.queue("too large", 0);
-    w.fake.script_send([SendDoes::Fail(BackendError::Refused("nothing was sent: protocol: 413 Payload Too Large".into()))]);
+    w.fake.script_send([SendDoes::Fail(BackendError::Refused("413 Payload Too Large".into()))]);
     w.pass().await.unwrap();
     assert_eq!(w.entry(id).state, OutboxState::Failed);
+    // Its draft is kept for the window, with the reason.
+    let u = w.unfinished(id).expect("the draft is kept");
+    assert_eq!(u.reason.as_deref(), Some("413 Payload Too Large."));
+    assert_eq!((u.draft.subject.as_str(), u.draft.text.as_str()), ("too large", "Hello.\nSecond line."));
 }
 
 #[tokio::test]
@@ -240,11 +281,9 @@ async fn when_nothing_left_this_mac_it_is_retried_for_as_long_as_it_takes() {
     let mid = w.message_id(id);
     let failures: Vec<SendDoes> = (0..60)
         .map(|i| match i % 3 {
-            0 => SendDoes::Fail(BackendError::Refused("nothing was sent: network: error sending request: dns error".into())),
+            0 => SendDoes::Fail(BackendError::NotSent("network: error sending request: dns error".into())),
             1 => SendDoes::Fail(BackendError::RateLimited),
-            _ => SendDoes::Fail(BackendError::Refused(
-                "the server did not send it: nothing was sent: network: connection refused".into(),
-            )),
+            _ => SendDoes::Fail(BackendError::NotSent("the access token could not be refreshed: network: offline".into())),
         })
         .collect();
     w.fake.script_send(failures);
@@ -271,7 +310,9 @@ async fn an_entry_waiting_out_an_outage_can_still_be_taken_back() {
     w.fake.script_send([SendDoes::Fail(BackendError::RateLimited)]);
     w.pass().await.unwrap();
     assert!(w.local.cancel_outgoing(id).unwrap());
-    assert!(!w.folder_exists(id));
+    // Its draft is kept until the window has it back.
+    assert!(w.folder_exists(id));
+    assert_eq!(w.unfinished(id).unwrap().reason, None);
     w.until_due(id);
     advance(1000);
     w.pass().await.unwrap();
@@ -302,8 +343,11 @@ async fn take_back_inside_the_delay_sends_nothing() {
     assert_eq!(w.fake.sends(), 0);
     assert!(w.local.cancel_outgoing(id).unwrap());
     assert_eq!(w.entry(id).state, OutboxState::Cancelled);
-    assert!(!w.folder_exists(id), "its message is removed");
+    assert!(w.folder_exists(id), "kept until the window has the draft back");
     assert!(!w.local.cancel_outgoing(id).unwrap(), "only once");
+    assert!(w.local.discard_outgoing(id).unwrap());
+    assert!(!w.folder_exists(id), "let go once the window has it");
+    assert!(w.unfinished(id).is_none());
     advance(60);
     w.pass().await.unwrap();
     assert_eq!(w.fake.sends(), 0);
@@ -320,20 +364,78 @@ async fn take_back_inside_the_delay_sends_nothing() {
 }
 
 #[tokio::test]
-async fn a_send_the_server_cannot_find_after_days_is_given_up_not_sent_blind() {
+async fn a_send_the_server_cannot_find_is_looked_for_a_quarter_hour_then_its_draft_comes_back() {
     let mut w = World::new();
-    let id = w.queue("unsure", 0);
+    let file = w._dir.path().join("receipt.pdf");
+    std::fs::write(&file, b"%PDF receipt").unwrap();
+    let mut d = w.draft("unsure");
+    d.files = vec![file.clone()];
+    let id = w.local.queue_send(&d, Duration::ZERO).unwrap();
     // It never reached the server, but the answer looked lost.
     w.fake.script_send([SendDoes::Fail(BackendError::Network("timed out".into()))]);
     w.pass().await.unwrap();
-    w.fake.script_find((0..1000).map(|_| FindDoes::Fail(BackendError::Network("offline".into()))));
-    advance(UNSURE_AFTER + 60);
-    w.fake.find_script.lock().unwrap().clear();
-    w.pass().await.unwrap();
+    let started = clock();
+    let mut questions = 0;
+    while w.entry(id).state == OutboxState::Sending {
+        w.until_due(id);
+        w.pass().await.unwrap();
+        questions += 1;
+        assert_eq!(w.fake.sends(), 1, "never sent again");
+    }
     let e = w.entry(id);
     assert_eq!(e.state, OutboxState::Failed);
-    assert!(e.last_error.unwrap().contains("Look in Sent"));
-    assert_eq!(w.fake.sends(), 1);
+    assert_eq!(e.last_error.as_deref(), Some(MAY_NOT_HAVE_BEEN_SENT));
+    // About a quarter of an hour, a handful of questions with backoff.
+    assert_eq!(clock() - started, UNSURE_FOR);
+    assert!((5..=15).contains(&questions), "{questions} questions");
+    // The draft comes back whole, its file a copy kept in the outbox.
+    let u = w.unfinished(id).expect("the draft is kept");
+    assert_eq!(u.reason.as_deref(), Some(MAY_NOT_HAVE_BEEN_SENT));
+    assert_eq!((u.draft.from.as_deref(), u.draft.to.clone()), (Some(ME), vec!["you@else.example".to_owned()]));
+    assert_eq!(u.draft.account, Some(w.account.0));
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(u.draft.files.len(), 1);
+    assert!(u.draft.files[0].starts_with(w.local.outbox_dir()));
+    assert_eq!(u.draft.files[0].file_name().unwrap(), "receipt.pdf");
+    assert_eq!(std::fs::read(&u.draft.files[0]).unwrap(), b"%PDF receipt");
+    // Sent again from the kept draft, then let go.
+    let again = w.local.queue_send(&u.draft, Duration::ZERO).unwrap();
+    assert!(w.local.discard_outgoing(id).unwrap());
+    assert!(!w.folder_exists(id));
+    w.pass().await.unwrap();
+    assert_eq!(w.entry(again).state, OutboxState::Sent);
+    let raw = String::from_utf8(w.fake.raw(&w.message_id(again)).unwrap()).unwrap();
+    assert!(raw.contains("receipt.pdf"), "{raw}");
+}
+
+#[tokio::test]
+async fn a_send_that_never_left_is_retried_days_later_and_never_given_up() {
+    let mut w = World::new();
+    let id = w.queue("never left", 0);
+    w.fake.script_send([SendDoes::Fail(BackendError::NotSent("dns error".into()))]);
+    w.pass().await.unwrap();
+    // Four days later (the old rule gave up after three).
+    advance(4 * 86_400);
+    w.fake.script_send([SendDoes::Fail(BackendError::NotSent("dns error".into()))]);
+    w.pass().await.unwrap();
+    assert_eq!(w.entry(id).state, OutboxState::Queued);
+    w.until_due(id);
+    w.pass().await.unwrap();
+    assert_eq!(w.entry(id).state, OutboxState::Sent);
+    assert_eq!((w.fake.sends(), w.fake.finds()), (3, 0));
+}
+
+#[tokio::test]
+async fn the_outbox_folder_is_the_same_through_a_symlink() {
+    let w = World::new();
+    let link_dir = tempfile::tempdir().unwrap();
+    let link = link_dir.path().join("linked.db");
+    std::os::unix::fs::symlink(&w.db, &link).unwrap();
+    let through = Local::open(&link).unwrap();
+    assert_eq!(through.outbox_dir(), w.local.outbox_dir());
+    assert!(!through.outbox_dir().starts_with(link_dir.path()));
+    let id = through.queue_send(&w.draft("linked"), Duration::from_secs(60)).unwrap();
+    assert!(w.folder_exists(id), "queued through the link, found by the real path");
 }
 
 #[tokio::test]
@@ -434,6 +536,11 @@ async fn an_unsubscribe_refused_by_the_page_fails_and_one_without_trust_is_not_q
     // Not junk any more (it was erased): no second unsubscribe.
     let again = w.local.queue_unsubscribe(id, Duration::ZERO);
     assert!(matches!(&again, Err(CoreError::Invalid(m)) if m == doormat_core::NO_UNSUBSCRIBE), "{again:?}");
+    // Back in Junk while the first is still queued: still none.
+    w.local.apply(id, doormat_core::UserAction::Junk).unwrap();
+    let again = w.local.queue_unsubscribe(id, Duration::ZERO);
+    assert!(matches!(&again, Err(CoreError::Invalid(m)) if m == doormat_core::ALREADY_UNSUBSCRIBING), "{again:?}");
+    assert_eq!(w.local.outbox().unwrap().len(), 1);
     w.pass().await.unwrap();
     let e = w.entry(entry);
     assert_eq!(e.state, OutboxState::Failed);

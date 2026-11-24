@@ -603,7 +603,7 @@ impl<C: Connector> Syncer<C> {
             window: local.window_mark(),
             data_version: None,
             paused: HashMap::new(),
-            outbox_dir: crate::outbox::outbox_root(local.path()),
+            outbox_dir: local.outbox_dir().to_path_buf(),
             cache: local.cache_handle(),
             interrupt: None,
             reported: None,
@@ -1249,8 +1249,11 @@ impl<C: Connector> Syncer<C> {
     /// Outbox entries that ended since the last call, with how: sent, or
     /// given up on with the reason as a sentence. Each is reported once;
     /// the first call reports none (it only learns what has already ended,
-    /// so a restart never repeats old news) and clears folders no entry
-    /// needs any more. Every ended entry's folder is removed.
+    /// so a restart never repeats old news; the window asks
+    /// `Local::unfinished_drafts` for drafts to bring back) and clears
+    /// folders no entry needs any more. A sent entry's folder is removed; a
+    /// failed or taken-back send keeps its folder until its draft is
+    /// discarded.
     pub fn finished_outgoing(&mut self) -> CoreResult<Vec<(i64, OutgoingState)>> {
         let entries = self.store()?.outbox()?;
         let root = self.outbox_dir.clone();
@@ -1267,7 +1270,9 @@ impl<C: Connector> Syncer<C> {
                 OutboxState::Queued | OutboxState::Sending => continue,
             };
             if reported.insert(e.id.0) {
-                crate::outbox::remove_folder(&root, &e.payload);
+                if e.state == OutboxState::Sent || e.discarded {
+                    crate::outbox::remove_folder(&root, &e.payload);
+                }
                 if !first && state != OutgoingState::Cancelled {
                     out.push((e.id.0, state));
                 }
@@ -1277,7 +1282,11 @@ impl<C: Connector> Syncer<C> {
         if first {
             let live: Vec<String> = entries
                 .iter()
-                .filter(|e| matches!(e.state, OutboxState::Queued | OutboxState::Sending))
+                .filter(|e| match e.state {
+                    OutboxState::Queued | OutboxState::Sending => true,
+                    OutboxState::Failed | OutboxState::Cancelled => !e.discarded,
+                    OutboxState::Sent => false,
+                })
                 .filter_map(|e| crate::outbox::folder_of(&e.payload))
                 .collect();
             crate::outbox::remove_orphans(&root, &live);

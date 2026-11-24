@@ -32,6 +32,9 @@ pub struct Local {
     /// every path to the same file (a symlink, `..`, another spelling)
     /// shares it.
     lock_path: PathBuf,
+    /// The outbox's folder, likewise from the canonical path, so the app
+    /// and the CLI opening one file by two spellings share it.
+    outbox_dir: PathBuf,
     store: Mutex<Store>,
     window: Arc<WindowMark>,
     /// The store's identity, read once at open (see `Store::store_id`).
@@ -197,6 +200,7 @@ impl Local {
         Ok(Local {
             path,
             lock_path: sync_lock_path(&canonical),
+            outbox_dir: crate::outbox::outbox_root(&canonical),
             store: Mutex::new(store),
             window: Arc::default(),
             store_id,
@@ -243,6 +247,12 @@ impl Local {
     /// The file whose lock every syncer of this database holds.
     pub fn lock_path(&self) -> &Path {
         &self.lock_path
+    }
+
+    /// The folder the outbox keeps its messages and drafts in:
+    /// `<canonical database path>.outbox`.
+    pub fn outbox_dir(&self) -> &Path {
+        &self.outbox_dir
     }
 
     pub(crate) fn store(&self) -> MutexGuard<'_, Store> {
@@ -638,7 +648,7 @@ impl Local {
     /// an address to send to, or with over 25 MB of files. It does not put
     /// the replied letter away: the window does, as part of its take-back.
     pub fn queue_send(&self, draft: &Draft, delay: Duration) -> CoreResult<i64> {
-        crate::compose::queue_send(&self.path, || self.store(), draft, delay)
+        crate::compose::queue_send(&self.outbox_dir, || self.store(), draft, delay)
     }
 
     /// Erases junk message `id` now (queued for the server like any erase)
@@ -651,10 +661,35 @@ impl Local {
     }
 
     /// Takes back a queued send or unsubscribe: true when it was still
-    /// waiting (it will not go, and its kept message is removed), false
-    /// when it is already on its way, done, or unknown.
+    /// waiting (it will not go), false when it is already on its way, done,
+    /// or unknown. A send's draft is kept, as for a failed one, until
+    /// [`discard_outgoing`](Local::discard_outgoing).
     pub fn cancel_outgoing(&self, id: i64) -> CoreResult<bool> {
-        crate::compose::cancel_outgoing(&self.path, &mut self.store(), id)
+        crate::compose::cancel_outgoing(&mut self.store(), id)
+    }
+
+    /// The sends that did not go out (failed, may not have been sent, taken
+    /// back) whose draft the window has not taken back yet, oldest first:
+    /// each draft as it was queued, its files the copies kept in the
+    /// outbox, and why it did not go (`None` when it was taken back).
+    pub fn unfinished_drafts(&self) -> CoreResult<Vec<crate::api::UnfinishedDraft>> {
+        crate::compose::unfinished_drafts(&self.outbox_dir, &self.store())
+    }
+
+    /// The window has the draft of failed or taken-back send `id` back on
+    /// screen and it was sent again or closed for good: its kept message
+    /// and files are removed. False, with nothing changed, for an entry
+    /// that is not such a send (queued, on its way, sent, unknown).
+    pub fn discard_outgoing(&self, id: i64) -> CoreResult<bool> {
+        crate::compose::discard_outgoing(&self.outbox_dir, &mut self.store(), id)
+    }
+
+    /// The account that sends `from`: `preferred` (a reply's account) when
+    /// it can, else the one the From picker names for it; `None` when no
+    /// account sends it. A reply whose From the account that received it
+    /// cannot send as goes through this one, and the window says so.
+    pub fn sending_account(&self, preferred: Option<i64>, from: &str) -> CoreResult<Option<i64>> {
+        crate::compose::resolve_account(&self.store(), preferred, from)
     }
 
     /// The outbox: every entry kept (finished ones for a week), oldest

@@ -5,18 +5,22 @@
 use std::path::Path;
 use std::time::Duration;
 
-use doormat_model::{AccountKind, Action, Address, Role};
-use doormat_store::{AccountId, MessageId, OutboxId, OutboxKind, Store, StoreError};
+use doormat_model::{AccountKind, Address, Role};
+use doormat_store::{AccountId, MessageId, OutboxId, OutboxKind, OutboxState, Store, StoreError};
 
-use crate::api::{Draft, SenderAddress, SenderChoices, SenderDomain, SenderKind};
+use crate::api::{Draft, SenderAddress, SenderChoices, SenderDomain, SenderKind, UnfinishedDraft};
 use crate::facade::{CoreError, CoreResult};
-use crate::outbox::{IDENTITIES, SEND_DOMAINS, SendPayload, UnsubscribePayload, outbox_root, utc_offset_minutes, write_message};
+use crate::outbox::{
+    IDENTITIES, SEND_DOMAINS, SendPayload, UnsubscribePayload, keep_files, utc_offset_minutes, write_message,
+};
 
 /// The toast's sentences for a draft that cannot go yet.
 pub const CHOOSE_FROM: &str = "Choose who this is from first.";
 pub const ADD_TO: &str = "Add who it is to.";
 pub const FILES_TOO_LARGE: &str = "Files over 25 MB cannot be sent.";
 pub const NO_UNSUBSCRIBE: &str = "No trustworthy unsubscribe for this sender.";
+pub const NOT_IN_JUNK: &str = "It is no longer in Junk.";
+pub const ALREADY_UNSUBSCRIBING: &str = "Already unsubscribing from it.";
 
 /// The most arrival addresses the From picker lists.
 const ARRIVALS: usize = 200;
@@ -149,6 +153,48 @@ pub(crate) fn sending_account(choices: &SenderChoices, from: &str) -> Option<i64
     choices.domains.iter().find(|d| d.domain == domain).map(|d| d.account_id)
 }
 
+/// Whether account `account` sends as `from`: its own address, an identity
+/// its provider lists, or any name at one of its domains (a wildcard
+/// identity or `doormat account domains`; never for Gmail).
+pub(crate) fn account_sends(store: &Store, account: &doormat_store::Account, from: &str) -> CoreResult<bool> {
+    let from = from.trim();
+    if account.address.trim().eq_ignore_ascii_case(from) {
+        return Ok(true);
+    }
+    let domain = domain_of(from);
+    for (email, _) in identities(store, account.id)? {
+        if email.eq_ignore_ascii_case(from) {
+            return Ok(true);
+        }
+        if account.kind != AccountKind::Gmail
+            && let (Some(d), Some(wild)) = (domain.as_deref(), email.strip_prefix("*@"))
+            && wild.trim().eq_ignore_ascii_case(d)
+        {
+            return Ok(true);
+        }
+    }
+    if account.kind != AccountKind::Gmail
+        && let Some(d) = domain
+        && send_domains(store, account.id)?.contains(&d)
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// The account that sends `from`: `preferred` (the account a reply's
+/// message arrived at, or the one the window chose) when it can, else the
+/// one the From picker names for it. `None` when no account sends it.
+pub(crate) fn resolve_account(store: &Store, preferred: Option<i64>, from: &str) -> CoreResult<Option<i64>> {
+    if let Some(p) = preferred
+        && let Some(a) = store.account(AccountId(p))?
+        && account_sends(store, &a, from)?
+    {
+        return Ok(Some(p));
+    }
+    Ok(sending_account(&senders(store)?, from))
+}
+
 /// "Re: " once: none is added to a subject that already starts with one.
 fn reply_subject(subject: &str) -> String {
     let s = subject.trim();
@@ -174,10 +220,17 @@ pub(crate) fn reply_draft(store: &Store, id: i64) -> CoreResult<Draft> {
     } else {
         m.reply_to.iter().map(|a| a.email.trim().to_owned()).collect()
     };
+    // The account that received it, so the reply stays in its thread, unless
+    // it cannot send as that From.
+    let account = match &from {
+        Some(f) => resolve_account(store, Some(m.account.0), f)?,
+        None => Some(m.account.0),
+    };
     Ok(Draft {
         reply_to: Some(id),
         from,
         from_is_arrival,
+        account,
         to,
         subject: reply_subject(&m.subject),
         text: String::new(),
@@ -218,8 +271,14 @@ struct Plan {
 
 fn plan(store: &Store, draft: &Draft) -> CoreResult<Plan> {
     let from = draft.from.as_deref().map(str::trim).filter(|f| f.contains('@')).ok_or_else(|| CoreError::Invalid(CHOOSE_FROM.into()))?;
-    let choices = senders(store)?;
-    let account = sending_account(&choices, from).ok_or_else(|| CoreError::Invalid(CHOOSE_FROM.into()))?;
+    let replied = draft
+        .reply_to
+        .map(|rid| store.message_for_reading(MessageId(rid))?.ok_or(CoreError::UnknownMessage(rid)))
+        .transpose()?;
+    // The account the window chose (for a reply, the one that received the
+    // message), when it sends as `from`; else the one that does.
+    let preferred = draft.account.or(replied.as_ref().map(|m| m.account.0));
+    let account = resolve_account(store, preferred, from)?.ok_or_else(|| CoreError::Invalid(CHOOSE_FROM.into()))?;
     let to: Vec<String> = draft.to.iter().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()).collect();
     if !to.iter().any(|t| domain_of(t).is_some()) {
         return Err(CoreError::Invalid(ADD_TO.into()));
@@ -236,8 +295,7 @@ fn plan(store: &Store, draft: &Draft) -> CoreResult<Plan> {
         .find(|(e, _)| e.eq_ignore_ascii_case(from))
         .and_then(|(_, n)| n);
     let (mut in_reply_to, mut references, mut thread_id) = (None, Vec::new(), None);
-    if let Some(rid) = draft.reply_to {
-        let m = store.message_for_reading(MessageId(rid))?.ok_or(CoreError::UnknownMessage(rid))?;
+    if let Some(m) = replied {
         in_reply_to = m.message_id.clone();
         references = m.references.clone();
         if m.account.0 == account {
@@ -286,16 +344,28 @@ fn mime_error(e: doormat_mime::MimeError) -> CoreError {
     }
 }
 
-/// Builds `draft` now, keeps the built message beside the database and
-/// queues it (see `Local::queue_send`). `lock` hands out the store.
+/// Builds `draft` now, keeps the built message and the draft in the
+/// outbox folder `root` and queues it (see `Local::queue_send`). `lock`
+/// hands out the store.
 pub(crate) fn queue_send<'s>(
-    db: &Path,
+    root: &Path,
     lock: impl Fn() -> std::sync::MutexGuard<'s, Store>,
     draft: &Draft,
     delay: Duration,
 ) -> CoreResult<i64> {
     let plan = plan(&lock(), draft)?;
     let attachments = read_files(&draft.files)?;
+    let kept_files = {
+        let named: Vec<(String, &[u8])> = attachments.iter().map(|a| (a.name.clone(), a.bytes.as_slice())).collect();
+        keep_files(root, &plan.unique, &named)
+    };
+    let kept_files = match kept_files {
+        Ok(k) => k,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(root.join(&plan.unique));
+            return Err(CoreError::Invalid(format!("Cannot keep the message to send: {e}.")));
+        }
+    };
     let now = crate::engine::system_now();
     let domain = domain_of(&plan.from.email).ok_or_else(|| CoreError::Invalid(CHOOSE_FROM.into()))?;
     let built = doormat_mime::build(&doormat_mime::MimeDraft {
@@ -311,10 +381,14 @@ pub(crate) fn queue_send<'s>(
         message_id_domain: domain,
         unique: plan.unique.clone(),
     })
-    .map_err(mime_error)?;
-    let root = outbox_root(db);
-    write_message(&root, &plan.unique, &built.raw)
-        .map_err(|e| CoreError::Invalid(format!("Cannot keep the message to send: {e}.")))?;
+    .map_err(|e| {
+        let _ = std::fs::remove_dir_all(root.join(&plan.unique));
+        mime_error(e)
+    })?;
+    if let Err(e) = write_message(root, &plan.unique, &built.raw) {
+        let _ = std::fs::remove_dir_all(root.join(&plan.unique));
+        return Err(CoreError::Invalid(format!("Cannot keep the message to send: {e}.")));
+    }
     let payload = SendPayload {
         folder: plan.unique.clone(),
         from: plan.from.email.clone(),
@@ -322,6 +396,9 @@ pub(crate) fn queue_send<'s>(
         subject: draft.subject.trim().to_owned(),
         thread_id: plan.thread_id.clone(),
         reply_to: draft.reply_to,
+        text: draft.text.clone(),
+        from_is_arrival: draft.from_is_arrival,
+        files: kept_files,
     };
     let queued = lock().queue_outgoing(
         AccountId(plan.account),
@@ -340,7 +417,8 @@ pub(crate) fn queue_send<'s>(
 }
 
 /// Erases junk message `id` and queues its unsubscribe (see
-/// `Local::queue_unsubscribe`).
+/// `Local::queue_unsubscribe`): one transaction, refused unless the
+/// message is in Junk now with no unsubscribe already queued.
 pub(crate) fn queue_unsubscribe(store: &mut Store, id: i64, delay: Duration) -> CoreResult<i64> {
     let m = store.message(MessageId(id))?.ok_or(CoreError::UnknownMessage(id))?;
     let url = match (&m.role, &m.unsubscribe) {
@@ -348,26 +426,62 @@ pub(crate) fn queue_unsubscribe(store: &mut Store, id: i64, delay: Duration) -> 
         _ => return Err(CoreError::Invalid(NO_UNSUBSCRIBE.into())),
     };
     let payload = UnsubscribePayload { url, message: id };
-    let outbox = store.queue_outgoing(m.account, OutboxKind::Unsubscribe, &payload.to_json(), None, after(delay))?;
-    if let Err(e) = store.apply_action_list(&[MessageId(id)], &[Action::Trash]) {
-        // All or nothing: without the erase, no unsubscribe either.
-        let _ = store.cancel_outgoing(outbox);
-        return Err(e.into());
+    match store.queue_unsubscribe(MessageId(id), &payload.to_json(), after(delay)) {
+        Ok(outbox) => Ok(outbox.0),
+        Err(StoreError::NotInJunk(_)) => Err(CoreError::Invalid(NOT_IN_JUNK.into())),
+        Err(StoreError::AlreadyQueued(_)) => Err(CoreError::Invalid(ALREADY_UNSUBSCRIBING.into())),
+        Err(e) => Err(e.into()),
     }
-    Ok(outbox.0)
 }
 
-/// Takes back a queued entry and removes its folder (see
-/// `Local::cancel_outgoing`).
-pub(crate) fn cancel_outgoing(db: &Path, store: &mut Store, id: i64) -> CoreResult<bool> {
-    let Some(entry) = store.outgoing(OutboxId(id))? else {
-        return Ok(false);
-    };
-    let cancelled = store.cancel_outgoing(OutboxId(id))?;
-    if cancelled {
-        crate::outbox::remove_folder(&outbox_root(db), &entry.payload);
+/// Takes back a queued entry (see `Local::cancel_outgoing`). A send's
+/// folder stays: the draft is the window's to take back first
+/// (`discard_outgoing`).
+pub(crate) fn cancel_outgoing(store: &mut Store, id: i64) -> CoreResult<bool> {
+    Ok(store.cancel_outgoing(OutboxId(id))?)
+}
+
+/// The drafts of failed and taken-back sends the window has not taken
+/// back (see `Local::unfinished_drafts`).
+pub(crate) fn unfinished_drafts(root: &Path, store: &Store) -> CoreResult<Vec<UnfinishedDraft>> {
+    let mut out = Vec::new();
+    for e in store.unfinished_sends()? {
+        let Some(p) = SendPayload::parse(&e.payload) else { continue };
+        let files = p.file_paths(root).into_iter().filter(|f| f.is_file()).collect();
+        let reason = match e.state {
+            OutboxState::Failed => Some(
+                e.last_error.clone().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| "It could not be sent.".into()),
+            ),
+            _ => None,
+        };
+        out.push(UnfinishedDraft {
+            id: e.id.0,
+            draft: Draft {
+                reply_to: p.reply_to,
+                from: Some(p.from.clone()),
+                from_is_arrival: p.from_is_arrival,
+                account: Some(e.account.0),
+                to: p.to.clone(),
+                subject: p.subject.clone(),
+                text: p.text.clone(),
+                files,
+            },
+            reason,
+        });
     }
-    Ok(cancelled)
+    Ok(out)
+}
+
+/// The window has the draft of failed or taken-back send `id` back: its
+/// kept files go (see `Local::discard_outgoing`).
+pub(crate) fn discard_outgoing(root: &Path, store: &mut Store, id: i64) -> CoreResult<bool> {
+    match store.discard_outgoing(OutboxId(id))? {
+        Some(e) => {
+            crate::outbox::remove_folder(root, &e.payload);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 #[cfg(test)]

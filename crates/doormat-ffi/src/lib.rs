@@ -334,11 +334,26 @@ pub struct Draft {
     pub from: Option<String>,
     /// `from` is the address the replied message was sent to.
     pub from_is_arrival: bool,
+    /// The address of the account that sends it: for a reply, the account
+    /// that received the message, unless it cannot send as `from`. `nil`:
+    /// whichever account sends `from`.
+    pub account: Option<String>,
     pub to: Vec<String>,
     pub subject: String,
     pub text: String,
     /// Files to attach, by path.
     pub files: Vec<String>,
+}
+
+/// A send that did not go out, whose draft the window has not taken back.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct UnfinishedDraft {
+    /// Its outbox id, for `discardOutgoing`.
+    pub id: i64,
+    /// The draft as it was queued; its files are copies kept in the outbox.
+    pub draft: Draft,
+    /// Why it did not go, a sentence; `nil` when it was taken back.
+    pub reason: Option<String>,
 }
 
 /// Where a From address comes from.
@@ -585,6 +600,24 @@ fn address_of(addresses: &[(i64, String)], id: i64) -> String {
         .find(|(a, _)| *a == id)
         .map(|(_, address)| address.clone())
         .unwrap_or_default()
+}
+
+/// The id of the account whose address is `address`, ignoring case.
+fn account_id_of(addresses: &[(i64, String)], address: &str) -> Option<i64> {
+    addresses.iter().find(|(_, a)| a.eq_ignore_ascii_case(address.trim())).map(|(id, _)| *id)
+}
+
+fn draft_out(d: doormat_core::Draft, addresses: &[(i64, String)]) -> Draft {
+    Draft {
+        reply_to: d.reply_to,
+        from: d.from,
+        from_is_arrival: d.from_is_arrival,
+        account: d.account.map(|id| address_of(addresses, id)),
+        to: d.to,
+        subject: d.subject,
+        text: d.text,
+        files: d.files.into_iter().map(|p| p.display().to_string()).collect(),
+    }
 }
 
 fn sender_counts(v: Vec<doormat_core::SenderCount>) -> Vec<SenderCount> {
@@ -844,15 +877,39 @@ impl MailCore {
     /// sent to when known, To its Reply-To or sender, "Re: " subject.
     pub fn reply_draft(&self, id: i64) -> Result<Draft, MailError> {
         let d = self.local.reply_draft(id)?;
-        Ok(Draft {
-            reply_to: d.reply_to,
-            from: d.from,
-            from_is_arrival: d.from_is_arrival,
-            to: d.to,
-            subject: d.subject,
-            text: d.text,
-            files: d.files.into_iter().map(|p| p.display().to_string()).collect(),
-        })
+        let addresses = self.local.account_addresses()?;
+        Ok(draft_out(d, &addresses))
+    }
+
+    /// The sends that did not go out (failed, may not have been sent, taken
+    /// back) whose drafts the window has not taken back, oldest first, each
+    /// with why (`nil` when taken back). Reads the store and the outbox's
+    /// folder: call it on the worker.
+    pub fn unfinished_drafts(&self) -> Result<Vec<UnfinishedDraft>, MailError> {
+        let addresses = self.local.account_addresses()?;
+        Ok(self
+            .local
+            .unfinished_drafts()?
+            .into_iter()
+            .map(|u| UnfinishedDraft { id: u.id, draft: draft_out(u.draft, &addresses), reason: u.reason })
+            .collect())
+    }
+
+    /// The draft of unfinished send `id` is back on screen and was sent
+    /// again or closed for good: its kept message and files are removed.
+    /// False when `id` is not such a send. Removes files: call it on the
+    /// worker.
+    pub fn discard_outgoing(&self, id: i64) -> Result<bool, MailError> {
+        Ok(self.local.discard_outgoing(id)?)
+    }
+
+    /// The address of the account that sends `from`: `preferred` (a
+    /// reply's account) when it can, else the one that does; `nil` when
+    /// none does.
+    pub fn sending_account(&self, from: String, preferred: Option<String>) -> Result<Option<String>, MailError> {
+        let addresses = self.local.account_addresses()?;
+        let preferred = preferred.and_then(|p| account_id_of(&addresses, &p));
+        Ok(self.local.sending_account(preferred, &from)?.map(|id| address_of(&addresses, id)))
     }
 
     /// The addresses (and domains) the owner can send from.
@@ -879,11 +936,15 @@ impl MailCore {
     /// Queues `draft` to go out after `delay_seconds` (the take-back
     /// window; 10 if not a number) and returns its outbox id. Never sent
     /// twice. `MailObserver.outgoing` reports how it ended.
+    /// Reads the draft's files and writes the outbox's folder: call it on
+    /// the worker.
     pub fn send(&self, draft: Draft, delay_seconds: f64) -> Result<i64, MailError> {
+        let addresses = self.local.account_addresses()?;
         let d = doormat_core::Draft {
             reply_to: draft.reply_to,
             from: draft.from,
             from_is_arrival: draft.from_is_arrival,
+            account: draft.account.and_then(|a| account_id_of(&addresses, &a)),
             to: draft.to,
             subject: draft.subject,
             text: draft.text,

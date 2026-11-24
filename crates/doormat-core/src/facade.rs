@@ -276,6 +276,16 @@ impl Doormat {
         self.local.outbox()
     }
 
+    /// Drafts of sends that did not go out (see [`Local::unfinished_drafts`]).
+    pub fn unfinished_drafts(&self) -> CoreResult<Vec<crate::UnfinishedDraft>> {
+        self.local.unfinished_drafts()
+    }
+
+    /// Lets go of an unfinished send's draft (see [`Local::discard_outgoing`]).
+    pub fn discard_outgoing(&self, id: i64) -> CoreResult<bool> {
+        self.local.discard_outgoing(id)
+    }
+
     // ---- files ----------------------------------------------------------
 
     /// Puts downloaded files under this caches folder (see

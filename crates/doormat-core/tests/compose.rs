@@ -108,6 +108,7 @@ fn a_reply_goes_from_the_address_it_was_sent_to() {
             reply_to: Some(id),
             from: Some("penstore@doormat.test".into()),
             from_is_arrival: true,
+            account: Some(w.jmap.0),
             to: vec!["orders@penstore.example".into()],
             subject: "Re: Order 58213 has shipped".into(),
             text: String::new(),
@@ -123,6 +124,52 @@ fn a_reply_goes_from_the_address_it_was_sent_to() {
     let id = w.mail("m3", None, &["stranger@else.example"]);
     assert_eq!(w.local.reply_draft(id).unwrap().from, None);
     assert!(matches!(w.local.reply_draft(9999), Err(doormat_core::CoreError::UnknownMessage(9999))));
+}
+
+#[test]
+fn a_reply_goes_through_the_account_that_received_it_even_when_another_sends_the_address() {
+    let mut w = world();
+    // The JMAP account's own address is also a verified alias of the Gmail
+    // account, which received the mail.
+    w.store.set_account_setting(w.gmail, "identities", Some(r#"[{"email":"me@doormat.test","name":null}]"#)).unwrap();
+    w.local.set_send_domains(w.jmap.0, &["doormat.test".into()]).unwrap();
+    let m = FetchedMessage {
+        remote_id: "g1".into(),
+        thread_id: Some("gmail-thread".into()),
+        mailbox_ids: vec![common::INBOX.into()],
+        received_at: 1_800_000_000,
+        message_id: Some("g1@shop.example".into()),
+        from: vec![addr("orders@penstore.example")],
+        to: vec![addr(ME)],
+        delivered_to: Some(ME.into()),
+        subject: "Your order".into(),
+        ..Default::default()
+    };
+    let gmail = w.gmail;
+    let id = w.put(gmail, m, Body::text("x"));
+    let d = w.local.reply_draft(id).unwrap();
+    assert_eq!((d.from.as_deref(), d.account), (Some(ME), Some(w.gmail.0)));
+    let entry = w.local.queue_send(&d, std::time::Duration::from_secs(60)).unwrap();
+    let e = w.local.outbox().unwrap().into_iter().find(|e| e.id.0 == entry).unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&e.payload).unwrap();
+    assert_eq!(e.account, w.gmail, "the receiving account sends it");
+    assert_eq!(payload["thread_id"], "gmail-thread", "so it stays in its thread");
+    // Without an account named, a reply still prefers the receiving one.
+    let entry = w.local.queue_send(&Draft { account: None, ..d.clone() }, std::time::Duration::from_secs(60)).unwrap();
+    assert_eq!(w.local.outbox().unwrap().into_iter().find(|e| e.id.0 == entry).unwrap().account, w.gmail);
+
+    // A From the receiving account cannot send as moves the reply to the
+    // account that can; the window asks first, to say so.
+    assert_eq!(w.local.sending_account(Some(w.gmail.0), "shop@doormat.test").unwrap(), Some(w.jmap.0));
+    assert_eq!(w.local.sending_account(Some(w.gmail.0), ME).unwrap(), Some(w.gmail.0));
+    assert_eq!(w.local.sending_account(None, ME).unwrap(), Some(w.jmap.0));
+    assert_eq!(w.local.sending_account(Some(w.gmail.0), "x@nowhere.example").unwrap(), None);
+    let moved = Draft { from: Some("shop@doormat.test".into()), from_is_arrival: false, ..d };
+    let entry = w.local.queue_send(&moved, std::time::Duration::from_secs(60)).unwrap();
+    let e = w.local.outbox().unwrap().into_iter().find(|e| e.id.0 == entry).unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&e.payload).unwrap();
+    assert_eq!(e.account, w.jmap);
+    assert!(payload["thread_id"].is_null(), "another account's thread id means nothing here");
 }
 
 #[test]
@@ -158,7 +205,7 @@ fn a_reply_is_threaded_with_its_headers() {
     assert_eq!(payload["thread_id"], "t-m1");
     assert_eq!(payload["reply_to"], id);
     let raw = std::fs::read(
-        doormat_core::outbox::outbox_root(w.local.path()).join(payload["folder"].as_str().unwrap()).join("message.eml"),
+        w.local.outbox_dir().join(payload["folder"].as_str().unwrap()).join("message.eml"),
     )
     .unwrap();
     let raw = String::from_utf8(raw).unwrap();
