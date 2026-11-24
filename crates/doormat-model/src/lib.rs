@@ -388,10 +388,12 @@ pub trait Backend: Send + Sync {
         std::future::ready(Err(BackendError::Refused("this backend cannot look for sent mail".into())))
     }
 
-    /// The bytes of an attachment, by its [`AttachmentMeta::remote_ref`].
-    /// The whole file in memory: the caller bounds what it asks for.
-    fn download(&self, remote_ref: &str) -> impl Future<Output = BackendResult<Vec<u8>>> + Send {
-        let _ = remote_ref;
+    /// The bytes of an attachment of message `message`, by its
+    /// [`AttachmentMeta::remote_ref`] (Gmail's needs the message's id; a
+    /// JMAP blob id does not). The whole file in memory: the caller bounds
+    /// what it asks for.
+    fn download(&self, message: &RemoteId, remote_ref: &str) -> impl Future<Output = BackendResult<Vec<u8>>> + Send {
+        let _ = (message, remote_ref);
         std::future::ready(Err(BackendError::Refused("this backend cannot download files".into())))
     }
 

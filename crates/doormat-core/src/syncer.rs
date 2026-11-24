@@ -217,10 +217,10 @@ impl Backend for AnyBackend {
         }
     }
 
-    async fn download(&self, remote_ref: &str) -> BackendResult<Vec<u8>> {
+    async fn download(&self, message: &RemoteId, remote_ref: &str) -> BackendResult<Vec<u8>> {
         match self {
-            AnyBackend::Jmap(b) => b.download(remote_ref).await,
-            AnyBackend::Gmail(b, _) => b.download(remote_ref).await,
+            AnyBackend::Jmap(b) => b.download(message, remote_ref).await,
+            AnyBackend::Gmail(b, _) => b.download(message, remote_ref).await,
         }
     }
 

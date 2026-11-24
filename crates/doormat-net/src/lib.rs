@@ -10,6 +10,7 @@
 //!   the `futures` crate.
 //! - [`civil`]: converting between calendar dates and Unix days, which both
 //!   the JMAP dates (RFC 3339) and mail `Date` headers (RFC 5322) need.
+//! - [`one_click_unsubscribe`]: the junk list's unsubscribe request.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -42,6 +43,19 @@ pub fn transport_error(e: reqwest::Error) -> BackendError {
     } else {
         BackendError::Network(e.to_string())
     }
+}
+
+/// Makes a one-click unsubscribe (RFC 8058): an HTTPS `POST` of the body
+/// `List-Unsubscribe=One-Click` (`application/x-www-form-urlencoded`) to
+/// `url`, with no cookies and no credentials, following no redirect to
+/// anything but `https:`, within 30 s. Any 2xx is done; a 4xx is
+/// [`BackendError::Refused`] (retrying will not help), anything else
+/// [`BackendError::Network`]. A `url` that is not `https:` is refused
+/// without a request.
+pub async fn one_click_unsubscribe(url: &str) -> Result<(), BackendError> {
+    // CONTRACT STUB (core)
+    let _ = url;
+    Err(BackendError::Refused("unsubscribing is not built yet".into()))
 }
 
 /// Polls every future to completion concurrently, keeping their order.
