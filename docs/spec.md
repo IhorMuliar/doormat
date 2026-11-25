@@ -60,11 +60,12 @@ than any feature.
 - Build effort is not a constraint. Nothing is ruled out for being hard or
   for not existing yet, including writing a rendering engine.
 - Desktop comes first; the iPhone version comes later.
-- No paid Apple developer account, and none will be bought. Consequences:
-  the Mac app is built and run locally without notarization and gets new
-  mail over its own connection; Apple push is unavailable, so real-time
-  notifications on the iPhone need another route, to be researched when the
-  iPhone version starts; a free account's iPhone builds expire after 7 days.
+- The owner will have a paid Apple developer account (stated 2026-11-25,
+  replacing the earlier "none will be bought"). Apple push is therefore
+  available for real-time notifications on the iPhone, iPhone builds do not
+  expire after 7 days, and the Mac app can be signed and notarized. Until
+  the account exists the Mac app stays as built: ad-hoc signed, run
+  locally, getting new mail over its own connection.
 - The technology is decided: a Rust core with a native Mac window. See
   `docs/knowledge/decisions/stack.md`.
 
