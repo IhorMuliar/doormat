@@ -16,7 +16,9 @@ than any feature.
 
 ## Platforms
 
-- First: macOS, iOS.
+- First: macOS, then iOS. The iPhone version starts only when the desktop
+  app is fully ready (stated 2026-11-25); how it gets its notifications and
+  the relay stay open until then.
 - Maybe: Linux, Android.
 - Later: Windows.
 - Web: almost certainly not.
