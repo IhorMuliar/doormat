@@ -1,10 +1,10 @@
 ---
 type: Finding
 title: Real-time notifications need a server-side relay in every topology
-description: Gmail's and Microsoft Graph's APIs deliver change events only to a public HTTPS endpoint or Pub/Sub (a running Mac can use Gmail's IMAP IDLE instead), and a sleeping iPhone can only be woken through Apple push, so Doormat needs a small service on the VPS whether devices sync directly or through a home server; a relay can work while holding no mail credentials.
+description: Gmail's API delivers change events only to a public HTTPS endpoint or Pub/Sub, and Microsoft Graph's only to a public HTTPS endpoint or a paid Azure Event Hub or Event Grid (a running Mac can use IMAP IDLE instead for both), and a sleeping iPhone can only be woken through Apple push, so Doormat needs a small service on the VPS whether devices sync directly or through a home server; a relay can work while holding no mail credentials.
 tags: [sync, push, apns, jmap, gmail, graph, architecture]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T16:00:00Z" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-25T07:40:00Z" }
 stale_after: "2027-05-23T00:00:00Z"
 sources:
   - id: stpush
@@ -19,6 +19,12 @@ sources:
   - id: graphsub
     resource: https://learn.microsoft.com/en-us/graph/change-notifications-overview
     title: Microsoft Graph change notifications
+  - id: ehubs
+    resource: https://learn.microsoft.com/en-us/graph/change-notifications-delivery-event-hubs
+    title: Microsoft Graph, receive change notifications through Azure Event Hubs
+  - id: msapi
+    resource: /research/microsoft-graph-vs-imap.md
+    title: Microsoft Graph versus IMAP and SMTP for an Exchange Online mailbox
   - id: mimepush
     resource: https://mimestream.com/trust/private-push
     title: Mimestream private push
@@ -63,14 +69,18 @@ one sync service on the owner's VPS that the devices sync with.
   inside the free 10 GiB a month.[^gpush][^pubsub]
 - Microsoft Graph: webhook subscriptions to a notification URL, lasting at
   most 10,080 minutes for mail, with delta queries to catch missed
-  events.[^graphsub]
+  events.[^graphsub] It can instead deliver to an Azure Event Hub, which a
+  client reads without a public URL, at the price of an Azure subscription
+  (Basic tier about $11 a month).[^ehubs][^msapi]
 
 Through their APIs, only Stalwart can reach a running Mac directly. Gmail's
-API push and Graph need a public endpoint in between, and a sleeping iPhone
-needs an Apple push from a server for every provider.[^research] A running
+API push needs a public endpoint in between, Graph a public endpoint or a
+paid Azure Event Hub, and a sleeping iPhone needs an Apple push from a server
+for every provider.[^research][^ehubs] A running
 Mac can still hear of Gmail mail at once over IMAP IDLE, which Doormat does
 (see [push and arrivals](/decisions/push-and-arrivals.md)); Mimestream says
 Google's IMAP IDLE has much higher latency than API push.[^mimepush]
+Exchange Online offers IMAP IDLE with OAuth too.[^msapi]
 
 ## What the relay has to hold
 
@@ -98,6 +108,8 @@ to fetch the message, as Delta Chat does.[^tn2265][^deltanse]
 [^gpush]: Gmail API push notifications
 [^pubsub]: Cloud Pub/Sub pricing
 [^graphsub]: Microsoft Graph change notifications
+[^ehubs]: Microsoft Graph, change notifications through Azure Event Hubs
+[^msapi]: Microsoft Graph versus IMAP and SMTP for an Exchange Online mailbox
 [^mimepush]: Mimestream private push
 [^tn2265]: Apple TN2265 - troubleshooting push notifications
 [^deltanse]: Delta Chat iOS - fetching in the notification extension

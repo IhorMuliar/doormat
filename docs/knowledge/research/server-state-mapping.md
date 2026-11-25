@@ -4,7 +4,7 @@ title: Mapping dismiss, keep-for-later and spam onto Gmail, Microsoft and Stalwa
 description: Trash and Junk are purged after about 30 days on Gmail, Outlook.com and Stalwart, so a client's "out of the inbox but searchable forever" action must be an archive; the flag or star is the only keep-for-later marker on all backends, and only Stalwart and Microsoft expose why a message was judged spam.
 tags: [mail, client, gmail, outlook, stalwart, jmap, spam, retention]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-23T11:20:22Z" }
+generated: { by: claude-code/opus-5-5, at: "2026-11-25T07:40:00Z" }
 stale_after: "2027-05-22T00:00:00Z"
 sources:
   - id: gtrash
@@ -31,6 +31,9 @@ sources:
   - id: graphfolder
     resource: https://learn.microsoft.com/en-us/graph/api/resources/mailfolder?view=graph-rest-1.0
     title: Microsoft Graph mailFolder resource
+  - id: graphmbx
+    resource: https://learn.microsoft.com/en-us/graph/api/resources/mailbox-import-export-api-overview?view=graph-rest-beta
+    title: Microsoft Graph mailbox import and export APIs, beta (primary, shared and archive mailboxes)
   - id: graphreport
     resource: https://learn.microsoft.com/en-us/graph/api/message-reportmessage?view=graph-rest-beta
     title: Microsoft Graph message reportMessage
@@ -96,7 +99,8 @@ never expunge.
   brings the thread back to the inbox.[^garchive][^glabels]
 - Microsoft Graph: move to the `archive` well-known folder. This is the
   one-click Archive folder, not the Exchange Online Archive mailbox, which
-  Graph cannot reach.[^graphfolder]
+  Graph's mail API cannot reach; only the beta mailbox import and export API
+  reads archive mailboxes.[^graphfolder][^graphmbx]
 - JMAP on Stalwart: move to the mailbox with role `archive`. Stalwart 0.16
   creates no such mailbox, not even for new accounts, unless its
   `defaultFolders` setting lists one, so a client creates it before the first
@@ -139,6 +143,7 @@ Gmail API, so clients keep it locally.[^mssnooze]
 [^msstorage]: Outlook.com storage limits
 [^exomrm]: Exchange Online default retention policy
 [^graphfolder]: Microsoft Graph mailFolder resource
+[^graphmbx]: Microsoft Graph mailbox import and export APIs, beta
 [^graphreport]: Microsoft Graph message reportMessage
 [^msheaders]: Anti-spam message headers in Microsoft 365
 [^stmaint]: Stalwart maintenance settings
