@@ -494,10 +494,13 @@ final class Bench {
         await pause(200)
 
         // 2. Put away the first row: off the list at once, then on the server.
+        // Shown on the list, the list has the keys (no field took them as
+        // the panel was ordered in).
+        var listHasKeys = listHasTheKeys
         let first = model.selectedID
         let firstSubject = subject(first)
         let put = await self.next("key-") { self.post(keyCode: kVK_Delete, chars: "\u{7F}") }
-        _ = await next("putaway subject=\(firstSubject) gone-at-once=\(first.map { model.row(id: $0) == nil } ?? false) cpu=\(f(put?.value("cpu") ?? -1))ms frame=\(f(put?.value("frame") ?? -1))ms")
+        _ = await next("putaway subject=\(firstSubject) gone-at-once=\(first.map { model.row(id: $0) == nil } ?? false) cpu=\(f(put?.value("cpu") ?? -1))ms frame=\(f(put?.value("frame") ?? -1))ms list-has-keys=\(listHasKeys)")
 
         // 3. New mail with no key press: by the timer, then by syncNow. Each
         // must also be announced (the in-memory centre stands in for the
@@ -520,10 +523,11 @@ final class Bench {
             _ = await next("banner-putaway subject=\(banner.subtitle) gone-at-once=\(gone) panel-shown=\(panel.isShown) app-active=\(NSApp.isActive) withdrawn=\(center.shown[banner.id] == nil)")
             _ = await show()
             await pause(200)
+            listHasKeys = listHasTheKeys
             // The banner's put-away is on the take-back stack like ⌫: Z
             // brings it back first.
             _ = await self.next("key-") { self.post(keyCode: kVK_ANSI_Z, chars: "z") }
-            _ = await next("takeback-banner subject=\(banner.subtitle) back-at-once=\(model.row(id: id) != nil)")
+            _ = await next("takeback-banner subject=\(banner.subtitle) back-at-once=\(model.row(id: id) != nil) list-has-keys=\(listHasKeys)")
         } else {
             _ = await next("banner-putaway failed: no banner for the new mail")
         }
@@ -568,6 +572,13 @@ final class Bench {
         _ = await next("server-back recovered=\(recovered) after=\(f(CACurrentMediaTime() - asked))s caption=\(caption())")
         await hide()
         emit("flow activations=\(activations) app-active-at-end=\(NSApp.isActive && TypingActivation.isFrontmost)")
+    }
+
+    /// The panel is on the list and no text field has its keys: what a
+    /// show on the list must leave (`post` takes the keys from a field, so
+    /// this is read before it).
+    private var listHasTheKeys: Bool {
+        panel.router.view == .list && KeyRouter.focus(in: panel.panel) == .none && !panel.router.search.fieldWanted
     }
 
     /// How often the app became the active one during the flow (the panel

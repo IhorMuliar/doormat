@@ -154,14 +154,7 @@ final class PanelContentView: NSView {
             let wants = router.wantsSearchFocus
             let asked = router.searchFocusRequests != self.searchFocusSeen
             self.searchFocusSeen = router.searchFocusRequests
-            if wants != self.searchFocusWanted || asked {
-                self.searchFocusWanted = wants
-                if wants {
-                    searchBar.focus()
-                } else if searchBar.isEditing {
-                    self.window?.makeFirstResponder(nil)
-                }
-            }
+            if wants != self.searchFocusWanted || asked { self.placeSearchFocus() }
             if view != self.shownView {
                 self.shownView = view
                 // After this pass's observation: the part reads its model.
@@ -174,8 +167,20 @@ final class PanelContentView: NSView {
     /// the search field takes the keys if it should have them.
     func panelShown() {
         router.panelShown()
+        placeSearchFocus()
+    }
+
+    /// The search field has the keys exactly while the model wants it to,
+    /// and otherwise does not: a field left focused while the panel was
+    /// hidden (or by AppKit as the panel was ordered in) would take the
+    /// list's keys.
+    private func placeSearchFocus() {
         searchFocusWanted = router.wantsSearchFocus
-        if searchFocusWanted { searchBar.focus() }
+        if searchFocusWanted {
+            searchBar.focus()
+        } else if searchBar.isEditing {
+            window?.makeFirstResponder(nil)
+        }
     }
 
     /// The panel was ordered out.

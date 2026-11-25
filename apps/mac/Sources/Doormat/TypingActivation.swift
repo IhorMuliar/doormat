@@ -19,9 +19,20 @@ final class TypingActivation {
     private var gate: TypingGate<NSEvent>!
     private var observer: NSObjectProtocol?
     private var timeoutSerial = 0
+    private let app: App
 
-    init(panel: NSWindow) {
+    /// Whether Doormat is the active app, and making it so: the system's,
+    /// except in the window tests, which must never activate the test
+    /// process (nor take the owner's keys).
+    struct App {
+        var isFrontmost: @MainActor () -> Bool
+        var activate: @MainActor () -> Void
+        static let system = App(isFrontmost: { TypingActivation.isFrontmost }, activate: { NSApp.activate() })
+    }
+
+    init(panel: NSWindow, app: App = .system) {
         self.panel = panel
+        self.app = app
         gate = TypingGate(activate: { [weak self] in self?.activate() },
                           replay: { [weak self] events in self?.replay(events) })
         observer = NSWorkspace.shared.notificationCenter.addObserver(
@@ -44,13 +55,13 @@ final class TypingActivation {
     /// `sendEvent` once the activation has landed). `typing`: a key-down no
     /// command took, going to a text field.
     func hold(_ event: NSEvent, typing: Bool) -> Bool {
-        gate.key(event, typing: typing, frontmost: Self.isFrontmost) == .hold
+        gate.key(event, typing: typing, frontmost: app.isFrontmost()) == .hold
     }
 
     /// A click into a text field of the panel, or a file panel about to
     /// open from it.
     func startUsingField() {
-        gate.startUsingField(frontmost: Self.isFrontmost)
+        gate.startUsingField(frontmost: app.isFrontmost())
     }
 
     /// The panel hid.
@@ -59,14 +70,14 @@ final class TypingActivation {
     }
 
     private func activate() {
-        NSApp.activate()
+        app.activate()
         // Never hold the owner's keys for long if the system does not say.
         timeoutSerial += 1
         let serial = timeoutSerial
         DispatchQueue.main.asyncAfter(deadline: .now() + TypingGate<NSEvent>.timeout) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.timeoutSerial == serial else { return }
-                self.gate.activationEnded(landed: Self.isFrontmost)
+                self.gate.activationEnded(landed: self.app.isFrontmost())
             }
         }
     }

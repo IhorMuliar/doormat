@@ -254,10 +254,15 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     }
 
     /// Moves the focus where the model asked, once, when this form is the
-    /// one on screen (tried again when it reaches the window or is shown).
+    /// one on screen (tried again when it reaches the window or is shown),
+    /// and again whenever nobody has the keys while it is: the list moves a
+    /// reply's row view to a new row when the row comes back (a send taken
+    /// back), which takes the focus off its text, and the keys typed next
+    /// would be lost.
     private func applyFocus() {
-        guard let request = model.focusRequest, request.serial != appliedFocus, isActive, !choosingFile,
-              let window, !isHiddenOrHasHiddenAncestor else { return }
+        guard let request = model.focusRequest, isActive, !choosingFile,
+              let window, !isHiddenOrHasHiddenAncestor,
+              request.serial != appliedFocus || window.firstResponder === window else { return }
         appliedFocus = request.serial
         let target: NSView = switch request.field {
         case .to: model.isReply ? textView : toField

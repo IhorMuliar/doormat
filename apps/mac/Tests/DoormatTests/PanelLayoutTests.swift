@@ -70,14 +70,28 @@ final class TestPanel {
     var router: PanelModel { controller.router }
     var content: PanelContentView { controller.panel.contentView as! PanelContentView }
 
+    /// The list's clock (the hold after a sync moved the selection).
+    let clock = TestClock()
+    /// Times the panel asked to make the app active. The app is said to be
+    /// active already, so typing is never held for an activation and the
+    /// test process is never made active.
+    var activations: Int { activationCount.value }
+    private let activationCount = Count()
+
     init(noAccount: Bool = false) {
         _ = NSApplication.shared
         core = FakeMailCore(sample: .desk, now: Date(), syncError: noAccount ? SyncState.noAccount : nil,
                             storeID: "layout-\(UUID().uuidString)")
-        list = CatchUpModel(core: core, worker: worker, toastDuration: .seconds(3600))
+        let clock = self.clock
+        list = CatchUpModel(core: core, worker: worker, toastDuration: .seconds(3600), now: { clock.now })
         let announcer = MailAnnouncer(model: list, center: InMemoryBannerCenter())
-        controller = PanelController(model: list, announcer: announcer, measure: Measure(enabled: false))
+        let count = activationCount
+        controller = PanelController(model: list, announcer: announcer, measure: Measure(enabled: false),
+                                     app: TypingActivation.App(isFrontmost: { true }, activate: { count.value += 1 }))
         controller.panel.appearance = NSAppearance(named: .darkAqua)
+        // As the app wires it: the notification's letter hides the panel
+        // after its action.
+        list.onSingleFinished = { [weak controller] in controller?.hide() }
         list.start()
         settle()
     }
@@ -94,7 +108,7 @@ final class TestPanel {
             worker.drain()
             core.settle()
             worker.drain()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.002))
         }
         content.layoutSubtreeIfNeeded()
     }
@@ -249,4 +263,14 @@ final class TestPanel {
               let data = bitmap.representation(using: .png, properties: [:]) else { return }
         try? data.write(to: URL(fileURLWithPath: dir).appendingPathComponent("panel-\(name).png"))
     }
+}
+
+final class Count { var value = 0 }
+
+/// A clock a test moves by hand.
+final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: TimeInterval = 1000
+    var now: TimeInterval { lock.withLock { value } }
+    func advance(_ seconds: TimeInterval) { lock.withLock { value += seconds } }
 }

@@ -114,7 +114,7 @@ while true; do
     case "$step" in
         synced) echo "$line" | sed 's/ subjects=.*//'
                 echo "   server inbox: $(server inbox | grep -c '^ *[0-9]') rows listed by the CLI" ;;
-        putaway) echo "$line"; want "$line" gone-at-once true; s="$(subject "$line")"; sleep 3
+        putaway) echo "$line"; want "$line" gone-at-once true; want "$line" list-has-keys true; s="$(subject "$line")"; sleep 3
                 check "gone from the server's inbox" "$(on_server inbox "$s")" no ;;
         waiting-new-mail-*) s="Window flow ${step#waiting-new-mail-} $RANDOM"
                 python3 tools/smtp.py "$s" --inbox; echo "$line -> sent \"$s\" (imported into the Inbox)"; printf '%s' "$s" >"$FLOW/go-$n"; continue ;;
@@ -122,7 +122,9 @@ while true; do
         banner-putaway*) echo "$line"; want "$line" gone-at-once true; want "$line" app-active false
                 s="$(sed -n 's/.* subject=\(.*\) gone-at-once=.*/\1/p' <<<"$line")"; sleep 3
                 check "gone from the server's inbox" "$(on_server inbox "$s")" no ;;
-        takeback|takeback-banner) echo "$line"; want "$line" back-at-once true; s="$(subject "$line")"; sleep 3
+        takeback|takeback-banner) echo "$line"; want "$line" back-at-once true
+                if [[ "$line" == *list-has-keys=* ]]; then want "$line" list-has-keys true; fi
+                s="$(subject "$line")"; sleep 3
                 check "back in the server's inbox" "$(on_server inbox "$s")" yes ;;
         rescue) echo "$line"; want "$line" on-mat true; s="$(subject "$line")"; sleep 3
                 check "in the server's inbox" "$(on_server inbox "$s")" yes ;;

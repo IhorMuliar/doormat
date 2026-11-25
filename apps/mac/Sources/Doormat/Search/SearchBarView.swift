@@ -114,8 +114,18 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
 }
 
 /// The search field: tells when it takes the keys.
+///
+/// It is not a key view. When a window is ordered in with no first
+/// responder of its own (the panel's state on the list), AppKit makes the
+/// first key view in it the first responder; this field was that, so every
+/// show on the list put the caret in it, told the model the owner had
+/// focused it, and the list's keys (⌫, Enter, R, P) were typed into it. It
+/// takes the keys only when the model asks (`focus()`) or the owner clicks
+/// into it; Tab is the board's key, not the key-view loop's.
 final class SearchField: NSTextField {
     var onFocus: (() -> Void)?
+
+    override var canBecomeKeyView: Bool { false }
 
     override func becomeFirstResponder() -> Bool {
         let took = super.becomeFirstResponder()

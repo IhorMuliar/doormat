@@ -4,7 +4,7 @@ title: The panel makes Doormat the active app only when the owner starts typing 
 description: A non-activating panel that is key while its app is not frontmost has no text input context, so input methods, dead keys and the accent menu fail in its fields; Doormat therefore activates itself (NSApp.activate) only when the owner starts typing into a field, clicks into one, or opens a file panel, never because a field took the focus; the key that starts it and every key after it wait (up to 0.3 s) until the activation lands and are then replayed in order, every key goes to the field while an input method composes, the active state goes back when the panel hides rather than when a field loses focus, and the panel stays up when the key window becomes its own sheet, file panel or Quick Look.
 tags: [mac, nspanel, text-input, input-methods, activation, focus, keys, decision]
 status: stable
-generated: { by: claude-code/opus-5-5, at: "2026-11-24T17:40:00+02:00" }
+generated: { by: claude-code/opus-5.5, at: "2026-11-25T14:15:00+02:00" }
 sources:
   - id: ghostty
     resource: https://github.com/ghostty-org/ghostty/discussions/14213
@@ -75,7 +75,10 @@ and are replayed in order; that replayed keys are delivered and not held
 again, and a timed-out activation is not retried; and that only a window
 that is not the panel's own hides it.[^tests] The end-to-end flow acts
 through the panel's router and never types into a field, and checks that
-the app was never made active: 0 activations.[^flow]
+the app was never made active: 0 activations.[^flow] The panel's focus
+tests type into the real search field and composer through the window's
+`sendEvent` with the app said to be active already, so they never hold a
+key or ask for an activation.[^window]
 
 ## What this gives up
 

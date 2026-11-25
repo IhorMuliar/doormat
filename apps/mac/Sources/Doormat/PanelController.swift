@@ -44,14 +44,16 @@ final class PanelController: NSObject, NSWindowDelegate {
     /// Makes the app active when the owner starts typing in a field.
     private let typing: TypingActivation
 
-    init(model: CatchUpModel, announcer: MailAnnouncer, measure: Measure) {
+    /// `app`: whether Doormat is active and making it so, for typing in the
+    /// panel's fields (the window tests pass a stand-in).
+    init(model: CatchUpModel, announcer: MailAnnouncer, measure: Measure, app: TypingActivation.App = .system) {
         self.model = model
         self.announcer = announcer
         self.measure = measure
         router = PanelModel(list: model)
         panel = DoormatPanel(size: Self.size)
         host = PanelContentView(router: router, announcer: announcer)
-        typing = TypingActivation(panel: panel)
+        typing = TypingActivation(panel: panel, app: app)
         super.init()
         assert(KeyRouter.codesMatchCarbon, "KeyPress.Code must hold Carbon's virtual key codes")
         host.frame = NSRect(origin: .zero, size: Self.size)
@@ -112,7 +114,7 @@ final class PanelController: NSObject, NSWindowDelegate {
         if NSApp.isHidden { NSApp.unhideWithoutActivation() }
         position()
         if takesKeyFocus { panel.makeKeyAndOrderFront(nil) } else { panel.orderFrontRegardless() }
-        host.panelShown()
+        panelOrderedIn()
         Measure.signposter.endInterval("show", interval)
         onShow?()
         guard measure.enabled else { return }
@@ -123,6 +125,14 @@ final class PanelController: NSObject, NSWindowDelegate {
             self?.pendingShow?.frame = sample
             self?.finishShowSample()
         }
+    }
+
+    /// The panel has just been ordered in: the part on screen is told, and
+    /// the keys go where the model says (AppKit, ordering in a window with
+    /// no first responder, has just picked one of its own). The window
+    /// tests call this after AppKit's ordering-in step, offscreen.
+    func panelOrderedIn() {
+        host.panelShown()
     }
 
     /// A show being measured: the frame sample and the moment the window
