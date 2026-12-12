@@ -15,10 +15,11 @@ final class WriteView: NSView {
         form.translatesAutoresizingMaskIntoConstraints = false
         addSubview(form)
         NSLayoutConstraint.activate([
-            form.topAnchor.constraint(equalTo: topAnchor),
-            form.bottomAnchor.constraint(equalTo: bottomAnchor),
-            form.leadingAnchor.constraint(equalTo: leadingAnchor),
-            form.trailingAnchor.constraint(equalTo: trailingAnchor),
+            // The well sits 6 in from the panel, as the rows' selection does.
+            form.topAnchor.constraint(equalTo: topAnchor, constant: Theme.Space.xxs),
+            form.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Theme.rowInset),
+            form.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.rowInset),
+            form.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Theme.rowInset),
         ])
     }
 
@@ -49,8 +50,9 @@ final class ReplyComposerView: NSView {
 
     required init?(coder: NSCoder) { fatalError("ReplyComposerView is built in code") }
 
-    /// Under the letter's text: the letter's left margin.
-    private static let margin = (left: CGFloat(18), right: CGFloat(8), bottom: CGFloat(8))
+    /// Under the letter's text: the letter's text edge (the 16-point edge,
+    /// its 2-point rule and 14), out to the panel's 16-point edge.
+    private static let margin = (left: Theme.edge + Theme.Size.letterRule + 14, right: Theme.edge, bottom: Theme.Space.m)
 
     /// The row's height in the table for a width.
     func height(forWidth width: CGFloat) -> CGFloat {

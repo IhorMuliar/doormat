@@ -160,14 +160,30 @@ design:
 
 Still under test: the owner has not judged any of it on screen.
 
-## Visual design (not done yet)
+## Visual design (look chosen; motion and icon not done yet)
 
-Only the interaction model has been designed. The prototype is a wireframe
-on purpose: its fonts, colours and spacing are placeholders, not the look.
-The visual design (type, spacing, colour, motion, the app icon) is a
-separate pass, done on the real Mac window with real mail once the list
-works, and before the client becomes the daily driver. The requirement for
-it is "clean".
+The requirement is "clean". The interaction prototype
+(`prototypes/ux-doormat.html`) stays the behaviour spec; its fonts, colours
+and spacing were placeholders.
+
+The owner chose the "Spotlight" look out of three
+(`prototypes/visual-directions.html`). It is drawn out in full in
+`prototypes/visual-spotlight.html` and built into the Mac app:
+
+- The panel is one translucent system material, and the search line is the
+  largest thing on it.
+- Rows sit straight on the material, and the selection is the system's
+  filled accent.
+- It uses system fonts and colours only, follows light and dark, and keeps
+  every line of text on one 16-point edge.
+
+Every value lives in one theme file, `apps/mac/Sources/Doormat/Theme.swift`.
+The values and their reasons are in
+`docs/knowledge/decisions/visual-design.md`.
+
+Still to do: motion (rows leaving, a letter opening and closing, the panel
+appearing, toasts; short and quiet, and nothing moves under Reduce Motion), the app
+icon and the menu-bar item.
 
 ## Design questions (answered by testing prototypes)
 

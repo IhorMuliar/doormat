@@ -88,7 +88,9 @@ final class TestPanel {
         let count = activationCount
         controller = PanelController(model: list, announcer: announcer, measure: Measure(enabled: false),
                                      app: TypingActivation.App(isFrontmost: { true }, activate: { count.value += 1 }))
-        controller.panel.appearance = NSAppearance(named: .darkAqua)
+        // Dark, or light with DOORMAT_LAYOUT_APPEARANCE=light (to look at both).
+        let light = ProcessInfo.processInfo.environment["DOORMAT_LAYOUT_APPEARANCE"] == "light"
+        controller.panel.appearance = NSAppearance(named: light ? .aqua : .darkAqua)
         // As the app wires it: the notification's letter hides the panel
         // after its action.
         list.onSingleFinished = { [weak controller] in controller?.hide() }
@@ -171,8 +173,9 @@ final class TestPanel {
         let parts = view.layoutParts
         func frame(_ v: NSView) -> NSRect { view.convert(v.alignmentRect(forFrame: v.frame), from: v.superview) }
 
-        // The bars: the search field on top (when shown), the caption, the
-        // rule, and the action bar at the very bottom.
+        // The bars: the search field on top with the rule under it (both
+        // only when shown), the caption, and the action bar at the very
+        // bottom.
         let search = frame(parts.searchBar), caption = frame(parts.caption), rule = frame(parts.rule)
         let actions = frame(parts.actions), body = frame(parts.body)
         let showsSearch = router.showsSearchField
@@ -181,11 +184,13 @@ final class TestPanel {
         if showsSearch {
             #expect(search.maxY == top, "\(part): the search field at the top")
             #expect(search.height == SearchBarView.height)
-            top = search.minY
+            #expect(rule.maxY == search.minY && rule.height == 1, "\(part): the rule under the search field")
+            top = rule.minY
+        } else {
+            #expect(parts.rule.isHidden, "\(part): no rule without the search field")
         }
         #expect(caption.maxY == top, "\(part): the caption under the search field")
         #expect(caption.height == CaptionView.height)
-        #expect(rule.maxY == caption.minY && rule.height == 1, "\(part): the rule under the caption")
         var bottom: CGFloat = 0
         if !parts.actions.isHidden {
             #expect(actions.minY == 0, "\(part): the action bar at the panel's bottom, not at \(actions.minY)")
@@ -194,9 +199,9 @@ final class TestPanel {
             bottom = actions.maxY
         }
         // The body: everything between.
-        #expect(body.maxY == rule.minY, "\(part): the body under the rule")
+        #expect(body.maxY == caption.minY, "\(part): the body under the caption")
         #expect(body.minY == bottom, "\(part): the body down to the action bar")
-        #expect(body.height == top - CaptionView.height - 1 - bottom, "\(part): the body \(body.height) high")
+        #expect(body.height == top - CaptionView.height - bottom, "\(part): the body \(body.height) high")
         #expect(body.height > 300, "\(part): the body \(body.height) high")
         #expect(body.width == size.width)
 

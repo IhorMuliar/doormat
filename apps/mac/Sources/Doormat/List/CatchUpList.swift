@@ -59,25 +59,20 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         let column = NSTableColumn(identifier: .init("main"))
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
-        table.headerView = nil
-        table.style = .inset
-        table.selectionHighlightStyle = .regular
-        table.allowsEmptySelection = true
-        table.intercellSpacing = NSSize(width: 0, height: 0)
-        table.backgroundColor = .clear
-        table.usesAutomaticRowHeights = false
-        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        table.focusRingType = .none
-        table.refusesFirstResponder = true
+        Theme.configure(table, scrollView)
         table.dataSource = self
         table.delegate = self
         table.onClickRow = { [weak self] index in self?.clicked(index) }
-        scrollView.documentView = table
-        scrollView.drawsBackground = false
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
-        scrollView.automaticallyAdjustsContentInsets = false
-        scrollView.contentInsets = NSEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
+    }
+
+    /// Whether the selection is drawn in the accent: not while a reply is
+    /// written under the selected row (the keys are in the composer).
+    private var focused = true {
+        didSet {
+            guard oldValue != focused else { return }
+            letterCell.quiet = !focused
+            table.enumerateAvailableRowViews { view, _ in (view as? PanelRowView)?.focused = focused }
+        }
     }
 
     /// Brings the table to the model's state with the smallest change.
@@ -95,6 +90,7 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         }
         let old = items
         items = next
+        focused = composerFor == nil
         if old.map(\.key) == next.map(\.key) {
             let changed = IndexSet(next.indices.filter { old[$0] != next[$0] })
             if !changed.isEmpty {
@@ -180,20 +176,22 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     /// Selection belongs to the model; the table only shows it.
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
 
-    /// The letter row is not drawn as selected or hovered.
+    /// The letter and composer rows are never drawn as selected.
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         switch items[row] {
         case .letter, .composer: return PlainRowView()
-        default: return nil
+        default:
+            let view = PanelRowView()
+            view.focused = focused
+            return view
         }
     }
 
-    /// The width a cell gets: the column's (the inset style's margins are
-    /// outside it: a 520-point table has a 488-point column and cells).
-    /// Measured at any other width, an opened letter's text was laid out
-    /// twice, once for the row's height and again for the cell.
+    /// The width a cell gets: the column's (the panel's, with the plain
+    /// style). Measured at any other width, an opened letter's text was laid
+    /// out twice, once for the row's height and again for the cell.
     private var contentWidth: CGFloat {
-        max(100, table.tableColumns.first?.width ?? 488)
+        max(100, table.tableColumns.first?.width ?? PanelController.size.width)
     }
 }
 
@@ -210,10 +208,4 @@ final class ClickTable: NSTableView {
 
     /// No drag-to-select or rubber band.
     override func mouseDragged(with event: NSEvent) {}
-}
-
-/// A row view that never draws a selection or emphasis, for the letter.
-final class PlainRowView: NSTableRowView {
-    override func drawSelection(in dirtyRect: NSRect) {}
-    override var isEmphasized: Bool { get { false } set {} }
 }

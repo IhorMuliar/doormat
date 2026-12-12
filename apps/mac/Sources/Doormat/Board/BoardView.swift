@@ -43,26 +43,12 @@ final class BoardView: NSView, NSTableViewDataSource, NSTableViewDelegate {
         let column = NSTableColumn(identifier: .init("main"))
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
-        table.headerView = nil
-        table.style = .inset
-        table.selectionHighlightStyle = .regular
-        table.allowsEmptySelection = true
-        table.intercellSpacing = NSSize(width: 0, height: 0)
-        table.backgroundColor = .clear
-        table.usesAutomaticRowHeights = false
-        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        table.focusRingType = .none
-        table.refusesFirstResponder = true
+        Theme.configure(table, scrollView)
         table.dataSource = self
         table.delegate = self
         table.onClickRow = { [weak self] index in self?.clicked(index) }
-        scrollView.documentView = table
-        scrollView.drawsBackground = false
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
-        scrollView.automaticallyAdjustsContentInsets = false
-        scrollView.contentInsets = NSEdgeInsets(top: 4, left: 0, bottom: 4, right: 0)
-        empty.textColor = .secondaryLabelColor
+        empty.font = Theme.Font.body
+        empty.textColor = Theme.Color.secondary
         empty.alignment = .center
         empty.isHidden = true
         for view in [scrollView, empty] as [NSView] {
@@ -177,6 +163,6 @@ final class BoardView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     /// Headings are not drawn as selected or hovered.
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         if case .heading = items[row] { return PlainRowView() }
-        return nil
+        return PanelRowView()
     }
 }

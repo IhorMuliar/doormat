@@ -7,7 +7,8 @@ import SwiftUI
 ///
 /// ```
 /// search field  AppKit    SearchBarView, over the list, the board and the
-///                         results (not over a single letter or new mail)
+///                         results (not over a single letter or new mail),
+///                         a hairline under it
 /// caption       AppKit    CaptionView: "On the mat · 3", "The board",
 ///                         "New mail", sync problem, notifications off, esc
 ///                         hint
@@ -74,7 +75,17 @@ final class PanelContentView: NSView {
 
         let body = self.body
         for view in [list.scrollView, board, find] as [NSView] { fill(view) }
-        let stack = NSStackView(views: [searchBar, caption, rule, body, actions])
+        // The material first, under everything (see `Theme.material`).
+        let background = Theme.backgroundView()
+        background.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(background)
+        NSLayoutConstraint.activate([
+            background.topAnchor.constraint(equalTo: topAnchor),
+            background.bottomAnchor.constraint(equalTo: bottomAnchor),
+            background.leadingAnchor.constraint(equalTo: leadingAnchor),
+            background.trailingAnchor.constraint(equalTo: trailingAnchor),
+        ])
+        let stack = NSStackView(views: [searchBar, rule, caption, body, actions])
         stack.orientation = .vertical
         stack.alignment = .leading
         // Edge to edge, the body taking what the bars leave. With the
@@ -87,7 +98,7 @@ final class PanelContentView: NSView {
         stack.detachesHiddenViews = true
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
-        for view in [searchBar, caption, rule, body, actions] as [NSView] {
+        for view in [searchBar, rule, caption, body, actions] as [NSView] {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         body.setContentHuggingPriority(.defaultLow, for: .vertical)
@@ -97,7 +108,7 @@ final class PanelContentView: NSView {
             stack.bottomAnchor.constraint(equalTo: bottomAnchor),
             stack.leadingAnchor.constraint(equalTo: leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: trailingAnchor),
-            caption.heightAnchor.constraint(equalToConstant: 32),
+            caption.heightAnchor.constraint(equalToConstant: CaptionView.height),
         ])
 
         actions.perform = { [weak router] command in router?.handle(command) }
@@ -147,6 +158,7 @@ final class PanelContentView: NSView {
             if let write = self.write, write.isHidden == (view == .write) { write.isHidden = view != .write }
             let showSearch = router.showsSearchField
             if searchBar.isHidden == showSearch { searchBar.isHidden = !showSearch }
+            if rule.isHidden == showSearch { rule.isHidden = !showSearch }
             searchBar.show(query: router.search.query, files: router.search.files)
             // The search field has the keys exactly while the model wants
             // it to: taken on the board, the results and `/`, given up when

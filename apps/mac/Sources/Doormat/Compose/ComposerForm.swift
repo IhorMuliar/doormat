@@ -23,13 +23,13 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     var heightChanged: (() -> Void)?
 
     private let fromLabel = ComposerForm.caption("From")
-    private let fromButton = NSButton(title: "", target: nil, action: nil)
+    private let fromButton = PanelButton(title: "", style: .filled, target: nil, action: nil)
     private let arrivalNote = ComposerForm.note("the address it was sent to")
-    private var choiceButtons: [NSButton] = []
+    private var choiceButtons: [PanelButton] = []
     private let aliasField = ComposeTextField()
     private let domainLabel = ComposerForm.note("")
     private let domainPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let useButton = NSButton(title: "Use", target: nil, action: nil)
+    private let useButton = PanelButton(title: "Use", style: .filled, target: nil, action: nil)
     private let toLabel = ComposerForm.caption("To")
     private let toField = ComposeTextField()
     private let toFixed = ComposerForm.note("")
@@ -37,11 +37,13 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     private let subjectField = ComposeTextField()
     private let subjectFixed = ComposerForm.note("")
     private let textScroll = NSScrollView()
+    /// The text's well, drawn under its scroll view.
+    private let textWell = WellView()
     private let textView = ComposeTextView.make(frame: NSRect(x: 0, y: 0, width: 400, height: 110))
-    private var fileChips: [NSTextField] = []
-    private let sendButton = NSButton(title: "Send ⌘Enter", target: nil, action: nil)
-    private let attachButton = NSButton(title: "Attach a file", target: nil, action: nil)
-    private let cancelButton = NSButton(title: "Cancel Esc", target: nil, action: nil)
+    private var fileChips: [PanelButton] = []
+    private let sendButton = PanelButton(title: "Send", key: "⌘Enter", style: .filledProminent, target: nil, action: nil)
+    private let attachButton = PanelButton(title: "Attach a file", style: .filled, target: nil, action: nil)
+    private let cancelButton = PanelButton(title: "Cancel", key: "Esc", style: .filled, target: nil, action: nil)
 
     private var observer: ModelObserver?
     private var filledFor = -1
@@ -59,43 +61,41 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     private var widths: [ObjectIdentifier: CGFloat] = [:]
     private var fromWidths: [String: CGFloat] = [:]
 
-    private static let pad: CGFloat = 12, labelWidth: CGFloat = 66, rowHeight: CGFloat = 22, gap: CGFloat = 8
-    private static let rowTextHeight: CGFloat = 110, minTextHeight: CGFloat = 96, buttonsHeight: CGFloat = 24
+    private static let pad = Theme.Space.xl, labelWidth: CGFloat = 62, rowHeight = Theme.Size.control, gap = Theme.Space.m
+    private static let rowTextHeight: CGFloat = 104, minTextHeight: CGFloat = 96, buttonsHeight = Theme.Size.control
 
     init(router: PanelModel, mode: Mode) {
         self.router = router
         self.mode = mode
         super.init(frame: .zero)
-        for button in [fromButton, useButton, sendButton, attachButton, cancelButton] {
-            button.bezelStyle = .push
-            button.controlSize = .small
-            button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-            button.target = self
-        }
+        for button in [fromButton, useButton, sendButton, attachButton, cancelButton] { button.target = self }
         fromButton.action = #selector(toggleFrom)
         useButton.action = #selector(useAlias)
         sendButton.action = #selector(send)
         attachButton.action = #selector(attach)
         cancelButton.action = #selector(cancel)
-        sendButton.font = .boldSystemFont(ofSize: NSFont.smallSystemFontSize)
         domainPopup.controlSize = .small
-        domainPopup.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-        domainLabel.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        domainPopup.font = Theme.Font.chip
+        domainLabel.font = Theme.Font.chip
 
         aliasField.placeholderString = "any-name"
         aliasField.setAccessibilityLabel("New address on your domain")
-        aliasField.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        aliasField.font = Theme.Font.field
         toField.setAccessibilityLabel("To")
         subjectField.setAccessibilityLabel("Subject")
         for field in [aliasField, toField, subjectField] {
             field.delegate = self
             field.bezelStyle = .roundedBezel
-            field.focusRingType = .none
+            field.font = Theme.Font.field
+            field.focusRingType = .exterior
             field.lineBreakMode = .byTruncatingHead
             field.cell?.isScrollable = true
             field.cell?.wraps = false
         }
-        for label in [toFixed, subjectFixed] { label.textColor = .labelColor }
+        for label in [toFixed, subjectFixed] {
+            label.font = Theme.Font.field
+            label.textColor = Theme.Color.text
+        }
         // Tab from field to field (hidden ones are skipped); in the text,
         // Tab is a tab.
         aliasField.nextKeyView = toField
@@ -107,15 +107,15 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         textScroll.documentView = textView
         textScroll.hasVerticalScroller = true
         textScroll.autohidesScrollers = true
-        textScroll.borderType = .lineBorder
+        textScroll.borderType = .noBorder
         textScroll.drawsBackground = false
 
-        for view in [fromLabel, fromButton, arrivalNote, aliasField, domainLabel, domainPopup, useButton, toLabel, toField,
+        for view in [textWell, fromLabel, fromButton, arrivalNote, aliasField, domainLabel, domainPopup, useButton, toLabel, toField,
                      toFixed, subjectLabel, subjectField, subjectFixed, textScroll, sendButton, attachButton,
                      cancelButton] as [NSView] {
             addSubview(view)
         }
-        if mode == .row { wantsLayer = true }
+        wantsLayer = true
         observer = ModelObserver { [weak self] in self?.update() }
     }
 
@@ -123,14 +123,16 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
     override var isFlipped: Bool { true }
 
-    /// In place, the composer is a box under the letter (the prototype's
-    /// `.comp`); on the sheet it has no border.
-    override var wantsUpdateLayer: Bool { mode == .row }
+    /// The composer is a well on the material (the prototype's `.comp`):
+    /// a fill with the rows' 10-point corners, under the letter in place or
+    /// filling the panel for new mail.
+    override var wantsUpdateLayer: Bool { true }
 
     override func updateLayer() {
-        layer?.borderColor = NSColor.separatorColor.cgColor
-        layer?.borderWidth = 1
-        layer?.cornerRadius = 8
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = Theme.Color.fill.cgColor
+        }
+        layer?.cornerRadius = Theme.Radius.row
     }
 
     /// This form is the one on screen for the draft.
@@ -159,7 +161,8 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         let from = (model.fromTitle, model.needsFrom)
         if shownFrom.map({ $0 != from }) ?? true {
             shownFrom = from
-            fromButton.attributedTitle = Self.fromTitle(from.0, warning: from.1)
+            fromButton.style = from.1 ? .warning : .filled
+            fromButton.set(title: from.0)
             // The From title goes from the provisional one to the address
             // and back on every reply: its widths are kept by title.
             widths[ObjectIdentifier(fromButton)] = fromWidths["\(from.0)\u{1}\(from.1)"]
@@ -183,10 +186,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         if active, picking, choices != shownChoices {
             shownChoices = choices
             while choiceButtons.count < choices.count {
-                let b = NSButton(title: "", target: self, action: #selector(choose(_:)))
-                b.bezelStyle = .push
-                b.controlSize = .small
-                b.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+                let b = PanelButton(title: "", style: .chip, target: self, action: #selector(choose(_:)))
                 addSubview(b)
                 choiceButtons.append(b)
             }
@@ -198,7 +198,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
                 choiceButtons.removeLast(choiceButtons.count - choices.count)
             }
             for (b, address) in zip(choiceButtons, choices) where b.title != address {
-                b.title = address
+                b.set(title: address)
                 forgetWidth(b)
             }
         }
@@ -223,15 +223,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
                 $0.removeFromSuperview()
             }
             fileChips = files.map { url in
-                let chip = NSTextField(labelWithString: url.lastPathComponent)
-                chip.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-                chip.textColor = .secondaryLabelColor
-                chip.lineBreakMode = .byTruncatingMiddle
-                chip.wantsLayer = true
-                chip.layer?.borderWidth = 1
-                chip.layer?.borderColor = NSColor.separatorColor.cgColor
-                chip.layer?.cornerRadius = 5
-                chip.alignment = .center
+                let chip = PanelButton(title: url.lastPathComponent, style: .chip, target: nil, action: nil)
                 addSubview(chip)
                 return chip
             }
@@ -333,10 +325,10 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
         // From
         frames.append((fromLabel, NSRect(x: left, y: y + 4, width: Self.labelWidth - 6, height: 14)))
-        let fromW = min(fieldW, naturalWidth(fromButton) + 8)
+        let fromW = min(fieldW, naturalWidth(fromButton))
         frames.append((fromButton, NSRect(x: fieldX, y: y, width: fromW, height: rowH)))
         if !arrivalNote.isHidden {
-            let x = fieldX + fromW + 8
+            let x = fieldX + fromW + Theme.Space.l - 2
             frames.append((arrivalNote, NSRect(x: x, y: y + 4, width: max(0, right - x), height: 14)))
         }
         y += rowH + gap
@@ -346,7 +338,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             var x = fieldX
             var any = false
             for b in choiceButtons {
-                let w = min(fieldW, naturalWidth(b) + 8)
+                let w = min(fieldW, naturalWidth(b))
                 if x > fieldX, x + w > right {
                     x = fieldX
                     y += rowH + 6
@@ -360,7 +352,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
                 let domain: NSView = domainPopup.isHidden ? domainLabel : domainPopup
                 let domainW = domainPopup.isHidden
                     ? naturalWidth(domainLabel) + 4 : naturalWidth(domainPopup)
-                let useW = naturalWidth(useButton) + 8
+                let useW = naturalWidth(useButton)
                 let aliasW = max(60, min(160, fieldW - domainW - useW - 12))
                 frames.append((aliasField, NSRect(x: fieldX, y: y, width: aliasW, height: rowH)))
                 let dy: CGFloat = domainPopup.isHidden ? 4 : 0
@@ -396,10 +388,10 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
         // What comes under the text, measured first so the sheet's text can
         // take the rest.
-        var chipRows: [[(NSTextField, CGFloat)]] = []
+        var chipRows: [[(PanelButton, CGFloat)]] = []
         var x = left
         for chip in fileChips {
-            let w = min(right - left, naturalWidth(chip) + 14)
+            let w = min(right - left, naturalWidth(chip))
             if chipRows.isEmpty || (x > left && x + w > right) {
                 chipRows.append([])
                 x = left
@@ -411,13 +403,14 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         let below = gap + chipsHeight + Self.buttonsHeight + pad
 
         let textH: CGFloat = if let height { max(Self.minTextHeight, height - y - below) } else { Self.rowTextHeight }
-        frames.append((textScroll, NSRect(x: left, y: y, width: right - left, height: textH)))
+        frames.append((textWell, NSRect(x: left, y: y, width: right - left, height: textH)))
+        frames.append((textScroll, NSRect(x: left + 1, y: y + 1, width: right - left - 2, height: textH - 2)))
         y += textH + gap
 
         for row in chipRows {
             var cx = left
             for (chip, w) in row {
-                frames.append((chip, NSRect(x: cx, y: y, width: w, height: 20)))
+                frames.append((chip, NSRect(x: cx, y: y, width: w, height: Theme.Size.control - 2)))
                 cx += w + 6
             }
             y += 26
@@ -426,9 +419,9 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
         var bx = left
         for b in [sendButton, attachButton, cancelButton] {
-            let w = naturalWidth(b) + 8
+            let w = naturalWidth(b)
             frames.append((b, NSRect(x: bx, y: y, width: w, height: Self.buttonsHeight)))
-            bx += w + 8
+            bx += w + Theme.Space.xs
         }
         y += Self.buttonsHeight + pad
 
@@ -507,28 +500,18 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     // MARK: Parts
 
     private static func caption(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text.uppercased())
-        label.font = .systemFont(ofSize: 10.5, weight: .semibold)
-        label.textColor = .secondaryLabelColor
+        let label = NSTextField(labelWithString: text)
+        label.font = Theme.Font.metaMedium
+        label.textColor = Theme.Color.secondary
         return label
     }
 
     private static func note(_ text: String) -> NSTextField {
         let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        label.textColor = .secondaryLabelColor
+        label.font = Theme.Font.meta
+        label.textColor = Theme.Color.secondary
         label.lineBreakMode = .byTruncatingTail
         return label
-    }
-
-    /// The From button's title: the address in the monospaced face, or
-    /// "Choose who this is from" in the warning colour.
-    private static func fromTitle(_ title: String, warning: Bool) -> NSAttributedString {
-        let font: NSFont = warning ? .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
-            : .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-        return NSAttributedString(string: title, attributes: [
-            .font: font, .foregroundColor: warning ? NSColor.systemOrange : NSColor.labelColor,
-        ])
     }
 }
 
@@ -538,6 +521,27 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 /// `TypingActivation`'s (the owner's first key press or click activates the
 /// app; taking the focus does not).
 final class ComposeTextField: NSTextField {}
+
+/// The composer's text well: a hairline-edged fill under the text.
+final class WellView: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { fatalError("WellView is built in code") }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = Theme.Color.well.cgColor
+            layer?.borderColor = Theme.Color.separator.cgColor
+        }
+        layer?.borderWidth = 0.5
+        layer?.cornerRadius = Theme.Radius.control
+    }
+}
 
 /// The plain text of a draft: no rich text, no smart quotes or dashes, a
 /// placeholder while empty.
@@ -581,9 +585,9 @@ final class ComposeTextView: NSTextView {
         isEditable = true
         isSelectable = true
         drawsBackground = false
-        font = .systemFont(ofSize: NSFont.systemFontSize)
-        textColor = .labelColor
-        textContainerInset = NSSize(width: 4, height: 6)
+        font = Theme.Font.body
+        textColor = Theme.Color.text
+        textContainerInset = NSSize(width: Theme.Space.s, height: Theme.Space.s)
         isVerticallyResizable = true
         isHorizontallyResizable = false
         autoresizingMask = [.width]
@@ -594,7 +598,7 @@ final class ComposeTextView: NSTextView {
         isAutomaticLinkDetectionEnabled = false
         isAutomaticDataDetectionEnabled = false
         let placeholder = NSAttributedString(string: "Plain text", attributes: [
-            .foregroundColor: NSColor.placeholderTextColor, .font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
+            .foregroundColor: Theme.Color.faint, .font: Theme.Font.body,
         ])
         // NSTextView draws this while empty; the property is not public, so
         // only where it is there.

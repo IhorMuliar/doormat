@@ -24,7 +24,9 @@ final class CaptionView: NSView {
         var titleText: String { title ?? (count > 0 ? "On the mat · \(count)" : "Nothing on the mat") }
     }
 
-    static let height: CGFloat = 32
+    static let height = Theme.Size.caption
+    /// The caption's line, centred in its height.
+    private static let midY = Theme.Size.caption / 2
 
     private let title = CaptionView.label(weight: .semibold)
     private let problemIcon = CaptionView.symbol("exclamationmark.triangle")
@@ -32,17 +34,17 @@ final class CaptionView: NSView {
     private let silentIcon = CaptionView.symbol("bell.slash")
     private let silent = CaptionView.label()
     private let settings = NSButton(title: "Settings…", target: nil, action: nil)
-    private let escape = CaptionView.label()
+    private let escape = KeyHintView()
     private var shown: Content?
 
-    private static let padX: CGFloat = 14, spacing: CGFloat = 10, iconGap: CGFloat = 4
+    private static let padX = Theme.edge, spacing = Theme.Space.l, iconGap = Theme.Space.xs
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         silent.stringValue = "New mail is silent"
         settings.isBordered = false
         settings.attributedTitle = NSAttributedString(string: "Settings…", attributes: [
-            .font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.secondaryLabelColor,
+            .font: Theme.Font.meta, .foregroundColor: Theme.Color.secondary,
         ])
         settings.toolTip = "Open System Settings › Notifications › Doormat"
         settings.target = self
@@ -73,19 +75,13 @@ final class CaptionView: NSView {
         silent.toolTip = content.silent
         silentIcon.toolTip = content.silent
         for view in [silent, silentIcon, settings] as [NSView] where view.isHidden == isSilent { view.isHidden = !isSilent }
-        let hint = NSMutableAttributedString(string: "Esc", attributes: [
-            .font: NSFont.systemFont(ofSize: 10, weight: .medium), .foregroundColor: NSColor.secondaryLabelColor,
-        ])
-        hint.append(NSAttributedString(string: " \(content.escape)", attributes: [
-            .font: NSFont.systemFont(ofSize: 10), .foregroundColor: NSColor.secondaryLabelColor,
-        ]))
-        escape.attributedStringValue = hint
+        escape.show(key: "Esc", text: content.escape)
         needsLayout = true
     }
 
     override func layout() {
         super.layout()
-        let midY = bounds.height / 2
+        let midY = Self.midY
         // Frames from the cells' sizes: a control's intrinsic size is its
         // alignment rectangle, a few points narrower than the frame its
         // text needs.
@@ -103,8 +99,8 @@ final class CaptionView: NSView {
         // draws its text 2 points inside its frame, so the outer ones reach
         // 2 points into the padding to put the text where SwiftUI's was.
         var right = bounds.width - Self.padX + 2
-        let esc = size(escape)
-        right -= esc.width
+        let esc = escape.intrinsicContentSize
+        right -= esc.width + 2
         place(escape, x: right, width: esc.width, height: esc.height)
         if !silent.isHidden {
             for view in [settings, silent] as [NSView] {
@@ -134,8 +130,8 @@ final class CaptionView: NSView {
 
     private static func label(weight: NSFont.Weight = .regular) -> NSTextField {
         let label = NSTextField(labelWithString: "")
-        label.font = .systemFont(ofSize: 10, weight: weight)
-        label.textColor = .secondaryLabelColor
+        label.font = .systemFont(ofSize: Theme.Font.meta.pointSize, weight: weight)
+        label.textColor = Theme.Color.secondary
         label.lineBreakMode = .byTruncatingTail
         return label
     }
@@ -144,7 +140,7 @@ final class CaptionView: NSView {
         let view = NSImageView()
         view.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 11, weight: .regular, scale: .medium))
-        view.contentTintColor = .secondaryLabelColor
+        view.contentTintColor = Theme.Color.secondary
         view.isHidden = true
         return view
     }
@@ -167,5 +163,36 @@ final class CaptionView: NSView {
         case .refused: "macOS refused notifications: new mail is silent"
         default: "Notifications are off: new mail is silent"
         }
+    }
+}
+
+/// A key hint and what it does ("Esc hide"): the key in its cap, then the
+/// words, drawn in one pass.
+final class KeyHintView: NSView {
+    private var key = ""
+    private var text = ""
+    private var size = NSSize.zero
+
+    func show(key: String, text: String) {
+        guard key != self.key || text != self.text else { return }
+        self.key = key
+        self.text = text
+        let cap = KeyCap.size(key, font: Theme.Font.captionKey)
+        let words = (" \(text)" as NSString).size(withAttributes: [.font: Theme.Font.meta])
+        size = NSSize(width: cap.width + ceil(words.width), height: cap.height)
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
+
+    override var intrinsicContentSize: NSSize { size }
+
+    override func draw(_ dirtyRect: NSRect) {
+        KeyCap.draw(key, x: 0, midY: bounds.midY, font: Theme.Font.captionKey, text: Theme.Color.secondary,
+                    fill: Theme.Color.fillStrong)
+        let cap = KeyCap.size(key, font: Theme.Font.captionKey)
+        let attributes: [NSAttributedString.Key: Any] = [.font: Theme.Font.meta, .foregroundColor: Theme.Color.secondary]
+        let words = " \(text)" as NSString
+        let h = words.size(withAttributes: attributes).height
+        words.draw(at: NSPoint(x: cap.width, y: bounds.midY - h / 2), withAttributes: attributes)
     }
 }

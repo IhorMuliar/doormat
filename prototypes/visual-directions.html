@@ -1,0 +1,408 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Doormat: three visual directions</title>
+<style>
+/* Three looks for the real Doormat panel (520 x 560 pt, drawn here at 1 px = 1 pt).
+   Only what AppKit draws cheaply: system fonts (SF Pro, SF Mono, New York), system label
+   and separator colours, the accent colour, one NSVisualEffectView material, plain fills. */
+:root{
+  --sf:-apple-system,BlinkMacSystemFont,"SF Pro Text","SF Pro",system-ui,sans-serif;
+  --ny:ui-serif,"New York","NewYork",Georgia,serif;
+  --mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,monospace;
+}
+*{box-sizing:border-box}
+.viewer{font-family:var(--font-sans,var(--sf));color:var(--foreground)}
+.tabs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 10px}
+.tabs button{font:inherit;font-size:13px;color:var(--foreground);background:var(--secondary);border:1px solid var(--border);border-radius:calc(var(--radius,8px) - 2px);padding:5px 11px;cursor:pointer}
+.tabs button[aria-pressed="true"]{background:var(--primary);color:var(--primary-foreground);border-color:var(--primary)}
+.tabs button:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
+.idea{margin:2px 0 14px;font-size:13.5px;line-height:1.5;color:var(--muted-foreground);max-width:68ch}
+.idea b{color:var(--foreground);font-weight:600}
+.desk{border-radius:var(--radius,8px);padding:22px 0;display:grid;place-items:center;margin-bottom:12px;position:relative;overflow:hidden}
+.desk.light{background:linear-gradient(135deg,#b9cfe8 0%,#d9c7e6 38%,#f0d9c4 70%,#cfe0d0 100%)}
+.desk.dark{background:linear-gradient(135deg,#1d2a44 0%,#3a2547 40%,#4a3326 72%,#203a33 100%)}
+.desk .tag{position:absolute;left:12px;top:8px;font-size:11px;font-weight:600;color:rgba(0,0,0,.55)}
+.desk.dark .tag{color:rgba(255,255,255,.6)}
+
+/* ---------- system colours per appearance (NSColor values) ---------- */
+.p.light{
+  --label:rgba(0,0,0,.85); --label2:rgba(0,0,0,.50); --label3:rgba(0,0,0,.26); --sep:rgba(0,0,0,.10);
+  --fill:rgba(0,0,0,.05); --fill2:rgba(0,0,0,.08); --accent:#007aff; --sel:#0064e1; --onsel:#fff; --onsel2:rgba(255,255,255,.78);
+  --warn:#b25000; --warnfill:rgba(255,149,0,.12); --hl:rgba(255,214,10,.55);
+  --window:#ececec; --content:#ffffff; --glass:rgba(242,242,244,.74); --edge:rgba(0,0,0,.18);
+  --hud:rgba(28,28,30,.86); --onhud:#fff; color-scheme:light;
+  --acct-work:#8e44c8; --acct-personal:#28a745; --acct-domain:#0f9fb5; --acct-uni:#d63d80;
+}
+.p.dark{
+  --label:rgba(255,255,255,.86); --label2:rgba(255,255,255,.55); --label3:rgba(255,255,255,.25); --sep:rgba(255,255,255,.10);
+  --fill:rgba(255,255,255,.06); --fill2:rgba(255,255,255,.10); --accent:#0a84ff; --sel:#0059d1; --onsel:#fff; --onsel2:rgba(255,255,255,.75);
+  --warn:#ff9f0a; --warnfill:rgba(255,159,10,.14); --hl:rgba(255,214,10,.38);
+  --window:#2a2a2c; --content:#1e1e1e; --glass:rgba(38,38,40,.72); --edge:rgba(255,255,255,.14);
+  --hud:rgba(236,236,238,.92); --onhud:#111; color-scheme:dark;
+  --acct-work:#bf5af2; --acct-personal:#32d74b; --acct-domain:#40c8e0; --acct-uni:#ff6fa8;
+}
+
+/* ---------- shared panel skeleton ---------- */
+.p{width:520px;height:560px;display:flex;flex-direction:column;position:relative;overflow:hidden;
+   font-family:var(--sf);font-size:13px;line-height:1.3;color:var(--label);-webkit-font-smoothing:antialiased}
+.sbar{display:flex;align-items:center;gap:8px;flex:none}
+.sbar .field{flex:1 1 auto;display:flex;align-items:center;gap:7px;min-width:0}
+.sbar .q{flex:1;white-space:nowrap;overflow:hidden}
+.sbar .q.ph{color:var(--label3)}
+.sbar .caret{display:inline-block;width:1.5px;height:1.05em;background:var(--accent);vertical-align:-2px;margin-left:1px}
+.btn{white-space:nowrap}
+.cap{display:flex;justify-content:space-between;align-items:center;flex:none;color:var(--label2)}
+.chiprow{display:flex;align-items:center;gap:6px;flex:none;color:var(--label2);font-size:12px}
+.chiprow .grow{flex:1}
+.body{flex:1 1 auto;min-height:0;overflow:hidden;display:flex;flex-direction:column}
+.body.end{justify-content:flex-end}
+.row{display:flex;position:relative;flex:none}
+.row .main{flex:1;min-width:0}
+.row .t{display:none}
+.row .dot{display:none}
+.l1{display:flex;align-items:baseline;gap:7px;min-width:0}
+.from{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none;max-width:200px}
+.acct{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.time{margin-left:auto;white-space:nowrap;flex:none;font-variant-numeric:tabular-nums}
+.l2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.prev{color:var(--label2)}
+.why,.hit{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.why{color:var(--warn)}
+.hit{color:var(--label2)}
+mark{background:var(--hl);color:inherit;border-radius:2px;padding:0 1px}
+.code{font-family:var(--mono);flex:none}
+.clip{flex:none;width:11px;height:11px;align-self:center;opacity:.8}
+.untag{flex:none;color:var(--warn)}
+.where{flex:none}
+.links{display:flex;gap:6px;margin-top:3px}
+.group{flex:none;display:flex;gap:6px;align-items:baseline}
+.letter{flex:none;display:flex;flex-direction:column;gap:9px}
+.letter pre{margin:0;white-space:pre-wrap;font:inherit}
+.letter .bigcode{font-family:var(--mono);font-weight:500;letter-spacing:.06em}
+.acts{display:flex;align-items:center;flex:none;white-space:nowrap}
+.k{font-family:var(--sf)}
+.toast{position:absolute;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:12px;white-space:nowrap}
+.comp{display:flex;flex-direction:column;gap:8px}
+.frow{display:flex;align-items:baseline;gap:10px}
+.frow .lbl{width:44px;flex:none}
+.ta{min-height:92px}
+
+/* =========================================================
+   A  SPOTLIGHT: summoned glass, the search is the hero
+   ========================================================= */
+.A{border-radius:14px;background:var(--glass);backdrop-filter:blur(28px) saturate(170%);-webkit-backdrop-filter:blur(28px) saturate(170%);
+   box-shadow:0 0 0 .5px var(--edge),0 22px 60px rgba(0,0,0,.28)}
+.A .sbar{height:54px;padding:0 12px 0 16px;border-bottom:.5px solid var(--sep)}
+.A .sbar .field{font-size:21px;font-weight:400;letter-spacing:-.01em}
+.A .sbar .mag{width:19px;height:19px;color:var(--label2);flex:none}
+.A .btn{font-size:12px;font-weight:500;color:var(--label2);padding:3px 9px;border-radius:6px;background:var(--fill)}
+.A .btn.on{background:var(--accent);color:#fff}
+.A .cap{padding:9px 16px 3px;font-size:11px;font-weight:600}
+.A .cap .hint{font-weight:400}
+.A .chiprow{padding:2px 16px 6px}
+.A .chip{padding:2px 9px;border-radius:999px;background:var(--fill);color:var(--label);font-size:12px}
+.A .chip .n{color:var(--label2);margin-left:3px}
+.A .body{padding:2px 6px 4px}
+.A .row{padding:6px 10px;border-radius:7px}
+.A .from{font-size:13px;font-weight:600}
+.A .row.seen .from{font-weight:400}
+.A .acct{font-size:11px;color:var(--label2)}
+.A .time{font-size:11px;color:var(--label2)}
+.A .l2{font-size:13px;margin-top:1px}
+.A .code{font-size:11px;font-weight:500;color:var(--accent)}
+.A .untag{font-size:11px}
+.A .why{font-size:11px;margin-top:2px;font-family:var(--mono)}
+.A .hit{font-size:12px;margin-top:1px}
+.A .where{font-size:11px;color:var(--label2)}
+.A .link{font-size:11.5px;font-weight:500;color:var(--accent)}
+.A .row.sel{background:var(--sel);color:var(--onsel)}
+.A .row.sel .acct,.A .row.sel .time,.A .row.sel .prev,.A .row.sel .hit,.A .row.sel .where{color:var(--onsel2)}
+.A .row.sel .code,.A .row.sel .link,.A .row.sel .why,.A .row.sel .untag{color:#fff}
+.A .row.sel mark{background:rgba(255,255,255,.28)}
+.A .row.jk .from{font-weight:500}
+.A .group{padding:10px 10px 4px;font-size:11px;font-weight:600;color:var(--label2)}
+.A .group.jk{color:var(--warn)}
+.A .group small{font-size:11px;font-weight:400;color:var(--label2)}
+.A .letter{margin:2px 10px 8px 10px;padding:10px 4px 6px 14px;border-left:2px solid var(--accent)}
+.A .letter .meta{font-size:11px;color:var(--label2)}
+.A .letter pre{font-size:13px;line-height:1.45}
+.A .letter .bigcode{font-size:28px}
+.A .file{align-self:flex-start;font-size:11.5px;padding:2px 8px;border-radius:5px;background:var(--fill);color:var(--label)}
+.A .acts{height:42px;padding:0 10px;gap:2px;border-top:.5px solid var(--sep)}
+.A .act{font-size:12.5px;padding:4px 8px;border-radius:6px;display:flex;align-items:center;gap:6px}
+.A .act.pri{color:var(--accent);font-weight:600}
+.A .k{font-size:11px;color:var(--label2);background:var(--fill2);border-radius:4px;padding:0 5px;line-height:17px;font-weight:500}
+.A .act.pri .k{color:var(--accent)}
+.A .cap .k{font-size:10px;line-height:15px}
+.A .toast{bottom:54px;background:var(--hud);color:var(--onhud);backdrop-filter:blur(20px);border-radius:20px;padding:7px 8px 7px 16px;font-size:12.5px;box-shadow:0 8px 24px rgba(0,0,0,.25)}
+.A .toast .tb{font-weight:600;display:flex;gap:6px;align-items:center;padding:2px 8px;border-radius:12px;background:rgba(127,127,127,.25)}
+.A .toast .k{background:transparent;color:inherit;opacity:.7;padding:0}
+.A .comp{margin-top:4px;padding:10px 12px;border-radius:9px;background:var(--fill)}
+.A .frow{font-size:12.5px}
+.A .frow .lbl{font-size:11px;color:var(--label2);font-weight:500}
+.A .fromv{font-size:12.5px;font-weight:500;padding:2px 8px;border-radius:5px;background:var(--fill2)}
+.A .frow .note{font-size:11px;color:var(--label2)}
+.A .ta{font-size:13px;line-height:1.45;padding:8px 10px;border-radius:6px;background:var(--content);box-shadow:0 0 0 .5px var(--sep)}
+.A .cbtns{display:flex;gap:4px}
+.A .cbtns .act{background:var(--fill2)}
+.A .cbtns .act.pri{background:var(--accent);color:#fff}
+.A .cbtns .act.pri .k{color:#fff;background:rgba(255,255,255,.22)}
+
+/* =========================================================
+   B  LETTER: opaque paper, type carries the hierarchy
+   ========================================================= */
+.B{border-radius:11px;background:var(--content);box-shadow:0 0 0 .5px var(--edge),0 18px 50px rgba(0,0,0,.22)}
+.B .sbar{padding:14px 18px 6px}
+.B .sbar .field{height:30px;padding:0 10px;border-radius:7px;background:var(--fill);font-size:14px}
+.B .sbar .mag{width:14px;height:14px;color:var(--label3);flex:none}
+.B .btn{font-size:12.5px;color:var(--label2);padding:4px 6px}
+.B .btn.on{color:var(--accent);font-weight:600}
+.B .cap{padding:8px 18px 6px;font-size:12px}
+.B .chiprow{padding:0 18px 8px}
+.B .chip{font-size:12px;color:var(--label);padding:1px 0;border-bottom:1px solid var(--label3)}
+.B .chip .n{color:var(--label2);margin-left:3px}
+.B .chip+.chip{margin-left:6px}
+.B .body{padding:0 0 6px}
+.B .row{padding:8px 18px 9px 18px}
+.B .from{font-size:12px;font-weight:600;color:var(--label)}
+.B .row.seen .from{font-weight:400;color:var(--label2)}
+.B .acct{font-size:11px;color:var(--label3)}
+.B .time{font-size:11px;color:var(--label3)}
+.B .l2{margin-top:2px}
+.B .subj{font-family:var(--ny);font-size:15.5px;letter-spacing:-.005em}
+.B .prev{font-size:12.5px}
+.B .code{font-size:11px;font-weight:600;color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);padding:0 5px;border-radius:4px}
+.B .untag{font-size:11px;font-style:italic;font-family:var(--ny)}
+.B .why{font-size:11.5px;margin-top:2px}
+.B .hit{font-size:12.5px;margin-top:2px}
+.B .where{font-size:11px;color:var(--label3)}
+.B .link{font-size:12px;color:var(--accent);border-bottom:1px solid color-mix(in srgb,var(--accent) 40%,transparent)}
+.B .row.sel{background:var(--fill)}
+.B .row.sel::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--accent)}
+.B .row.jk .subj{color:var(--label2)}
+.B .group{padding:14px 18px 4px;font-family:var(--ny);font-style:italic;font-size:14px;color:var(--label2);border-top:.5px solid var(--sep);margin-top:4px}
+.B .group.jk{color:var(--warn)}
+.B .group small{font-family:var(--sf);font-style:normal;font-size:11.5px;color:var(--label3)}
+.B .group.first{border-top:0;margin-top:0}
+.B .letter{padding:4px 18px 14px 18px;background:var(--fill)}
+.B .letter .meta{font-size:11.5px;color:var(--label2)}
+.B .letter pre{font-family:var(--ny);font-size:15px;line-height:1.55;max-width:60ch}
+.B .letter .bigcode{font-size:28px}
+.B .file{align-self:flex-start;font-size:12px;color:var(--label);border-bottom:1px solid var(--label3)}
+.B .acts{height:44px;padding:0 18px;gap:18px;border-top:.5px solid var(--sep)}
+.B .act{font-size:12.5px;color:var(--label);display:flex;gap:5px;align-items:baseline}
+.B .act.pri{font-weight:600}
+.B .k{font-size:11.5px;color:var(--label3)}
+.B .toast{bottom:58px;background:var(--content);color:var(--label);border-radius:8px;padding:9px 14px;font-size:13px;box-shadow:0 0 0 .5px var(--edge),0 10px 28px rgba(0,0,0,.22)}
+.B .toast .tb{color:var(--accent);font-weight:600;display:flex;gap:5px;align-items:baseline}
+.B .toast .k{color:var(--label3);font-weight:400}
+.B .comp{margin-top:6px;padding-top:10px;border-top:.5px solid var(--sep)}
+.B .frow{font-size:12.5px}
+.B .frow .lbl{font-size:12px;color:var(--label2)}
+.B .fromv{font-size:12.5px;font-weight:600;border-bottom:1px solid var(--label3)}
+.B .frow .note{font-size:11.5px;color:var(--label3);font-style:italic;font-family:var(--ny)}
+.B .ta{font-family:var(--ny);font-size:15px;line-height:1.55;padding:6px 0;border-bottom:.5px solid var(--sep)}
+.B .cbtns{display:flex;gap:18px;padding-top:2px}
+
+/* =========================================================
+   C  INSTRUMENT: a ruled ledger for the keyboard
+   ========================================================= */
+.C{border-radius:10px;background:var(--window);box-shadow:0 0 0 .5px var(--edge),0 18px 50px rgba(0,0,0,.25)}
+.C .sbar{padding:9px 10px;gap:6px}
+.C .sbar .field{height:26px;padding:0 6px 0 8px;border-radius:6px;background:var(--content);box-shadow:0 0 0 .5px var(--edge),inset 0 .5px 1px rgba(0,0,0,.06);font-size:13px}
+.C .sbar .mag{width:13px;height:13px;color:var(--label2);flex:none}
+.C .btn{font-size:12px;padding:3px 10px;border-radius:5px;background:var(--content);box-shadow:0 0 0 .5px var(--edge),0 .5px 1px rgba(0,0,0,.08);display:flex;gap:6px;align-items:center}
+.C .btn.on{background:var(--accent);color:#fff;box-shadow:none}
+.C .cap{padding:4px 12px 5px;font-size:11px;font-weight:600;border-bottom:.5px solid var(--sep)}
+.C .chiprow{padding:6px 12px;border-bottom:.5px solid var(--sep);font-size:11.5px}
+.C .chip{padding:1px 8px;border-radius:4px;box-shadow:0 0 0 .5px var(--edge);background:var(--content);color:var(--label);font-size:11.5px}
+.C .chip .n{font-family:var(--mono);font-size:10.5px;color:var(--label2);margin-left:4px}
+.C .body{background:var(--content)}
+.C .row{padding:5px 12px 5px 0;border-bottom:.5px solid var(--sep);align-items:flex-start}
+.C .row .t{display:block;width:72px;flex:none;text-align:right;padding-right:9px;font-family:var(--mono);font-size:10.5px;color:var(--label2);padding-top:2px;font-variant-numeric:tabular-nums}
+.C .row .dot{display:block;width:7px;height:7px;border-radius:50%;flex:none;margin:6px 9px 0 0}
+.C .time{display:none}
+.C .from{font-size:12.5px;font-weight:600}
+.C .row.seen .from{font-weight:400}
+.C .acct{font-family:var(--mono);font-size:10.5px;color:var(--label3)}
+.C .l2{font-size:12.5px;margin-top:1px}
+.C .code{font-size:10.5px;font-weight:500;color:var(--accent);padding:0 4px;border-radius:3px;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 55%,transparent)}
+.C .untag{font-family:var(--mono);font-size:10px;padding:0 4px;border-radius:3px;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--warn) 55%,transparent)}
+.C .why{font-family:var(--mono);font-size:10.5px;margin-top:2px}
+.C .hit{font-size:12px;margin-top:1px}
+.C .where{font-family:var(--mono);font-size:10px;color:var(--label2);padding:0 4px;border-radius:3px;box-shadow:inset 0 0 0 .5px var(--edge)}
+.C .link{font-size:11px;color:var(--accent);padding:0 6px;border-radius:3px;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--accent) 55%,transparent)}
+.C .row.sel{background:var(--sel);color:var(--onsel)}
+.C .row.sel .t,.C .row.sel .acct,.C .row.sel .prev,.C .row.sel .hit{color:var(--onsel2)}
+.C .row.sel .why{color:#fff}
+.C .row.sel .code,.C .row.sel .link,.C .row.sel .untag,.C .row.sel .where{color:#fff;box-shadow:inset 0 0 0 1px rgba(255,255,255,.6)}
+.C .row.sel mark{background:rgba(255,255,255,.3)}
+.C .row.sel .dot{box-shadow:0 0 0 1.5px #fff}
+.C .row.jk::after{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--warn)}
+.C .row.jk.sel::after{background:#fff}
+.C .row.jk .from{font-weight:500}
+.C .group{padding:4px 12px 4px 88px;font-size:11px;font-weight:600;color:var(--label2);background:var(--window);border-bottom:.5px solid var(--sep)}
+.C .group.jk{color:var(--warn)}
+.C .group small{font-weight:400;color:var(--label2)}
+.C .letter{padding:10px 14px 12px 88px;border-bottom:.5px solid var(--sep)}
+.C .letter .meta{font-family:var(--mono);font-size:10.5px;color:var(--label2)}
+.C .letter pre{font-size:13px;line-height:1.45}
+.C .letter .bigcode{font-size:26px}
+.C .file{align-self:flex-start;font-family:var(--mono);font-size:11px;padding:1px 6px;border-radius:3px;box-shadow:inset 0 0 0 .5px var(--edge)}
+.C .acts{height:40px;padding:0 10px;gap:12px;border-top:.5px solid var(--sep)}
+.C .act{font-size:12px;display:flex;align-items:center;gap:5px;flex-direction:row-reverse}
+.C .k{font-family:var(--mono);font-size:10.5px;min-width:19px;height:18px;line-height:17px;text-align:center;padding:0 4px;border-radius:4px;background:var(--content);color:var(--label);
+      box-shadow:0 0 0 .5px var(--edge),0 1px 0 var(--edge)}
+.C .act.pri .k{background:var(--accent);color:#fff;box-shadow:0 1px 0 rgba(0,0,0,.25)}
+.C .act.pri{font-weight:600}
+.C .cap .k{height:15px;line-height:14px;font-size:9.5px;min-width:0;margin-right:4px}
+.C .toast{bottom:50px;background:var(--hud);color:var(--onhud);border-radius:6px;padding:6px 8px 6px 12px;font-size:12px;box-shadow:0 8px 22px rgba(0,0,0,.28)}
+.C .toast .tb{display:flex;gap:5px;align-items:center;font-weight:600;flex-direction:row-reverse}
+.C .toast .k{background:transparent;color:inherit;box-shadow:inset 0 0 0 1px currentColor}
+.C .comp{margin-top:6px;padding:8px 10px;border-radius:6px;background:var(--window);box-shadow:inset 0 0 0 .5px var(--edge)}
+.C .frow{font-size:12px}
+.C .frow .lbl{font-size:11px;color:var(--label2);font-weight:600}
+.C .fromv{font-family:var(--mono);font-size:11.5px;padding:1px 6px;border-radius:4px;background:var(--content);box-shadow:0 0 0 .5px var(--edge)}
+.C .frow .note{font-size:11px;color:var(--label2)}
+.C .frow .mono{font-family:var(--mono);font-size:11.5px}
+.C .ta{font-size:13px;line-height:1.45;padding:6px 8px;border-radius:4px;background:var(--content);box-shadow:inset 0 0 0 .5px var(--edge)}
+.C .cbtns{display:flex;gap:12px}
+</style>
+</head>
+<body>
+<div class="viewer">
+  <div class="tabs" id="dirs"></div>
+  <p class="idea" id="idea"></p>
+  <div class="tabs" id="screens"></div>
+  <div id="stage"></div>
+</div>
+<script>
+const DIRS={
+  A:{name:'A · Spotlight',idea:'<b>Summoned glass.</b> Doormat is called up over your work like Spotlight, so the panel is a translucent material and the search line is the biggest thing on it. Rows sit on the glass; the selection is the system’s filled accent, as in menus and Spotlight.'},
+  B:{name:'B · Letter',idea:'<b>Opaque paper, type does the work.</b> Mail is letters, so subjects and the open letter are set in New York and everything else in small SF Pro. No row lines, only air; the selection is a soft tint with an accent edge so the serif stays readable.'},
+  C:{name:'C · Instrument',idea:'<b>A ruled ledger for the keyboard.</b> Deleting each row is the check, so rows are dense and ruled, with time in a fixed left column and a colour dot per account for scanning down. Every action shows its keycap first, like a remote control.'}
+};
+const SCREENS=[['list','List with junk'],['letter','Open letter'],['board','Board'],['search','Search results'],['reply','Reply'],['toast','Toast']];
+let S={dir:'A',screen:'list'};
+
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const MAG='<svg class="mag" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="8.5" cy="8.5" r="5.8"/><path d="M13 13l4.5 4.5" stroke-linecap="round"/></svg>';
+const CLIP='<svg class="clip" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.1"><path d="M8.6 5.2 5.3 8.6a2 2 0 0 1-2.9-2.9l3.8-3.8a1.3 1.3 0 0 1 1.9 1.9L4.4 7.5a.6.6 0 0 1-.9-.9l3.1-3.1" stroke-linecap="round"/></svg>';
+const K=t=>`<span class="k">${t}</span>`;
+const ACCT={'me@work.example':'work','me@gmail.example':'personal','me@mydomain.example':'domain','me@university.example':'uni'};
+
+const MAT=[
+ {from:'GitHub',acct:'me@work.example',t:'09:41',subj:'Your verification code',prev:'Your GitHub verification code is 482913.',code:'482913'},
+ {from:'Oksana Hrytsenko',acct:'me@work.example',t:'09:30',subj:'Re: Load test window on Thursday',prev:'Thursday 14:00 works. I will keep the generator box up until you confirm the run finished.',
+  addr:'oksana@example.org',body:'Thursday 14:00 works. I will keep the generator box up until you confirm the run finished.\n\nIf it slips past 15:00, ping me and I will move the staging freeze.'},
+ {from:'Marko Bilyk',acct:'me@work.example',t:'09:12',subj:'Re: Load test window on Thursday',prev:'Fine by me. Can we cap it at 2,000 requests per second this time?'},
+ {from:'Meta Ads Support',acct:'me@mydomain.example',t:'08:40',subj:'About your ad account review',prev:'We reviewed your ad account and need one more detail.',seen:true},
+ {from:'Lufthansa',acct:'me@gmail.example',t:'08:20',subj:'Your e-ticket: Warsaw-Lisbon, 19 Dec',prev:'Booking reference: LH7K2Q',clip:true,
+  addr:'booking@lufthansa.example',file:'e-ticket-LH7K2Q.pdf',body:'Booking reference: LH7K2Q\n\n19 Dec   WAW 07:35  to  LIS 11:05   LH 1172\nSeat 14C. One cabin bag.\n\nOnline check-in opens 23 hours before departure. Your e-ticket is attached.'},
+ {from:'Hetzner',acct:'me@mydomain.example',t:'07:58',subj:'Invoice R0048213 for November',prev:'Your invoice for November is attached.',clip:true},
+ {from:'Monobank',acct:'me@gmail.example',t:'07:31',subj:'Login code',prev:'Code to confirm sign-in: 7710',code:'7710'},
+ {from:'App Store Connect',acct:'me@work.example',t:'07:02',subj:'Build 1.8.2 (214) has completed processing',prev:'The build 1.8.2 (214) for iOS has completed processing.',seen:true},
+ {from:'Nova Poshta',acct:'me@gmail.example',t:'Yesterday',subj:'Parcel 2045 0019 3381 is at branch 14',prev:'Your parcel from Pen Store is waiting at branch 14 until 16 Dec.'}
+];
+const JUNK=[
+ {from:'Rozetka',acct:'me@gmail.example',t:'09:05',subj:'Black Friday: up to 60% off laptops',prev:'Up to 60% off laptops, phones and more.',unsub:true,why:'Gmail: SPF pass'},
+ {from:'Mail Admin',acct:'me@mydomain.example',t:'08:47',subj:'Your mailbox is 98% full, verify now',prev:'Click to verify your account within 24 hours.',why:'Stalwart: PHISHING_SUBJECT (3.50)'},
+ {from:'Iryna Kovalenko',acct:'me@university.example',t:'08:10',subj:'Signed act for October attached',prev:'Hello, the signed act for October is attached.',clip:true,why:'Microsoft: Category: BULK'},
+ {from:'Crypto Signals VIP',acct:'me@gmail.example',t:'Yesterday',subj:'+340% this week, join the closed group',prev:'Only 12 places left.',why:'Gmail: SPF fail'},
+ {from:'DevTools Weekly',acct:'me@work.example',t:'Yesterday',subj:'Issue 212: what changed in SQLite 3.52',prev:'This week: a faster FTS5 merge and three tools worth a look.',unsub:true,why:'Gmail: SPF pass'}
+];
+const PINS_DATED=[
+ {from:'Booking.com',until:'until 23 Dec',t:'6 Dec',subj:'Confirmation: Lisbon, 19-23 Dec',prev:'Casa do Bairro, Lisbon'},
+ {from:'Insurer',until:'until 24 Dec',t:'6 Dec',subj:'Travel policy TR-88120',prev:'Your travel policy TR-88120 is active 18-24 Dec.'}
+];
+const PINS=[
+ {from:'Marko Bilyk',t:'Thu',subj:'Review: releaser delete checker, round 6',prev:'Round 6 is up. The default-deny table is in the description.'},
+ {from:'Tax office',t:'Thu',subj:'Quarterly declaration due 20 Dec',prev:'Your quarterly declaration is due by 20 December.'}
+];
+const FOUND=[
+ {from:'Nova Poshta',acct:'me@gmail.example',where:'On the mat',t:'Yesterday',subj:'Parcel 2045 0019 3381 is at branch 14',hit:'Your parcel from Pen Store (<mark>order</mark> 58213) is waiting at branch 14.',link:'Track parcel ↗'},
+ {from:'Pen Store',acct:'me@mydomain.example',where:'Put away',t:'5 Dec',subj:'<mark>Order</mark> 58213 has shipped: Lamy Safari fountain pen',hit:'Carrier: Nova Poshta, parcel 2045 0019 3381',link:'Track parcel ↗'},
+ {from:'Pen Store',acct:'me@mydomain.example',where:'Put away',t:'3 Dec',subj:'<mark>Order</mark> 58213 confirmed',hit:'1 x Lamy Safari fountain pen, charcoal, fine nib. Total: UAH 1,450',link:'View order ↗',clip:true},
+ {from:'Rozetka',acct:'me@gmail.example',where:'Put away',t:'9 Nov',subj:'<mark>Order</mark> 771204 is on its way: USB-C hub',hit:'1 x USB-C hub, 7 ports. Expected delivery: 11 Nov',link:'Track parcel ↗'},
+ {from:'Rozetka',acct:'me@gmail.example',where:'Put away',t:'2 Oct',subj:'<mark>Order</mark> 765018 delivered: mechanical keyboard',hit:'1 x Mechanical keyboard, 75 percent',link:'View order ↗'},
+ {from:'Pen Store',acct:'me@mydomain.example',where:'Put away',t:'3 Aug',subj:'<mark>Order</mark> 51877 has shipped: ink cartridges',hit:'2 x Lamy T10 ink cartridges, blue',link:'Track parcel ↗'}
+];
+
+function sbar(q,files){
+  return `<div class="sbar"><div class="field">${MAG}<span class="q ${q?'':'ph'}">${q?esc(q)+'<span class="caret"></span>':'Search everything'}</span></div>
+    <span class="btn ${files?'on':''}">Files</span><span class="btn">Write</span></div>`;
+}
+const cap=(l,r)=>`<div class="cap"><span>${l}</span><span class="hint">${r}</span></div>`;
+function row(m,o={}){
+  const cls=['row',o.sel?'sel':'',o.jk?'jk':'',m.seen?'seen':''].join(' ');
+  const acct=m.until?`<span class="acct">${esc(m.until)}</span>`:m.acct?`<span class="acct">${esc(m.acct)}</span>`:'';
+  return `<div class="${cls}"><div class="t">${esc(m.t)}</div><div class="dot" style="background:var(--acct-${ACCT[m.acct]||'domain'})"></div><div class="main">
+    <div class="l1"><span class="from">${esc(m.from)}</span>${acct}${m.where?`<span class="where">${m.where}</span>`:''}${m.clip?CLIP:''}${m.code?`<span class="code">${m.code}</span>`:''}${m.unsub?'<span class="untag">can unsubscribe</span>':''}<span class="time">${esc(m.t)}</span></div>
+    <div class="l2"><span class="subj">${m.subj}</span>${m.prev?`<span class="prev"> · ${esc(m.prev)}</span>`:''}</div>
+    ${m.why?`<div class="why">${esc(m.why)}</div>`:''}
+    ${m.hit?`<div class="hit">${m.hit}</div>`:''}
+    ${m.link?`<div class="links"><span class="link">${m.link}</span></div>`:''}
+  </div></div>`;
+}
+function letter(m,composer){
+  return `<div class="letter"><div class="meta">${esc(m.addr)} · to ${esc(m.acct)}</div>
+    ${m.code?`<div class="bigcode">${m.code}</div>`:''}<pre>${esc(m.body)}</pre>${m.file?`<span class="file">${esc(m.file)}</span>`:''}${composer||''}</div>`;
+}
+const act=(l,k,pri)=>`<span class="act ${pri?'pri':''}">${l}${k?' '+K(k):''}</span>`;
+const acts=a=>`<div class="acts">${a.join('')}</div>`;
+const grp=(t,small,jk,first)=>`<div class="group ${jk?'jk':''} ${first?'first':''}">${t}${small?` <small>${small}</small>`:''}</div>`;
+
+function screen(id){
+  if(id==='list'){
+    return sbar()+cap('On the mat · 9',K('Esc')+' hide')+
+      `<div class="body end">${MAT.slice(4).map(m=>row(m)).join('')}${grp('Junk · 5','· look once, then it goes by itself',true)}${JUNK.map((m,i)=>row(m,{jk:1,sel:i===0})).join('')}</div>`+
+      acts([act('Seen','⌫',1),act('Not junk','I'),act('Unsubscribe','U'),act('Open','Enter')]);
+  }
+  if(id==='letter'){
+    return sbar()+cap('On the mat · 9',K('Esc')+' hide')+
+      `<div class="body">${row(MAT[3])}${row(MAT[4],{sel:1})}${letter(MAT[4])}${MAT.slice(5).map(m=>row(m)).join('')}</div>`+
+      acts([act('Put away','⌫',1),act('Open','Enter'),act('Reply','R'),act('Pin until 19 Dec','P'),act('Erase','⇧⌫')]);
+  }
+  if(id==='board'){
+    return sbar()+cap('The board',K('Esc')+' back')+
+      `<div class="body">${grp('Until a date','· comes down by itself',false,true)}${PINS_DATED.map((m,i)=>row(m,{sel:i===0})).join('')}${grp('Until you take it down')}${PINS.map(m=>row(m)).join('')}</div>`+
+      acts([act('Back to the mat','Tab')]);
+  }
+  if(id==='search'){
+    return sbar('order')+cap('Found · 6',K('Esc')+' clear')+
+      `<div class="chiprow"><span>Only from</span><span class="chip">Pen Store<span class="n">3</span></span><span class="chip">Rozetka<span class="n">2</span></span><span class="chip">Nova Poshta<span class="n">1</span></span><span class="grow"></span><span>newest first</span></div>`+
+      `<div class="body">${FOUND.map((m,i)=>row(m,{sel:i===0})).join('')}</div>`;
+  }
+  if(id==='reply'){
+    const m=MAT[1];
+    const comp=`<div class="comp">
+      <div class="frow"><span class="lbl">From</span><span class="fromv">me@work.example</span><span class="note">the address it was sent to</span></div>
+      <div class="frow"><span class="lbl">To</span><span class="mono">oksana@example.org</span></div>
+      <div class="ta">Thursday 14:00 is good. I will post in the channel when the run is done<span class="caret" style="display:inline-block;width:1.5px;height:1.05em;background:var(--accent);vertical-align:-2px"></span></div>
+      <div class="cbtns">${act('Send','⌘Enter',1)}${act('Attach a file')}${act('Cancel','Esc')}</div></div>`;
+    return sbar()+cap('On the mat · 9',K('Esc')+' hide')+
+      `<div class="body">${row(MAT[0])}${row(m,{sel:1})}${letter(m,comp)}${row(MAT[2])}</div>`;
+  }
+  if(id==='toast'){
+    return sbar()+cap('On the mat · 8',K('Esc')+' hide')+
+      `<div class="body">${MAT.slice(1).map((m,i)=>row(m,{sel:i===0})).join('')}${grp('Junk · 5','· look once, then it goes by itself',true)}${row(JUNK[0],{jk:1})}</div>`+
+      acts([act('Put away','⌫',1),act('Open','Enter'),act('Reply','R'),act('Pin','P'),act('Erase','⇧⌫')])+
+      `<div class="toast"><span>Put away. Search finds it.</span><span class="tb">Take back ${K('Z')}</span></div>`;
+  }
+}
+function panel(dir,mode,id){ return `<div class="p ${dir} ${mode}">${screen(id)}</div>`; }
+function render(){
+  document.getElementById('dirs').innerHTML=Object.entries(DIRS).map(([k,d])=>`<button data-dir="${k}" aria-pressed="${S.dir===k}">${d.name}</button>`).join('');
+  document.getElementById('idea').innerHTML=DIRS[S.dir].idea;
+  document.getElementById('screens').innerHTML=SCREENS.map(([k,n])=>`<button data-screen="${k}" aria-pressed="${S.screen===k}">${n}</button>`).join('');
+  document.getElementById('stage').innerHTML=['light','dark'].map(m=>`<div class="desk ${m}"><span class="tag">${m==='light'?'Light':'Dark'}</span>${panel(S.dir,m,S.screen)}</div>`).join('');
+}
+document.addEventListener('click',e=>{const b=e.target.closest('button'); if(!b) return;
+  if(b.dataset.dir) S.dir=b.dataset.dir; if(b.dataset.screen) S.screen=b.dataset.screen; render();});
+const h=new URLSearchParams(location.hash.slice(1)); if(h.get('d')) S.dir=h.get('d'); if(h.get('s')) S.screen=h.get('s');
+render();
+</script>
+</body>
+</html>

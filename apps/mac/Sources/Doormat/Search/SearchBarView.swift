@@ -1,20 +1,22 @@
 import AppKit
 import DoormatKit
 
-/// The search field over the list, the board and the results, with the
-/// Files switch and the Write button.
+/// The search line over the list, the board and the results: the largest
+/// thing on the panel (21 points, no box), with a magnifying glass before
+/// it and the Files switch and the Write button after.
 ///
 /// Which keys it has is the model's (`PanelModel.wantsSearchFocus`; the
 /// content view moves the focus). Typing for every input method is
 /// `TypingActivation`'s: the field taking the focus activates nothing; the
 /// owner's first key press or click in it does.
 final class SearchBarView: NSView, NSTextFieldDelegate {
-    static let height: CGFloat = 36
+    static let height = Theme.Size.searchBar
 
     private let router: PanelModel
     let field = SearchField()
-    private let files = NSButton(title: "Files", target: nil, action: nil)
-    private let write = NSButton(title: "Write", target: nil, action: nil)
+    private let glyph = NSImageView()
+    private let files = PanelButton(title: "Files", style: .quiet, target: nil, action: nil)
+    private let write = PanelButton(title: "Write", style: .quiet, target: nil, action: nil)
 
     init(router: PanelModel) {
         self.router = router
@@ -23,7 +25,17 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
         field.placeholderString = "Search everything"
         field.delegate = self
         field.focusRingType = .none
-        field.bezelStyle = .roundedBezel
+        field.isBordered = false
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.font = Theme.Font.search
+        field.textColor = Theme.Color.text
+        field.placeholderAttributedString = NSAttributedString(string: "Search everything", attributes: [
+            .font: Theme.Font.search, .foregroundColor: Theme.Color.faint,
+        ])
+        glyph.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: Theme.Size.searchGlyph, weight: .regular))
+        glyph.contentTintColor = Theme.Color.secondary
         field.cell?.isScrollable = true
         field.cell?.wraps = false
         field.cell?.usesSingleLineMode = true
@@ -34,25 +46,29 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
             self.router.search.fieldFocused()
         }
         files.setButtonType(.pushOnPushOff)
-        files.bezelStyle = .rounded
-        files.controlSize = .small
-        write.bezelStyle = .rounded
-        write.controlSize = .small
         files.target = self
         files.action = #selector(toggleFiles)
         write.target = self
         write.action = #selector(writeNew)
-        for view in [field, files, write] as [NSView] {
+        for button in [files, write] {
+            button.setContentHuggingPriority(.required, for: .horizontal)
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
+        glyph.setContentHuggingPriority(.required, for: .horizontal)
+        field.setContentHuggingPriority(.init(1), for: .horizontal)
+        for view in [glyph, field, files, write] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
         NSLayoutConstraint.activate([
-            field.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            glyph.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.edge),
+            glyph.centerYAnchor.constraint(equalTo: centerYAnchor),
+            field.leadingAnchor.constraint(equalTo: glyph.trailingAnchor, constant: Theme.Space.l - 2),
             field.centerYAnchor.constraint(equalTo: centerYAnchor),
-            files.leadingAnchor.constraint(equalTo: field.trailingAnchor, constant: 8),
+            files.leadingAnchor.constraint(equalTo: field.trailingAnchor, constant: Theme.Space.m),
             files.centerYAnchor.constraint(equalTo: centerYAnchor),
-            write.leadingAnchor.constraint(equalTo: files.trailingAnchor, constant: 6),
-            write.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            write.leadingAnchor.constraint(equalTo: files.trailingAnchor, constant: Theme.Space.s),
+            write.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Theme.Space.xl),
             write.centerYAnchor.constraint(equalTo: centerYAnchor),
             heightAnchor.constraint(equalToConstant: Self.height),
         ])

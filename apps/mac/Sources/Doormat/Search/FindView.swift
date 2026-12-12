@@ -24,8 +24,8 @@ final class FindView: NSView {
     private var model: SearchModel { router.search }
 
     private let header = NSStackView()
-    private let onlyFrom = RowCell.label(size: NSFont.smallSystemFontSize, color: .secondaryLabelColor)
-    private let newest = RowCell.label(size: NSFont.smallSystemFontSize, color: .secondaryLabelColor)
+    private let onlyFrom = Theme.label(Theme.Font.chip, Theme.Color.secondary)
+    private let newest = Theme.label(Theme.Font.chip, Theme.Color.secondary)
     private let chipBox = NSStackView()
     private var chipButtons: [ChipButton] = []
     private let scrollView = NSScrollView()
@@ -45,7 +45,7 @@ final class FindView: NSView {
         onlyFrom.stringValue = "Only from"
         newest.stringValue = "newest first"
         chipBox.orientation = .horizontal
-        chipBox.spacing = 6
+        chipBox.spacing = Theme.Space.s
         chipBox.detachesHiddenViews = true
         // Chips that do not fit are left out, the last first (each a lower
         // visibility priority), so the header never widens the panel: Files
@@ -56,24 +56,15 @@ final class FindView: NSView {
         let spacer = NSView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         header.orientation = .horizontal
-        header.spacing = 8
-        header.edgeInsets = NSEdgeInsets(top: 0, left: 14, bottom: 0, right: 14)
+        header.spacing = Theme.Space.m
+        header.edgeInsets = NSEdgeInsets(top: 0, left: Theme.edge - 2, bottom: 0, right: Theme.edge - 2)
         header.detachesHiddenViews = true
         for view in [onlyFrom, chipBox, spacer, newest] as [NSView] { header.addArrangedSubview(view) }
 
         let column = NSTableColumn(identifier: .init("main"))
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
-        table.headerView = nil
-        table.style = .inset
-        table.selectionHighlightStyle = .regular
-        table.allowsEmptySelection = true
-        table.intercellSpacing = NSSize(width: 0, height: 0)
-        table.backgroundColor = .clear
-        table.usesAutomaticRowHeights = false
-        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        table.focusRingType = .none
-        table.refusesFirstResponder = true
+        Theme.configure(table, scrollView)
         table.dataSource = source
         table.delegate = source
         table.onClickRow = { [weak self] index in
@@ -87,18 +78,13 @@ final class FindView: NSView {
             guard let url = self?.model.linkURL(id) else { return }
             NSWorkspace.shared.open(url)
         }
-        scrollView.documentView = table
-        scrollView.drawsBackground = false
-        scrollView.hasVerticalScroller = true
-        scrollView.autohidesScrollers = true
-        scrollView.automaticallyAdjustsContentInsets = false
-        scrollView.contentInsets = NSEdgeInsets(top: 2, left: 0, bottom: 4, right: 0)
         scrollView.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
                                                name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
 
         empty.alignment = .center
-        empty.textColor = .secondaryLabelColor
+        empty.font = Theme.Font.body
+        empty.textColor = Theme.Color.secondary
         empty.isHidden = true
         quickLook?.isHidden = true
         quickLook?.shouldCloseWithWindow = false
@@ -197,11 +183,7 @@ final class FindView: NSView {
         // are kept and retitled (making and sizing new ones was most of a
         // keystroke's main-thread work).
         while chipButtons.count < chips.count {
-            let button = ChipButton(title: "", target: self, action: #selector(chipClicked(_:)))
-            button.setButtonType(.pushOnPushOff)
-            button.bezelStyle = .push
-            button.controlSize = .small
-            button.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            let button = ChipButton(title: "", style: .chip, target: self, action: #selector(chipClicked(_:)))
             chipButtons.append(button)
             chipBox.addArrangedSubview(button)
             chipBox.setVisibilityPriority(.init(rawValue: Float(900 - chipButtons.count)), for: button)
@@ -212,9 +194,8 @@ final class FindView: NSView {
                 continue
             }
             let chip = chips[i]
-            let title = "\(chip.name) \(chip.count)"
-            if button.title != title {
-                button.title = title
+            if button.title != chip.name || button.detail != "\(chip.count)" {
+                button.set(title: chip.name, detail: "\(chip.count)")
                 button.setAccessibilityLabel("Only from \(chip.name), \(chip.count)")
             }
             button.email = chip.email
@@ -260,7 +241,7 @@ final class FindView: NSView {
 }
 
 /// A chip that knows whose it is.
-private final class ChipButton: NSButton {
+private final class ChipButton: PanelButton {
     var email = ""
 }
 
@@ -321,4 +302,6 @@ private final class ResultsSource: NSObject, NSTableViewDataSource, NSTableViewD
 
     /// Selection belongs to the model; the table only shows it.
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { PanelRowView() }
 }
