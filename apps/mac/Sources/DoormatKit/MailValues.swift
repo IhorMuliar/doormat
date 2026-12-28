@@ -10,12 +10,12 @@ extension MailRow {
         id: Int64, ids: [Int64], account: String, senderName: String, senderEmail: String,
         subject: String, preview: String, receivedAt: Date, seen: Bool, flagged: Bool,
         hasAttachment: Bool, place: Place, code: String? = nil, until: Date? = nil, junkWhy: String? = nil,
-        canUnsubscribe: Bool = false, accountID: Int64 = 1, fileName: String? = nil, link: LinkChip? = nil
+        canUnsubscribe: Bool = false, accountID: Int64 = 1, fileName: String? = nil, link: LinkChip? = nil, copyKey: String? = nil
     ) -> MailRow {
         MailRow(id: id, ids: ids, account: account, senderName: senderName, senderEmail: senderEmail,
                 subject: subject, preview: preview, receivedAt: receivedAt, seen: seen, flagged: flagged,
                 hasAttachment: hasAttachment, place: place, code: code, until: until, junkWhy: junkWhy,
-                canUnsubscribe: canUnsubscribe, accountID: accountID, fileName: fileName, link: link)
+                canUnsubscribe: canUnsubscribe, accountID: accountID, fileName: fileName, link: link, copyKey: copyKey)
     }
 }
 
@@ -111,8 +111,8 @@ extension SearchPage {
 }
 
 extension FileRow {
-    public static func make(file: MailFile, row: MailRow, nameMarks: [TextMark], messageID: String? = nil) -> FileRow {
-        FileRow(file: file, row: row, nameMarks: nameMarks, messageID: messageID)
+    public static func make(file: MailFile, row: MailRow, nameMarks: [TextMark]) -> FileRow {
+        FileRow(file: file, row: row, nameMarks: nameMarks)
     }
 }
 

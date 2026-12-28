@@ -172,6 +172,13 @@ public final class FakeMailCore: MailCore {
         }
     }
 
+    /// Makes two messages copies of one mail (tests).
+    func makeCopies(_ a: Int64, _ b: Int64) {
+        state.withLock { s in
+            for id in [a, b] { s.messages[id]?.row.copyKey = "copy-\(min(a, b))" }
+        }
+    }
+
     public func row(id: Int64) throws -> MailRow? {
         try state.withLock { s in
             if s.failReads { throw FakeError.unreadable }

@@ -303,32 +303,34 @@ public final class SearchModel: PanelPart {
     @ObservationIgnored private var cursor: PageAfter?
     @ObservationIgnored private var given = 0
 
-    /// The files without second copies: one of the owner's accounts forwards
-    /// to another and both keep the mail, so its files come twice. A copy is
-    /// the same mail (its `Message-ID`, sender and subject, all of which
-    /// forwarding keeps) in another account, with a file of the same name
-    /// and size; the newest is shown. The `Message-ID` alone is the sender's
-    /// to choose, so another recipient could reuse it. Name, size and sender
-    /// alone are not enough: every calendar invite is an "invite.ics" of one
-    /// size, and anyone can send a file that looks like another. Junk never
-    /// hides a file and is never hidden.
+    /// The results with copies of one mail, or of a file in it, shown once
+    /// (`MailRow.copyGroup`): the oldest on the page, standing for the others,
+    /// and none that an earlier page showed. Name, size and sender alone do
+    /// not make a copy: every calendar invite is an "invite.ics" of one size,
+    /// and anyone can send a file that looks like another.
     nonisolated static func withoutCopies(_ items: [SearchItem], of shown: [SearchItem] = []) -> [SearchItem] {
-        struct Key: Hashable { var mail: String, sender: String, subject: String, name: String, size: Int64 }
-        func key(_ item: SearchItem) -> Key? {
-            guard let file = item.file, let mail = item.messageID, item.row.place != .junk else { return nil }
-            return Key(mail: mail, sender: item.row.senderEmail.lowercased(), subject: item.row.subject,
-                       name: file.name, size: file.size)
+        func key(_ item: SearchItem) -> String? {
+            item.row.copyGroup.map { "\($0) \(item.file.map { "\($0.size) \($0.name)" } ?? "")" }
         }
-        var account: [Key: Int64] = [:]
-        for item in shown { if let k = key(item), account[k] == nil { account[k] = item.row.accountID } }
-        return items.filter { item in
-            guard let k = key(item) else { return true }
-            guard let first = account[k] else {
-                account[k] = item.row.accountID
-                return true
+        var before: [String: Int64] = [:]
+        for item in shown { if let k = key(item) { before[k] = item.row.accountID } }
+        var out: [SearchItem] = []
+        var at: [String: (index: Int, accounts: Set<Int64>)] = [:]
+        for item in items.reversed() {
+            guard let k = key(item) else {
+                out.append(item)
+                continue
             }
-            return first == item.row.accountID
+            if let account = before[k], account != item.row.accountID { continue }
+            if let (i, accounts) = at[k], !accounts.contains(item.row.accountID) {
+                out[i].row.ids += item.row.ids
+                at[k]?.accounts.insert(item.row.accountID)
+            } else {
+                if at[k] == nil { at[k] = (out.count, [item.row.accountID]) }
+                out.append(item)
+            }
         }
+        return out.reversed()
     }
 
     /// A new question: the first page of what is typed now.

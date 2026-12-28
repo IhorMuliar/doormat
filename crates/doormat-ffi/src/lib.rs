@@ -157,6 +157,11 @@ pub struct MailRow {
     /// inbox rows. Never on junk.
     #[uniffi(default)]
     pub link: Option<LinkChip>,
+    /// The same only for copies of one mail in two of the owner's accounts
+    /// (one forwards to the other): the window shows them as one row. Never
+    /// on junk.
+    #[uniffi(default)]
+    pub copy_key: Option<String>,
 }
 
 /// A link in [`Letter::text`]: the UTF-8 bytes `start..end` of the text are
@@ -325,10 +330,6 @@ pub struct FileRow {
     pub row: MailRow,
     /// In `file.name`.
     pub name_marks: Vec<TextMark>,
-    /// The `Message-ID` of its mail: a copy forwarded to another of the
-    /// owner's accounts has the same.
-    #[uniffi(default)]
-    pub message_id: Option<String>,
 }
 
 /// A page of Files results, with the top senders of all the matching
@@ -586,6 +587,7 @@ fn row(m: MessageSummary, account: String) -> MailRow {
         junk_why: m.junk_why,
         can_unsubscribe: m.can_unsubscribe,
         file_name: m.file_name,
+        copy_key: m.copy_key.map(|k| format!("{k:016x}")),
         link: m.link.map(|l| LinkChip { label: l.label, url: l.url }),
     }
 }
@@ -679,7 +681,6 @@ fn file_rows(addresses: &[(i64, String)], hits: Vec<doormat_core::FileHit>) -> V
                 file: file(h.file),
                 row: row(h.message, account),
                 name_marks: marks(h.name_marks),
-                message_id: h.message_id,
             }
         })
         .collect()

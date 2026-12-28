@@ -429,7 +429,9 @@ public final class BoardModel: PanelPart {
         let limit = Self.limit
         worker.submit({ () -> Result<Snapshot, any Error> in
             Result {
-                let board = try core.board(limit: limit)
+                var board = try core.board(limit: limit)
+                board.dated = MailRow.mergingCopies(board.dated)
+                board.undated = MailRow.mergingCopies(board.undated)
                 let first = board.junk > 0 ? try core.junk(limit: 1).first?.id : nil
                 return Snapshot(board: board, firstJunk: first)
             }

@@ -75,6 +75,14 @@ fn position(p: Option<PagePosition>) -> Option<ListPosition> {
     })
 }
 
+/// A row with its copy key; junk has none, so it never stands in for mail.
+fn keyed(r: doormat_store::MessageRow, keys: &std::collections::HashMap<MessageId, u64>) -> MessageSummary {
+    let key = keys.get(&r.id).copied();
+    let mut m = MessageSummary::from_row(r);
+    m.copy_key = key.filter(|_| m.location != crate::Location::Junk);
+    m
+}
+
 fn marks(v: Vec<doormat_store::Mark>) -> Vec<Mark> {
     v.into_iter().map(|m| Mark { start: m.start, end: m.end }).collect()
 }
@@ -272,11 +280,12 @@ impl Local {
     /// does, so a link in it is not one click away.
     pub fn catch_up(&self, limit: u32) -> CoreResult<CatchUpList> {
         let store = self.store();
-        let (c, accounts, links) = store.snapshot(|s| {
+        let (c, accounts, links, keys) = store.snapshot(|s| {
             let c = s.catch_up(limit as usize)?;
             let ids: Vec<MessageId> = c.inbox.iter().filter(|r| r.code.is_none()).map(|r| r.id).collect();
             let links = s.links_of(&ids)?;
-            Ok((c, s.accounts()?, links))
+            let keys = s.copy_keys(&c.inbox.iter().map(|r| r.id).collect::<Vec<_>>())?;
+            Ok((c, s.accounts()?, links, keys))
         })?;
         drop(store);
         self.window.set(limit as usize, c.fingerprint);
@@ -284,6 +293,7 @@ impl Local {
         // `links` is in the rows' order, with some left out.
         let mut links = links.iter().peekable();
         for row in &mut inbox {
+            row.copy_key = keys.get(&MessageId(row.id)).copied();
             if let Some((_, l)) = links.next_if(|(id, _)| id.0 == row.id) {
                 row.link = useful_link(l);
             }
@@ -364,6 +374,7 @@ impl Local {
                 has_files,
                 file_name: m.attachments.iter().find(|(_, a)| !a.inline).and_then(|(_, a)| a.name.clone()),
                 link: None,
+                copy_key: None,
                 location: Location::from_role(m.role),
                 code: m.code,
                 until: crate::api::still_to_come(m.until),
@@ -527,14 +538,15 @@ impl Local {
         use doormat_store::ListKind;
         let now = crate::engine::system_now();
         let store = self.store();
-        let (b, counts, accounts) = store.snapshot(|s| {
+        let (b, counts, accounts, keys) = store.snapshot(|s| {
             let b = s.board(now, limit as usize)?;
             let counts = (s.count(ListKind::Inbox)?, s.count(ListKind::UnseenJunk)?, s.count(ListKind::Junk)?);
-            Ok((b, counts, s.accounts()?))
+            let keys = s.copy_keys(&b.dated.iter().chain(&b.undated).map(|r| r.id).collect::<Vec<_>>())?;
+            Ok((b, counts, s.accounts()?, keys))
         })?;
         Ok(BoardList {
-            dated: b.dated.into_iter().map(MessageSummary::from_row).collect(),
-            undated: b.undated.into_iter().map(MessageSummary::from_row).collect(),
+            dated: b.dated.into_iter().map(|r| keyed(r, &keys)).collect(),
+            undated: b.undated.into_iter().map(|r| keyed(r, &keys)).collect(),
             inbox_count: counts.0,
             unseen_junk_count: counts.1,
             junk_count: counts.2,
@@ -554,13 +566,14 @@ impl Local {
     ) -> CoreResult<SearchPage> {
         let o = store_options(options);
         let store = self.store();
-        let (rows, lines, senders, accounts, links) = store.snapshot(|s| {
+        let (rows, lines, senders, accounts, links, keys) = store.snapshot(|s| {
             let rows = s.search_with(query, &o, limit as usize, position(after))?;
             let ids: Vec<MessageId> = rows.iter().map(|r| r.id).collect();
             let lines = s.hit_lines(&ids, query)?;
             let senders = if after.is_none() { s.search_senders(query, &o, TOP_SENDERS)? } else { Vec::new() };
             let links = s.links_of(&ids)?;
-            Ok((rows, lines, senders, s.accounts()?, links))
+            let keys = s.copy_keys(&ids)?;
+            Ok((rows, lines, senders, s.accounts()?, links, keys))
         })?;
         drop(store);
         let address = |id: i64| accounts.iter().find(|a| a.id.0 == id).map(|a| a.address.clone()).unwrap_or_default();
@@ -570,7 +583,7 @@ impl Local {
                 let line = lines.iter().find(|l| l.id == r.id);
                 let link = links.iter().find(|(id, _)| *id == r.id).and_then(|(_, l)| useful_link(l));
                 let sender = r.sender_name.clone().filter(|n| !n.trim().is_empty()).or_else(|| r.sender_email.clone());
-                let summary = MessageSummary::from_row(r);
+                let summary = keyed(r, &keys);
                 SearchHit {
                     account_address: address(summary.account_id),
                     hit_line: line.map(|l| l.line.clone()).unwrap_or_else(|| summary.preview.clone()),
@@ -596,21 +609,21 @@ impl Local {
         limit: u32,
         after: Option<PagePosition>,
     ) -> CoreResult<Vec<FileHit>> {
-        let (rows, message_ids) = self.store().snapshot(|s| {
+        let (rows, keys) = self.store().snapshot(|s| {
             let rows = s.search_files_with(query, &store_options(options), limit as usize, position(after))?;
             let ids: Vec<MessageId> = rows.iter().map(|r| r.message.id).collect();
-            let message_ids = s.message_ids_of(&ids)?;
-            Ok((rows, message_ids))
+            let keys = s.copy_keys(&ids)?;
+            Ok((rows, keys))
         })?;
         Ok(rows
             .into_iter()
             .map(|r| {
                 let name_marks = r.name.as_deref().map(|n| marks(doormat_store::marks(n, query))).unwrap_or_default();
-                let message_id = message_ids.iter().find(|(id, _)| *id == r.message.id).map(|(_, h)| h.clone());
+                let mut hit = FileHit::from_row(r);
+                hit.message.copy_key = keys.get(&MessageId(hit.message.id)).copied();
                 FileHit {
                     name_marks,
-                    message_id,
-                    ..FileHit::from_row(r)
+                    ..hit
                 }
             })
             .collect())

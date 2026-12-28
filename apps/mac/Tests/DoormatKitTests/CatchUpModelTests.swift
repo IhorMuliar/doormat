@@ -91,6 +91,30 @@ struct CatchUpModelTests {
         #expect(!model.handle(.escape))
     }
 
+    // MARK: Copies
+
+    /// The bank's code (7) also came to the first letter's account, so 7 and
+    /// 1 are one mail in two accounts here.
+    @Test func copiesInTwoAccountsAreOneRowAndGoTogether() {
+        core.makeCopies(1, 7)
+        model.reload()
+        worker.drain()
+        #expect(ids == [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], "the older one, the original")
+        #expect(model.row(id: 1)?.id == 7 && model.row(id: 7)?.ids == [7, 1])
+        #expect(model.counts.inbox == 8)
+        select(7)
+        model.handle(.putAway)
+        worker.drain()
+        #expect(core.snapshot(of: 1)?.place == .archive && core.snapshot(of: 7)?.place == .archive)
+        model.handle(.takeBack)
+        worker.drain()
+        #expect(core.snapshot(of: 1)?.place == .inbox && core.snapshot(of: 7)?.place == .inbox)
+        model.putAwayFromNotification(1, copying: false)
+        worker.drain()
+        #expect(core.snapshot(of: 1)?.place == .archive && core.snapshot(of: 7)?.place == .archive, "from a banner too")
+        #expect(model.counts.inbox == 7)
+    }
+
     // MARK: Opening
 
     @Test func openingShowsTheTextAndMarksMatMailSeen() {

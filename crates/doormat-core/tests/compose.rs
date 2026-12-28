@@ -313,6 +313,49 @@ fn the_list_carries_the_file_name_and_the_link_but_never_a_junk_link() {
 }
 
 #[test]
+fn only_a_whole_copy_of_a_mail_has_its_key_and_invites_are_not_listed() {
+    let mut w = world();
+    let mut put = |remote: &str, gmail: bool, mailbox: &str, text: &str, url: &str| {
+        let file = |name: &str, mime: &str| AttachmentMeta {
+            remote_ref: name.into(),
+            name: Some(name.into()),
+            mime_type: mime.into(),
+            size: 10,
+            inline: false,
+        };
+        let m = FetchedMessage {
+            remote_id: remote.into(),
+            mailbox_ids: vec![mailbox.into()],
+            received_at: 1_800_000_000,
+            message_id: Some("one@shop.example".into()),
+            from: vec![addr("orders@shop.example")],
+            subject: "Order".into(),
+            attachments: vec![file("agenda.pdf", "application/pdf"), file("invite.ics", "text/calendar")],
+            ..Default::default()
+        };
+        let links = [Link { start: 0, end: 4, url: url.into() }];
+        let account = if gmail { w.gmail } else { w.jmap };
+        w.put(account, m, Body { links: &links, ..Body::text(text) })
+    };
+    let original = put("a", true, common::INBOX, "Open it", "https://shop.example/1");
+    let copy = put("b", false, common::INBOX, "Open it", "https://shop.example/1");
+    let other_text = put("c", false, common::INBOX, "Open this", "https://shop.example/1");
+    let other_link = put("d", false, common::INBOX, "Open it", "https://evil.example/1");
+    let list = w.local.catch_up(10).unwrap();
+    let key = |id: i64| list.inbox.iter().find(|r| r.id == id).unwrap().copy_key;
+    assert!(key(original).is_some());
+    assert_eq!(key(original), key(copy));
+    assert_ne!(key(original), key(other_text), "the same Message-ID is not enough");
+    assert_ne!(key(original), key(other_link), "nor the same text with another link");
+    let names = |q: &str| -> Vec<_> {
+        let page = w.local.file_page(q, &SearchOptions::default(), 20, None).unwrap();
+        page.files.into_iter().filter_map(|f| f.file.name).collect()
+    };
+    assert_eq!(names(""), ["agenda.pdf"; 4], "the invite is left out, the file beside it is not");
+    assert!(names("invite").contains(&"invite.ics".to_owned()), "typing finds it");
+}
+
+#[test]
 fn file_search_counts_senders_and_filters_by_one() {
     let mut w = world();
     let file = |n: u32| AttachmentMeta {

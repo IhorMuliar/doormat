@@ -199,6 +199,13 @@ const ROW_COLUMNS: &str = "m.id, m.account_id, m.received_at, m.sender_name, m.s
      CASE WHEN m.has_attachments THEN (SELECT f.name FROM attachments f \
      WHERE f.message_id = m.id AND f.inline = 0 ORDER BY f.id LIMIT 1) END";
 
+/// The list of every file (`search_files_with` with nothing typed) leaves
+/// out calendar invites: each is an "invite.ics" of its own and says
+/// nothing its mail does not, and there are many. The other files of the
+/// same mail are listed, and typing finds the invites too.
+const NOT_INVITE: &str =
+    "a.mime_type NOT IN ('text/calendar', 'application/ics') AND coalesce(a.name, '') NOT LIKE '%.ics'";
+
 /// How many columns [`ROW_COLUMNS`] has: columns selected after them start
 /// at this index.
 const ROW_WIDTH: usize = 16;
@@ -953,7 +960,7 @@ impl Store {
             format!(
                 "SELECT a.id FROM attachments a INDEXED BY attachments_files
                  CROSS JOIN messages s {SEARCH_INDEX} ON s.id = a.message_id
-                 WHERE a.inline = 0 AND (a.received_at, a.id) < (?1, ?2) AND ?4 IS NULL AND {OPTION_FILTER}
+                 WHERE a.inline = 0 AND (a.received_at, a.id) < (?1, ?2) AND ?4 IS NULL AND {OPTION_FILTER} AND {NOT_INVITE}
                  ORDER BY a.received_at DESC, a.id DESC LIMIT ?3"
             )
         };
@@ -1186,9 +1193,11 @@ impl Store {
              CROSS JOIN messages s ON s.id = a.message_id
              WHERE attachment_fts MATCH ?1 AND (?2 OR s.role IS NOT 0)"
         } else {
-            "SELECT a.received_at, a.id, s.sender_email, s.sender_name
-             FROM attachments a INDEXED BY attachments_files CROSS JOIN messages s ON s.id = a.message_id
-             WHERE a.inline = 0 AND ?1 IS NULL AND (?2 OR s.role IS NOT 0)"
+            &format!(
+                "SELECT a.received_at, a.id, s.sender_email, s.sender_name
+                 FROM attachments a INDEXED BY attachments_files CROSS JOIN messages s ON s.id = a.message_id
+                 WHERE a.inline = 0 AND ?1 IS NULL AND (?2 OR s.role IS NOT 0) AND {NOT_INVITE}"
+            )
         };
         self.snapshot(|s| {
             // Lower-cased address -> its group.
@@ -1219,16 +1228,32 @@ impl Store {
         })
     }
 
-    /// The `Message-ID` header of each of `ids` that has one. A copy of a
-    /// mail forwarded to another account keeps it.
-    pub fn message_ids_of(&self, ids: &[MessageId]) -> Result<Vec<(MessageId, String)>> {
-        let mut stmt = self.conn.prepare_cached("SELECT message_id_header FROM message_details WHERE message_id = ?1")?;
-        let mut out = Vec::with_capacity(ids.len());
+    /// A fingerprint of each of `ids` that is the same only for copies of one
+    /// mail: its `Message-ID`, sender, subject, readable text, links and
+    /// files. A mail one of the owner's accounts forwards to another keeps
+    /// all of them. None without a `Message-ID`. The whole mail and not only
+    /// its headers, because the sender chooses those: a mail that only
+    /// claims to be another must never stand in for it.
+    pub fn copy_keys(&self, ids: &[MessageId]) -> Result<HashMap<MessageId, u64>> {
+        use std::hash::{Hash, Hasher};
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT d.message_id_header, lower(m.sender_email), m.subject, d.body_text, d.links,
+                    (SELECT group_concat(name || char(1) || size, char(2)) FROM
+                       (SELECT coalesce(name, '') AS name, size FROM attachments
+                        WHERE message_id = m.id AND inline = 0 ORDER BY 1, 2))
+             FROM messages m JOIN message_details d ON d.message_id = m.id WHERE m.id = ?1",
+        )?;
+        let mut out = HashMap::with_capacity(ids.len());
         for id in ids {
-            let header: Option<String> = stmt.query_row([id.0], |r| r.get(0)).optional()?.flatten();
-            if let Some(h) = header.filter(|h| !h.trim().is_empty()) {
-                out.push((*id, h));
-            }
+            let parts: Option<[Option<String>; 6]> = stmt
+                .query_row([id.0], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?]))
+                .optional()?;
+            let Some(parts) = parts.filter(|p| p[0].as_deref().is_some_and(|h| !h.trim().is_empty())) else {
+                continue;
+            };
+            let mut h = std::hash::DefaultHasher::new();
+            parts.hash(&mut h);
+            out.insert(*id, h.finish());
         }
         Ok(out)
     }

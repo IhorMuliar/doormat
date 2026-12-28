@@ -203,6 +203,9 @@ pub struct MessageSummary {
     /// Its one useful link, only on the catch-up list's inbox rows (search
     /// hits have their own); never looked for in junk.
     pub link: Option<HitLink>,
+    /// The same only for copies of one mail in two of the owner's accounts
+    /// (`Store::copy_keys`): on the mat, the board and in results, not junk.
+    pub copy_key: Option<u64>,
     pub location: Location,
     /// The one-time code in the message (a sign-in or confirmation code),
     /// found when it was synced, to offer on the row and the notification.
@@ -239,6 +242,7 @@ impl MessageSummary {
             has_files: r.has_attachments,
             file_name: r.file_name,
             link: None,
+            copy_key: None,
             location: Location::from_role(r.role),
             code: r.code,
             until: still_to_come(r.until),
@@ -340,9 +344,6 @@ pub struct FileHit {
     /// Where the typed words match the file name (empty for an empty query
     /// or a file with no name).
     pub name_marks: Vec<Mark>,
-    /// The `Message-ID` of the mail it came with, which a copy forwarded to
-    /// another of the owner's accounts shares.
-    pub message_id: Option<String>,
 }
 
 impl FileHit {
@@ -364,7 +365,6 @@ impl FileHit {
                 inline: false,
             },
             message: MessageSummary::from_row(r.message),
-            message_id: None,
             name_marks: Vec::new(),
         }
     }

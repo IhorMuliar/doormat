@@ -113,13 +113,9 @@ and "newest first", which the owner had removed on 2026-12-28 (a sort, if
 one is wanted, has to be a real one). Two senders of one name show their
 addresses. A file's name is cut in its middle, because a service's names
 often differ only at the end, and its card says where the mail is only when
-that is not simply put away. A forwarded copy is not shown: the owner's
-Gmail forwards to another account and both keep the mail, which made 53 of
-658 files second copies. A copy has the same `Message-ID`, sender and subject in
-another account, with a file of the same name and size, and is never junk
-(`SearchModel.withoutCopies`). Sender, name and size alone are not enough:
-that rule hid 170 calendar invites, each an "invite.ics" of one size for a
-different meeting, and would let a forged mail hide a real file.
+that is not simply put away. Forwarded copies are
+one row, and calendar invites are not listed (see
+[forwarded copies](/decisions/forwarded-copies.md)).
 
 ## No bar of buttons, no key hints
 

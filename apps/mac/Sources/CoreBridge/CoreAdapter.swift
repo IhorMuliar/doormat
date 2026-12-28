@@ -291,7 +291,7 @@ public enum Convert {
               subject: r.subject, preview: r.preview, receivedAt: r.receivedAt, seen: r.seen, flagged: r.flagged,
               hasAttachment: r.hasAttachment, place: place(r.place), code: r.code, until: r.until, junkWhy: r.junkWhy,
               canUnsubscribe: r.canUnsubscribe, accountID: r.accountId, fileName: r.fileName,
-              link: r.link.map { .make(label: $0.label, url: $0.url) })
+              link: r.link.map { .make(label: $0.label, url: $0.url) }, copyKey: r.copyKey)
     }
 
     public static func file(_ f: DoormatCore.MailFile) -> DoormatKit.MailFile {
@@ -334,7 +334,7 @@ public enum Convert {
     }
 
     public static func fileRow(_ f: DoormatCore.FileRow) -> DoormatKit.FileRow {
-        .make(file: file(f.file), row: row(f.row), nameMarks: f.nameMarks.map(mark), messageID: f.messageId)
+        .make(file: file(f.file), row: row(f.row), nameMarks: f.nameMarks.map(mark))
     }
 
     public static func draft(_ d: DoormatCore.Draft) -> DoormatKit.Draft {

@@ -3,7 +3,7 @@ import Foundation
 public enum Place: Sendable { case inbox, junk, archive, trash, sent, other }
 public struct MailRow: Identifiable, Equatable, Sendable {
   public var id: Int64            // the row's newest message
-  public var ids: [Int64]         // every message the row stands for (one, for now)
+  public var ids: [Int64]         // every message the row stands for: this one, and its copies in the owner's other accounts
   public var account: String      // the account's address
   public var senderName: String   // display name, or the address when there is none
   public var senderEmail: String
@@ -21,6 +21,7 @@ public struct MailRow: Identifiable, Equatable, Sendable {
   public var accountID: Int64 = 1        // the account's id: small, never reused; its address's colour
   public var fileName: String? = nil     // its first file's name
   public var link: LinkChip? = nil       // its one useful link; only on the catch-up list's inbox rows, never on junk
+  public var copyKey: String? = nil      // the same only for copies of one mail in two accounts; never on junk
 }
 public struct MailLink: Equatable, Sendable { public var start: Int; public var end: Int; public var url: String }  // UTF-8 byte range in Letter.text
 public struct MailFile: Equatable, Sendable { public var name: String; public var mimeType: String; public var size: Int64; public var id: Int64 = 0 }  // id: for fetchFile/cachedFile
@@ -63,7 +64,6 @@ public struct FileRow: Identifiable, Equatable, Sendable {
   public var file: MailFile
   public var row: MailRow
   public var nameMarks: [TextMark]
-  public var messageID: String? = nil  // its mail's Message-ID: a copy forwarded to another account has the same
   public var id: Int64 { file.id }
 }
 public struct FilePage: Equatable, Sendable { public var files: [FileRow]; public var senders: [SenderCount] }  // senders: first page only, top 4

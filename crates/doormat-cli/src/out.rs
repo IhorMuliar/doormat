@@ -285,6 +285,7 @@ mod tests {
             has_files: false,
             file_name: None,
             link: None,
+            copy_key: None,
             location: Location::Inbox,
             code: None,
             until: None,

@@ -701,23 +701,22 @@ final class TimedWorker: CoreWorker {
     }
 
     @Test func aFileIsHiddenOnlyAsTheForwardedCopyOfTheSameMail() {
-        func item(_ id: Int64, account: Int64, mail: String?, name: String = "receipt.pdf", place: Place = .archive,
-                  sender: String = "shop@example.org") -> SearchItem {
-            let row = MailRow.make(id: id, ids: [id], account: "a\(account)", senderName: "Shop", senderEmail: sender,
+        func item(_ id: Int64, account: Int64, key: String?, place: Place = .archive) -> SearchItem {
+            let row = MailRow.make(id: id, ids: [id], account: "a\(account)", senderName: "Shop", senderEmail: "shop@example.org",
                                    subject: "", preview: "", receivedAt: Date(timeIntervalSince1970: 0), seen: true, flagged: false,
-                                   hasAttachment: true, place: place, accountID: account)
-            return SearchItem(file: .make(file: .make(name: name, mimeType: "", size: 10, id: id), row: row, nameMarks: [], messageID: mail))
+                                   hasAttachment: true, place: place, accountID: account, copyKey: key)
+            return SearchItem(file: .make(file: .make(name: "receipt.pdf", mimeType: "", size: 10, id: id), row: row, nameMarks: []))
         }
         func shown(_ items: [SearchItem], after: [SearchItem] = []) -> [Int64] {
             SearchModel.withoutCopies(items, of: after).map(\.id)
         }
-        let first = item(1, account: 1, mail: "m")
-        #expect(shown([first, item(2, account: 2, mail: "m")]) == [1])
-        #expect(shown([item(2, account: 2, mail: "m")], after: [first]) == [], "on the next page too")
-        #expect(shown([first, item(2, account: 2, mail: "other")]) == [1, 2], "another mail that only looks the same")
-        #expect(shown([first, item(2, account: 1, mail: "m")]) == [1, 2], "twice in one mail")
-        #expect(shown([first, item(2, account: 2, mail: nil)]) == [1, 2])
-        #expect(shown([item(3, account: 2, mail: "m", sender: "other@example.org"), first]) == [3, 1], "a reused Message-ID")
-        #expect(shown([item(3, account: 2, mail: "m", place: .junk), first]) == [3, 1], "junk hides nothing")
+        let copy = item(2, account: 2, key: "m"), original = item(1, account: 1, key: "m")
+        #expect(shown([copy, original]) == [1], "the original stays")
+        #expect(SearchModel.withoutCopies([copy, original]).first?.row.ids == [1, 2])
+        #expect(shown([original], after: [copy]) == [], "on the next page too")
+        #expect(shown([copy, item(1, account: 1, key: "other")]) == [2, 1], "a mail that only looks the same")
+        #expect(shown([copy, item(1, account: 2, key: "m")]) == [2, 1], "twice in one mail")
+        #expect(shown([item(3, account: 2, key: "m", place: .junk), original]) == [3, 1], "junk hides nothing")
+        #expect(shown([item(3, account: 2, key: "m", place: .inbox), original]) == [3, 1], "another place is another state")
     }
 }

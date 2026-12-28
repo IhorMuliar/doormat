@@ -224,7 +224,7 @@ public final class CatchUpModel {
     }
 
     public func row(id: Int64) -> MailRow? {
-        rows.first { $0.id == id }
+        rows.first { $0.id == id } ?? rows.first { $0.ids.contains(id) }
     }
 
     // MARK: Life cycle
@@ -278,7 +278,7 @@ public final class CatchUpModel {
         let allJunk = showsAllJunk
         worker.submit({ () -> Result<CatchUp, any Error> in
             Result {
-                let snapshot = try core.catchUpSnapshot(limit: limit)
+                let snapshot = try core.catchUpSnapshot(limit: limit).mergingCopies()
                 guard allJunk else { return snapshot }
                 // The mat as read, then every junk message.
                 let mat = snapshot.rows.filter { $0.place != .junk }
@@ -385,7 +385,7 @@ public final class CatchUpModel {
     /// the mat). Its counts follow.
     public func putBack(_ row: MailRow) {
         if let current = self.row(id: row.id) {
-            rows.removeAll { $0.id == row.id }
+            rows.removeAll { $0.id == current.id }
             if current.place == .junk { counts.junkUnseen = max(0, counts.junkUnseen - 1) } else { counts.inbox = max(0, counts.inbox - 1) }
         }
         insertSorted(row)
@@ -631,7 +631,7 @@ public final class CatchUpModel {
         if let current = self.row(id: row.id) {
             // Still listed (a rescue on the mat): take it out of where it is now.
             seenNow = current.seen
-            rows.removeAll { $0.id == row.id }
+            rows.removeAll { $0.id == current.id }
             if current.place == .junk { counts.junkUnseen = max(0, counts.junkUnseen - 1) } else { counts.inbox = max(0, counts.inbox - 1) }
         }
         insertSorted(row)
@@ -761,6 +761,8 @@ public final class CatchUpModel {
     /// Selects and opens a listed row, as a click would.
     private func reveal(_ id: Int64) {
         releaseHold()
+        // A copy's row is the original's.
+        let id = row(id: id)?.id ?? id
         select(id)
         if openID != id { open(id) }
     }
@@ -771,7 +773,14 @@ public final class CatchUpModel {
     private func checkSingleStillWaiting() {
         guard let shown = single else { return }
         if let listed = row(id: shown.id) {
-            if listed.place != .inbox { finishSingle() } else if listed != shown { single = listed }
+            if listed.place != .inbox {
+                finishSingle()
+            } else if listed.id == shown.id {
+                if listed != shown { single = listed }
+            } else if shown.ids != listed.ids {
+                // Shown as itself, but acted on with its copies.
+                single?.ids = listed.ids
+            }
             return
         }
         let core = self.core
@@ -823,6 +832,9 @@ public final class CatchUpModel {
                 self.remove(shown, byOwner: false)
                 self.counts.inbox = max(0, self.counts.inbox - 1)
                 self.recordDone(.putAway, row: shown, at: place)
+                // Its copies in the other accounts go with it.
+                let copies = shown.ids.filter { $0 != id }
+                if !copies.isEmpty { self.send(.putAway, copies) }
                 self.showToast(code.map { "Copied \($0) and put away." } ?? "Put away. Search finds it.", canTakeBack: true)
                 self.statusChanged()
                 self.mailChanged()
@@ -879,7 +891,7 @@ public final class CatchUpModel {
     // MARK: Helpers
 
     private func index(of id: Int64) -> Int? {
-        rows.firstIndex { $0.id == id }
+        rows.firstIndex { $0.id == id } ?? rows.firstIndex { $0.ids.contains(id) }
     }
 
     /// Removes a row. When it was the selected one, the selection moves on
@@ -952,18 +964,29 @@ public final class CatchUpModel {
     private func applyList(_ newRows: [MailRow], counts newCounts: Counts) {
         let before = selectedID
         let shownBefore = hasLoaded
+        var sameMail = false
         let oldIndex = selectedID.flatMap(index(of:))
         if newRows != rows { rows = newRows }
         if loadProblem != nil { loadProblem = nil }
         if !hasLoaded { hasLoaded = true }
-        if let id = selectedID, index(of: id) != nil {
-            // The same letter stays selected wherever it moved.
+        if let id = selectedID, let i = index(of: id) {
+            // The same letter stays selected wherever it moved, and when it
+            // turned out to be a copy, as the row that now stands for it.
+            let now = rows[i].id
+            if now != id {
+                sameMail = true
+                if openID == id {
+                    letters[now] = letters[id]
+                    openID = now
+                }
+                select(now)
+            }
         } else {
             select(rows.isEmpty ? nil : rows[min(oldIndex ?? 0, rows.count - 1)].id)
         }
         if let id = openID, index(of: id) == nil, single?.id != id { close() }
 
-        if selectedID != before, selectedID != nil, shownBefore {
+        if selectedID != before, selectedID != nil, shownBefore, !sameMail {
             // The sync moved the selection, not the owner (or put one into a
             // list that was empty): hold the keys that act on it until it has
             // been on screen for a moment. Not on the very first list.
