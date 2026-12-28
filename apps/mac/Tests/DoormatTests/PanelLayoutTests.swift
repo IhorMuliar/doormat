@@ -78,9 +78,9 @@ final class TestPanel {
     var activations: Int { activationCount.value }
     private let activationCount = Count()
 
-    init(noAccount: Bool = false) {
+    init(noAccount: Bool = false, sample: Sample = .desk) {
         _ = NSApplication.shared
-        core = FakeMailCore(sample: .desk, now: Date(), syncError: noAccount ? SyncState.noAccount : nil,
+        core = FakeMailCore(sample: sample, now: Date(), syncError: noAccount ? SyncState.noAccount : nil,
                             storeID: "layout-\(UUID().uuidString)")
         let clock = self.clock
         list = CatchUpModel(core: core, worker: worker, toastDuration: .seconds(3600), now: { clock.now })

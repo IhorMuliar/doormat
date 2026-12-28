@@ -228,7 +228,7 @@ impl PushHub {
                 .spawn(move || run(shared, news, key))
             {
                 Ok(t) => self.thread = Some(t),
-                Err(e) => eprintln!("doormat-sync: cannot start the push thread: {e}"),
+                Err(e) => crate::health::log(&format!("cannot start the push thread: {e}")),
             }
         }
         self.thread.is_some()
@@ -314,7 +314,7 @@ fn run(shared: Arc<HubShared>, news: News, network_key: Option<String>) {
     let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("doormat-sync: cannot start the push runtime: {e}");
+            crate::health::log(&format!("cannot start the push runtime: {e}"));
             return;
         }
     };

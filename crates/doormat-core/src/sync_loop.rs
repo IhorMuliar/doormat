@@ -21,7 +21,7 @@
 //!   the job is kept and tried again every [`LoopOptions::busy_retry`],
 //!   reported as busy, since a sync of this database is in fact running.
 //! - **Errors** (offline, a refused password): reported in the state as a
-//!   short caption, with the full reason on standard error; the next timed
+//!   short caption, with the full reason in [`crate::health::log`]; the next timed
 //!   pass waits twice as long after each failed one in a row, up to
 //!   [`LoopOptions::max_backoff`]. A wake still runs at once. Nothing ends
 //!   the thread but [`SyncLoop::stop`].
@@ -95,6 +95,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::api::{AccountInfo, ErrorKind};
 use crate::push::{PushHub, PushNotice, PushNoticeKind, PushStatus, gave_up_wait};
 use crate::facade::{CoreError, CoreResult};
+use crate::health::{self, log};
 use crate::local::lock;
 use crate::syncer::{Cancel, Connector, PushOffer, Syncer};
 
@@ -109,7 +110,7 @@ pub struct SyncState {
     pub last_success: Option<SystemTime>,
     /// What is wrong, in a few words for a caption: the captions of
     /// [`caption`], [`NO_ACCOUNT`], [`unsent`] and [`refused`], distinct ones joined with
-    /// " · ". The full reasons go to standard error. `None` when all is
+    /// " · ". The full reasons go to [`crate::health::log`]. `None` when all is
     /// well.
     pub error: Option<String>,
 }
@@ -713,14 +714,8 @@ pub fn refused(n: u64) -> String {
 /// The caption for one account's failure; the full reason goes to the log.
 fn account_caption(o: &crate::SyncOutcome) -> Option<String> {
     let e = o.result.as_ref().err()?;
-    log(&format!("{}: {}", o.address, e.message));
+    log(&format!("account {}: {}", o.account_id, e.message));
     Some(caption(e.kind, &o.address))
-}
-
-/// The detailed reason for a failure, on standard error (which the app's
-/// unified log collects when it runs under launchd or Xcode).
-fn log(detail: &str) {
-    eprintln!("doormat-sync: {detail}");
 }
 
 /// The state's error: every distinct caption among the parts, joined with
@@ -989,11 +984,15 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
                 report.push(n);
                 match &n.kind {
                     PushNoticeKind::Connected => {
+                        health::push_connected();
                         push_reasons.remove(&n.account_id);
                     }
                     PushNoticeKind::Lost { reason, .. } | PushNoticeKind::GaveUp { reason, .. } => {
+                        health::push_lost();
+                        log(&format!("account {}: push: {reason}", n.account_id));
                         push_reasons.insert(n.account_id, reason.clone());
                     }
+                    PushNoticeKind::NetworkChanged => health::network_changed(),
                     _ => {}
                 }
             }
@@ -1066,6 +1065,9 @@ fn run<C: Connector>(mut syncer: Syncer<C>, observer: &dyn SyncObserver, shared:
             report.changed();
         } else if syncer.foreign_change().unwrap_or(false) {
             report.changed();
+        }
+        if job.is_pass() && !matches!(result, Err(CoreError::Stopped | CoreError::Busy)) {
+            health::pass(result.as_ref().map_or(true, |all| all.iter().any(|o| o.result.is_err())));
         }
         let now = Instant::now();
         let mut ok: Vec<i64> = Vec::new();

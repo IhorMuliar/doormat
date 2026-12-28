@@ -162,7 +162,7 @@ final class BoardView: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     /// Headings are not drawn as selected or hovered.
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        if case .heading = items[row] { return PlainRowView() }
-        return PanelRowView()
+        if case .heading = items[row] { return PlainRowView.reused(in: tableView) }
+        return PanelRowView.reused(in: tableView)
     }
 }

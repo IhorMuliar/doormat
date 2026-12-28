@@ -428,7 +428,22 @@ class PanelButton: NSButton {
 /// under the row). Labels in system colours turn white on the accent by
 /// themselves (the row's interior background style); cells with their own
 /// colours follow `backgroundStyle`.
-final class PanelRowView: NSTableRowView {
+final class PanelRowView: NSTableRowView, ReusedRowView {
+    /// How many exist and how many were ever made, for the health line and
+    /// the reuse test. Views are made and freed on the main thread.
+    nonisolated(unsafe) private(set) static var live = 0
+    nonisolated(unsafe) private(set) static var made = 0
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        Self.live += 1
+        Self.made += 1
+    }
+
+    required init?(coder: NSCoder) { fatalError("PanelRowView is built in code") }
+
+    deinit { Self.live -= 1 }
+
     /// Whether the selection is drawn in the accent (the keys are here).
     var focused = true {
         didSet { if oldValue != focused { needsDisplay = true; updateBackgroundStyle() } }
@@ -453,9 +468,27 @@ final class PanelRowView: NSTableRowView {
 
 /// A row view that never draws a selection or emphasis: the open letter
 /// and the composer under a row.
-final class PlainRowView: NSTableRowView {
+final class PlainRowView: NSTableRowView, ReusedRowView {
     override func drawSelection(in dirtyRect: NSRect) {}
     override var isEmphasized: Bool { get { false } set {} }
+}
+
+/// A row view taken from the table's reuse queue. A delegate must never
+/// return a new row view each time: AppKit then keeps every one a scroll or
+/// a new row pushes out, for as long as the table lives (500 of them held
+/// 13 MB after two weeks), and setting an identifier without taking the
+/// view back from the queue is worse, as the cells stay with it.
+@MainActor
+protocol ReusedRowView: NSTableRowView {}
+
+extension ReusedRowView {
+    static func reused(in table: NSTableView) -> Self {
+        let id = NSUserInterfaceItemIdentifier(String(describing: Self.self))
+        if let view = table.makeView(withIdentifier: id, owner: nil) as? Self { return view }
+        let view = Self(frame: .zero)
+        view.identifier = id
+        return view
+    }
 }
 
 // MARK: - SwiftUI

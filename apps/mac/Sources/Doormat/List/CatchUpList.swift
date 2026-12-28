@@ -179,9 +179,9 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     /// The letter and composer rows are never drawn as selected.
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         switch items[row] {
-        case .letter, .composer: return PlainRowView()
+        case .letter, .composer: return PlainRowView.reused(in: tableView)
         default:
-            let view = PanelRowView()
+            let view = PanelRowView.reused(in: tableView)
             view.focused = focused
             return view
         }

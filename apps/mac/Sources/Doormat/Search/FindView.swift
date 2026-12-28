@@ -303,5 +303,7 @@ private final class ResultsSource: NSObject, NSTableViewDataSource, NSTableViewD
     /// Selection belongs to the model; the table only shows it.
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
 
-    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { PanelRowView() }
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        PanelRowView.reused(in: tableView)
+    }
 }

@@ -14,6 +14,9 @@ import Foundation
 ///   the app's own (`~/Library/Caches/Doormat` for the owner's build,
 ///   `~/Library/Caches/<bundle id>` for any other, so the test build never
 ///   shares the owner's).
+/// - `DOORMAT_LOGS=path`: write the health line and the errors there (see
+///   `HealthLog`); the owner's build does without it, any other only with it.
+///   `DOORMAT_HEALTH_INTERVAL=seconds`: time between two lines (default 3600).
 /// - `--fake-core` or `DOORMAT_CORE=fake`: the in-memory fake core instead;
 ///   `DOORMAT_FAKE_ROWS=N`, `DOORMAT_FAKE_ARRIVE=seconds`,
 ///   `DOORMAT_FAKE_ARRIVE_BATCH=N` (letters per arrival) and
@@ -48,6 +51,10 @@ struct LaunchOptions {
     var keychain: String?
     var syncInterval: Double
     var caches: String
+    /// Where the health line and the errors go; nil keeps neither.
+    var logs: String?
+    /// Seconds between two health lines.
+    var healthInterval: Double
     var measure: Bool
     var bench: Bench.Mode?
 
@@ -79,6 +86,8 @@ struct LaunchOptions {
         keychain = env["DOORMAT_KEYCHAIN"]
         syncInterval = env["DOORMAT_SYNC_INTERVAL"].flatMap(Double.init).map { max(1, $0) } ?? 60
         caches = env["DOORMAT_CACHES"] ?? Self.cachesFolder(bundleID: bundleID)
+        logs = env["DOORMAT_LOGS"] ?? (systemIntegration ? Self.logsFolder : nil)
+        healthInterval = env["DOORMAT_HEALTH_INTERVAL"].flatMap(Double.init).map { max(1, $0) } ?? 3600
         measure = bench != nil || arguments.contains("--measure") || env["DOORMAT_MEASURE"] == "1"
     }
 
@@ -86,6 +95,10 @@ struct LaunchOptions {
     static var defaultDatabase: String {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/Doormat/doormat.db").path
+    }
+
+    static var logsFolder: String {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Doormat").path
     }
 
     /// The app's own caches folder: the core's default for the owner's
