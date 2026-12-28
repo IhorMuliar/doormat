@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var status: StatusItemController?
     private var hotKey: HotKey?
     private var bench: Bench?
+    private var health: HealthLog?
     private var reportedReady = false
     private var wakeObserver: (any NSObjectProtocol)?
 
@@ -31,6 +32,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         LaunchMarks.mark("willFinish")
         NSApp.setActivationPolicy(.prohibited)
         Self.turnOffAutoFillHeuristics()
+        // Before the core starts, so its first failure is kept too.
+        if let logs = options.logs { HealthLog.keepErrors(in: URL(fileURLWithPath: logs)) }
         center = options.systemIntegration
             ? SystemBannerCenter()
             : InMemoryBannerCenter(permission: options.fakePermission, answer: .allowed)
@@ -92,7 +95,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Every show asks for a pass (which also reconnects the push
         // streams), so the list is fresh and an account just added in the
         // terminal shows at once.
-        panel.onShow = { [weak model, weak announcer] in
+        panel.onShow = { [weak self, weak model, weak announcer] in
+            self?.health?.panelShows += 1
             model?.checkNow()
             announcer?.refreshPermission()
         }
@@ -139,6 +143,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the app exits anyway (a stuck Keychain prompt or a store still
     /// opening).
     func applicationWillTerminate(_ notification: Notification) {
+        health?.quit()
         panel?.router.compose.saveForQuit()
         _ = model?.finishPendingWork(timeout: .milliseconds(1500))
         guard let core else { return }
@@ -161,8 +166,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated {
                 NSApp.mainMenu = Self.mainMenu()
                 self?.panel?.prepareForFirstUse()
+                self?.startHealthLog()
             }
         }
+    }
+
+    /// After launch, so it costs the launch nothing and the first line shows
+    /// the app ready to use.
+    private func startHealthLog() {
+        guard let logs = options.logs else { return }
+        let health = HealthLog(folder: logs, database: options.database)
+        health.listRows = { [weak model] in model?.rows.count ?? 0 }
+        health.start(every: options.healthInterval)
+        self.health = health
     }
 
     /// Prints the launch time once the first list is on the panel.

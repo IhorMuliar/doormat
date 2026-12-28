@@ -166,16 +166,16 @@ The requirement is "clean". The interaction prototype
 (`prototypes/ux-doormat.html`) stays the behaviour spec; its fonts, colours
 and spacing were placeholders.
 
-The owner chose the "Spotlight" look out of three
-(`prototypes/visual-directions.html`). It is drawn out in full in
-`prototypes/visual-spotlight.html` and built into the Mac app:
+The look is "Cards", chosen by the owner on 2026-12-28 on a clickable
+prototype (`prototypes/visual-cards.html`), after two weeks with a
+translucent one in which mails were hard to tell apart and hard to read:
 
-- The panel is one translucent system material, and the search line is the
-  largest thing on it.
-- Rows sit straight on the material, and the selection is the system's
-  filled accent.
-- It uses system fonts and colours only, follows light and dark, and keeps
-  every line of text on one 16-point edge.
+- Every mail is a card on an opaque panel, its subject the largest thing on
+  it. An open mail is one card with its letter and its reply.
+- Each of the owner's addresses has its own colour, so the inbox a mail came
+  to is seen at once.
+- The selected card is blue, whatever the system's accent colour.
+- No avatars, and nothing translucent: the owner rejected both.
 
 Every value lives in one theme file, `apps/mac/Sources/Doormat/Theme.swift`.
 The values and their reasons are in

@@ -373,22 +373,35 @@ final class AddressLabel: NSView {
 ///
 /// The card is a view with a background colour, not drawing, so a row keeps
 /// no bitmap for it.
-final class CardRowView: NSTableRowView {
+final class CardRowView: NSTableRowView, ReusedRowView {
     enum Shape { case whole, top, middle, bottom }
 
-    var shape: Shape { didSet { if oldValue != shape { update(); needsLayout = true } } }
-    private let junk: Bool
-    private let card = FillView(nil, radius: Theme.Radius.card)
+    /// How many exist and how many were ever made, for the health line and
+    /// the reuse test. Views are made and freed on the main thread.
+    nonisolated(unsafe) private(set) static var live = 0
+    nonisolated(unsafe) private(set) static var made = 0
 
-    init(shape: Shape = .whole, junk: Bool = false) {
-        self.shape = shape
-        self.junk = junk
-        super.init(frame: .zero)
+    var shape = Shape.whole { didSet { if oldValue != shape { update(); needsLayout = true } } }
+    private var junk = false { didSet { if oldValue != junk { update() } } }
+    private let card = FillView(Theme.Color.card, radius: Theme.Radius.card)
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        Self.live += 1
+        Self.made += 1
         addSubview(card)
-        update()
     }
 
     required init?(coder: NSCoder) { fatalError("CardRowView is built in code") }
+
+    deinit { Self.live -= 1 }
+
+    static func reused(in table: NSTableView, shape: Shape, junk: Bool = false) -> CardRowView {
+        let view = reused(in: table)
+        view.shape = shape
+        view.junk = junk
+        return view
+    }
 
     /// The space under the card, which its last part has.
     static func gap(_ shape: Shape) -> CGFloat { shape == .whole || shape == .bottom ? Theme.cardGap : 0 }
@@ -419,7 +432,25 @@ final class CardRowView: NSTableRowView {
 }
 
 /// A group's heading, on the panel between cards.
-final class PlainRowView: NSTableRowView {
+final class PlainRowView: NSTableRowView, ReusedRowView {
     override func drawSelection(in dirtyRect: NSRect) {}
     override var isEmphasized: Bool { get { false } set {} }
+}
+
+/// A row view taken from the table's reuse queue. A delegate must never
+/// return a new row view each time: AppKit then keeps every one a scroll or
+/// a new row pushes out, for as long as the table lives (500 of them held
+/// 13 MB after two weeks), and setting an identifier without taking the
+/// view back from the queue is worse, as the cells stay with it.
+@MainActor
+protocol ReusedRowView: NSTableRowView {}
+
+extension ReusedRowView {
+    static func reused(in table: NSTableView) -> Self {
+        let id = NSUserInterfaceItemIdentifier(String(describing: Self.self))
+        if let view = table.makeView(withIdentifier: id, owner: nil) as? Self { return view }
+        let view = Self(frame: .zero)
+        view.identifier = id
+        return view
+    }
 }

@@ -128,6 +128,16 @@ sources:
   and 1.5 ms (400 rows), and an open to 3-4 ms.[^measured] A table also
   reuses cells, which is why the board and search results use the same kind
   of table.[^parts]
+- **Row views come from the table's reuse queue.** AppKit never frees a
+  row view that a scroll, new mail or a new answer pushes out when
+  `rowViewForRow` made a new one: it stays in the table's
+  `_rowViewPurgatory`, about 25 KB each once drawn. The build of 2026-12-12
+  held 500 of them, 13 MB, after 15 days, and one scroll through a
+  500-row list added 11 MB. Every delegate therefore returns
+  `reused(in:)`, which takes the view back with `makeView`; setting an
+  identifier without taking it back is worse (the cells stay too, 291 MB
+  in the test that ends at 16 MB with reuse). `RowViewReuseTests` counts
+  them, and so does the [health record](/decisions/health-log.md).
 - **SwiftUI only where it is cheap.** The toast and the empty state change
   rarely and each redraws alone, so they stay SwiftUI as the stack decision
   intends.[^stack] The caption and the action bar were SwiftUI too, until

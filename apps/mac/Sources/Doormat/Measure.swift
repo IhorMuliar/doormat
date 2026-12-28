@@ -144,6 +144,8 @@ enum ProcessStats {
     struct Usage {
         /// The figure Activity Monitor shows as Memory.
         var footprintBytes: UInt64
+        /// The highest it has been since launch.
+        var peakBytes: UInt64
         var residentBytes: UInt64
         var cpuSeconds: Double
         var wakeups: UInt64
@@ -162,6 +164,7 @@ enum ProcessStats {
         let ticks = Double(info.ri_user_time + info.ri_system_time)
         return Usage(
             footprintBytes: info.ri_phys_footprint,
+            peakBytes: info.ri_lifetime_max_phys_footprint,
             residentBytes: info.ri_resident_size,
             cpuSeconds: ticks * Double(timebase.numer) / Double(timebase.denom) / 1e9,
             wakeups: info.ri_pkg_idle_wkups + info.ri_interrupt_wkups)

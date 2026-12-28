@@ -235,9 +235,9 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         switch items[row] {
-        case .junkHeading: return PlainRowView()
-        case .row(let mail, _): return CardRowView(shape: shape(row), junk: mail.place == .junk)
-        case .letter, .composer: return CardRowView(shape: shape(row))
+        case .junkHeading: return PlainRowView.reused(in: tableView)
+        case .row(let mail, _): return CardRowView.reused(in: tableView, shape: shape(row), junk: mail.place == .junk)
+        case .letter, .composer: return CardRowView.reused(in: tableView, shape: shape(row))
         }
     }
 

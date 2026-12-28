@@ -32,6 +32,7 @@ pub mod engine;
 mod facade;
 pub mod files;
 pub mod google;
+pub mod health;
 mod local;
 pub mod measure;
 mod netwatch;

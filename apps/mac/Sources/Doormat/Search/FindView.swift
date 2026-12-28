@@ -302,6 +302,6 @@ private final class ResultsSource: NSObject, NSTableViewDataSource, NSTableViewD
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        CardRowView(junk: items[row].row.place == .junk)
+        CardRowView.reused(in: tableView, shape: .whole, junk: items[row].row.place == .junk)
     }
 }

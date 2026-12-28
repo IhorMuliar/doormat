@@ -698,6 +698,33 @@ impl MailCore {
     }
 }
 
+/// What the sync has been doing since the process started, for the app's
+/// health line.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct HealthCounters {
+    pub passes: u64,
+    pub failed_passes: u64,
+    pub push_connects: u64,
+    pub push_losses: u64,
+    pub network_changes: u64,
+    /// Failures written to standard error.
+    pub errors: u64,
+}
+
+/// The counters now. Needs no open store.
+#[uniffi::export]
+pub fn health_counters() -> HealthCounters {
+    let c = doormat_core::health::counters();
+    HealthCounters {
+        passes: c.passes,
+        failed_passes: c.failed_passes,
+        push_connects: c.push_connects,
+        push_losses: c.push_losses,
+        network_changes: c.network_changes,
+        errors: c.errors,
+    }
+}
+
 #[uniffi::export]
 impl MailCore {
     /// Opens the store at `path`, creating it and its folder if needed and
@@ -1053,7 +1080,7 @@ impl MailCore {
     /// that fails is logged; the rows then simply come again.
     pub fn acknowledge_arrivals(&self, ids: Vec<i64>) {
         if let Err(e) = self.local.acknowledge_arrivals(&ids) {
-            eprintln!("doormat: acknowledging arrivals: {e}");
+            doormat_core::health::log(&format!("acknowledging arrivals: {e}"));
         }
     }
 

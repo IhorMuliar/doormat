@@ -403,7 +403,7 @@ pub(crate) fn rotation_hook(
         let current = match secrets.get(&address) {
             Ok(item) => item,
             Err(e) => {
-                eprintln!("doormat-sync: {address}: reading the Google sign-in before storing its renewal failed: {e}");
+                crate::health::log(&format!("Google sign-in of {address}: reading the Google sign-in before storing its renewal failed: {e}"));
                 return;
             }
         };
@@ -411,12 +411,12 @@ pub(crate) fn rotation_hook(
             stored == replaced && named.as_deref().is_none_or(|n| n == client)
         });
         if !still {
-            eprintln!("doormat-sync: {address}: a newer sign-in is stored; the renewed token of the old one is dropped");
+            crate::health::log(&format!("Google sign-in of {address}: a newer one is stored; the renewed token of the old one is dropped"));
             return;
         }
         let scope = current.as_ref().and_then(stored_scope).or_else(|| scope.clone());
         if let Err(e) = secrets.set(&address, &wrap_refresh_token(token, &client, scope.as_deref())) {
-            eprintln!("doormat-sync: {address}: storing the renewed Google sign-in failed: {e}");
+            crate::health::log(&format!("Google sign-in of {address}: storing the renewed Google sign-in failed: {e}"));
         }
     })
 }
