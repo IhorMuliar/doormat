@@ -79,8 +79,6 @@ on, and 7 for the letter and for a card's main text.[^tests]
   look for one there.
 - **A chip or Files when on** is inverted (text colour as fill), so blue
   stays the selection's and Send's.
-- **The reply's text** has a blue edge while it has the keys; the card above
-  it stays blue.
 
 ## The mat and the board are two tabs
 
@@ -94,6 +92,18 @@ board is therefore read while the mat is on screen too
 (`BoardModel.isCountOnScreen`), and still never while the panel is hidden.
 Where neither is on screen (results, a letter on its own, new mail) the
 place holds a plain caption.
+
+## Writing
+
+A new email is From, To and Subject, a 42-point line each with a hairline
+under it, and the text in all the room below, without a box; a reply in
+place is the same without the subject. The owner's address is chosen in the
+From line from a short list under it and then is one label in its account's
+colour. Send is grey until From and To are filled in (pressed anyway, it
+says what is missing). Everything else is an icon: the paperclip, the close
+button, and the pencil on the search line that starts a new email, which was
+a "Write" button. Approved by the owner on 2026-12-28 on a clickable
+prototype (`prototypes/visual-write.html`).
 
 ## No bar of buttons, no key hints
 

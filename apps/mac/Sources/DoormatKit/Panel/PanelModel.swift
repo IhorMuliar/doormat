@@ -114,6 +114,12 @@ public final class PanelModel {
     /// The mat and the board, side by side as tabs in the caption's place.
     public var showsTabs: Bool { view == .list || view == .board }
 
+    /// The close button of a draft: the draft closes, whatever Esc would
+    /// step out of first.
+    public func closePage() {
+        compose.close()
+    }
+
     /// A click on the mat's tab, or the board's: what Tab does, unless it is
     /// already the one on screen (an empty mat shows the board).
     public func clickTab(board: Bool) {

@@ -354,7 +354,7 @@ public enum Convert {
                   case .identity: .identity
                   case .arrival: .arrival
                   }
-                  return .make(address: a.address, account: a.account, kind: kind)
+                  return .make(address: a.address, account: a.account, kind: kind, accountID: a.accountId)
               },
               domains: c.domains)
     }

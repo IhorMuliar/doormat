@@ -1,0 +1,64 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Doormat: writing an email</title><style>
+body{margin:0}
+.p{position:relative;width:100%;max-width:520px;height:560px;margin:4px auto 26px;border-radius:16px;overflow:hidden;background:#141414;color:#f7f7f7;font:13px/18px -apple-system,BlinkMacSystemFont,system-ui,sans-serif;box-shadow:0 0 0 1px #ffffff1c,0 14px 34px #0006;display:flex;flex-direction:column;-webkit-font-smoothing:antialiased}
+.p *{box-sizing:border-box}.p button{all:unset;box-sizing:border-box;cursor:pointer}.p button:focus-visible{outline:2px solid #5cacff;outline-offset:1px}
+.p input,.p textarea{all:unset;box-sizing:border-box;min-width:0;cursor:text}.p ::placeholder{color:#8a8a8a}
+.s{flex:none;height:54px;display:flex;align-items:center;gap:6px;padding:0 12px 0 16px;border-bottom:1px solid #ffffff1c}.s span{flex:1;font-size:21px;line-height:30px;color:#8a8a8a}
+.p .b{font-weight:500;font-size:12px;background:#ffffff17;border-radius:6px;padding:2px 10px;height:24px;line-height:20px}
+.p .ic{width:30px;height:24px;border-radius:6px;display:grid;place-items:center;color:#d8d8d8}.p .ic:hover{background:#ffffff26;color:#fff}.p .s .ic{background:#ffffff17}
+.tabs{display:flex;gap:4px;padding:8px 10px;font-weight:600;font-size:12px;color:#a8a8a8}.tabs i{font-style:normal;padding:2px 10px;border-radius:99px}.tabs i:first-child{background:#ffffff26;color:#fff}
+.c{background:#262626;border-radius:12px;padding:10px 14px 11px;margin:0 10px 8px}.c.on{background:#0b5cd5}.c div:first-child{display:flex;align-items:center}.c b{font-size:15px;line-height:21px;display:block;margin-top:3px}.c small{font-size:13px;color:#a8a8a8}.c.on small{color:#e3edff}
+.pill{font-size:12px;line-height:20px;padding:0 9px;border-radius:99px;white-space:nowrap}.c .pill{margin-left:auto;font-size:11px;line-height:17px}.c.on .pill{background:#ffffff2e!important;color:#fff!important}
+/* the page */
+.hd{flex:none;height:46px;display:flex;align-items:center;padding:0 10px 0 16px}.hd b{flex:1;font-size:15px}
+.f{flex:none;position:relative;display:flex;align-items:center;gap:10px;min-height:42px;margin:0 16px;border-bottom:1px solid #ffffff1c}.f label{width:52px;color:#a8a8a8;flex:none}.f input{flex:1;font-size:14px;line-height:22px;height:40px}
+.p .chosen{display:flex;align-items:center;gap:8px}.p .chosen .pill{font-size:13px;line-height:24px;padding:0 11px}.p .chosen svg{color:#a8a8a8}
+.menu{position:absolute;z-index:3;left:56px;right:0;top:40px;background:#2b2b2b;border-radius:12px;padding:5px;box-shadow:0 0 0 1px #ffffff24,0 16px 36px #000a;max-height:262px;overflow:auto}
+.p .menu button{display:flex;align-items:center;gap:10px;width:100%;height:34px;padding:0 10px;border-radius:8px;font-size:14px}.p .menu button.on{background:#0b5cd5;color:#fff}.menu .dot{width:9px;height:9px;border-radius:9px;flex:none}.menu .no{border:1.5px solid #8a8a8a}.menu em{font-style:normal;margin-left:auto;font-size:12px;color:#a8a8a8}.menu .on em{color:#e3edff}.menu p{margin:0;padding:8px 10px 7px;font-size:12px;color:#a8a8a8;border-top:1px solid #ffffff1c;margin-top:4px}
+.menu mark{background:none;color:inherit;font-weight:700;text-decoration:underline;text-underline-offset:3px}
+.p textarea{flex:1;margin:14px 16px 0;font-size:15px;line-height:23px;white-space:pre-wrap;overflow:auto}
+.att{flex:none;display:flex;gap:6px;padding:8px 16px 0}.att span{background:#ffffff17;border-radius:7px;padding:3px 10px;font-size:12px}
+.ft{flex:none;display:flex;align-items:center;gap:8px;padding:12px 16px 14px}.p .send{background:#0b5cd5;color:#fff;font-weight:600;border-radius:8px;padding:0 16px;height:30px;line-height:30px}.p .send[aria-disabled=true]{background:#ffffff17;color:#8a8a8a}.p .ft .ic{height:30px;width:34px}.ft small{color:#ffa344;font-size:12px}
+.toast{position:absolute;bottom:18px;left:50%;transform:translateX(-50%);background:#f2f2f2;color:#111;border-radius:99px;padding:6px 7px 6px 16px;white-space:nowrap;display:flex;gap:10px;align-items:center}.p .toast button{background:#0002;border-radius:99px;padding:3px 11px;font-weight:600}
+</style></head><body><div class="p" id="p"></div><script>
+const D='mydomain.example',main=[['me@'+D,'#124350','#8ae0f4','#46c5e0'],['me@gmail.example','#4d2038','#ffabcd','#f0659d'],['work.me@gmail.example','#24472d','#9fe6b1','#55c274'],['me@work.example','#5b3a12','#ffc98a','#f0a03c'],['support@work.example','#3c2c66','#cdbbff','#9b7df0']];
+const other='github apple appleid claude aws bank shop parcels hotel flights music books garden makeup glasses laptop internet phone school doctor dentist gym taxi pizza theatre cinema tickets insurance taxes jobs'.split(' ').map(n=>n+'@'+D);
+const pen='<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2.5H4A1.5 1.5 0 0 0 2.5 4v8A1.5 1.5 0 0 0 4 13.5h8a1.5 1.5 0 0 0 1.5-1.5V8"/><path d="M12.6 1.9a1.1 1.1 0 0 1 1.5 1.5L8.6 9l-2.1.6.6-2.1z"/></svg>',
+clip='<svg width="17" height="17" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M13.5 7.5l-5.4 5.4a3.2 3.2 0 0 1-4.5-4.5l5.7-5.7a2.1 2.1 0 0 1 3 3l-5.6 5.6a1 1 0 0 1-1.5-1.5l5-5"/></svg>',
+x='<svg width="14" height="14" viewBox="0 0 14 14" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3 3l8 8M11 3l-8 8"/></svg>',down='<svg width="10" height="10" viewBox="0 0 10 10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3.5l3 3 3-3"/></svg>';
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+let S,last;const fresh=()=>({page:'write',from:null,open:true,q:'',i:0,to:'',subj:'',body:'',files:[],say:'',focus:'q'});S=fresh();
+const pill=a=>{const m=main.find(m=>m[0]==a);return`<span class="pill" style="background:${m?m[1]:'#ffffff26'};color:${m?m[2]:'#fff'}">${esc(a)}</span>`};
+function options(){const q=S.q.trim().toLowerCase();if(!q)return main.map(m=>({a:m[0]}));
+ const hit=[...main.map(m=>m[0]),...other].filter(a=>a.startsWith(q)||a.split(/[.@]/).some(w=>w.startsWith(q))).slice(0,6).map(a=>({a}));
+ const n=q.replace(/@.*/,'').replace(/[^a-z0-9._-]/g,''),full=n+'@'+D;if(n&&(!q.includes('@')||full.startsWith(q))&&!hit.some(h=>h.a==full))hit.push({a:full,fresh:1});return hit}
+function menu(){const o=options(),q=S.q.trim().toLowerCase();S.i=Math.min(S.i,Math.max(0,o.length-1));
+ return`<div class="menu">${o.map((h,i)=>{const m=main.find(m=>m[0]==h.a),k=q?h.a.indexOf(q):-1,t=k<0||h.fresh?esc(h.a):esc(h.a.slice(0,k))+'<mark>'+esc(q)+'</mark>'+esc(h.a.slice(k+q.length));
+ return`<button data-pick="${esc(h.a)}" class="${i==S.i?'on':''}" tabindex="-1"><span class="dot ${m?'':'no'}" ${m?`style="background:${m[3]}"`:''}></span><span>${t}</span>${h.fresh?'<em>new address</em>':''}</button>`}).join('')||'<p style="border:0;margin:0">No address like that. Only names at '+D+' can be made up.</p>'}${q?'':`<p>Type to find your ${other.length} other addresses, or to make a new one</p>`}</div>`}
+function draw(){const w=S.page=='write';p.innerHTML=!w?`<div class="s"><span>Search everything</span><button class="b">Files</button><button class="ic" data-go="write" title="New email" aria-label="New email">${pen}</button></div><div class="tabs"><i>On the mat 31</i><i>Board 3</i></div>${[['GitHub',3,'Your verification code','Your GitHub verification code is 482913.'],['Olena Marchuk',3,'Load test window on Thursday','Thursday 14:00 works for me'],['Gridhost',0,'Action required: upgrade your apps','Versions older than 1.0 stop working'],['Harbor VPN',1,'Subscription renewal in 30 days','Upcoming payment for your subscription']].map((m,i)=>`<div class="c ${i?'':'on'}"><div>${m[0]}${pill(main[m[1]][0])}</div><b>${m[2]}</b><small>${m[3]}</small></div>`).join('')}${S.toast?`<div class="toast">${esc(S.toast)}<button data-back="1">Take back</button></div>`:''}`
+:`<div class="hd"><b>New email</b><button class="ic" data-go="list" title="Close" aria-label="Close">${x}</button></div>
+<div class="f"><label for="q">From</label>${S.from&&!S.open?`<button class="chosen" data-open="1" aria-label="Change sender">${pill(S.from)}${down}</button>`:`<input id="q" placeholder="Choose your address" value="${esc(S.q)}" autocomplete="off" spellcheck="false">`}${S.open?menu():''}</div>
+<div class="f"><label for="to">To</label><input id="to" value="${esc(S.to)}" autocomplete="off" spellcheck="false"></div>
+<div class="f"><label for="subj">Subject</label><input id="subj" value="${esc(S.subj)}" autocomplete="off"></div>
+<textarea id="body" placeholder="Write your email" aria-label="Message">${esc(S.body)}</textarea>
+${S.files.length?`<div class="att">${S.files.map(f=>`<span>${f}</span>`).join('')}</div>`:''}
+<div class="ft"><button class="send" data-send="1" aria-disabled="${!ready()}">Send</button><button class="ic" data-att="1" title="Attach a file" aria-label="Attach a file">${clip}</button><small>${esc(S.say)}</small></div>`;
+ const e=w&&document.getElementById(S.focus);if(e){e.focus({preventScroll:true});if(e.setSelectionRange)e.setSelectionRange(e.value.length,e.value.length)}
+ const on=p.querySelector('.menu .on');if(on){const m=on.parentNode;if(on.offsetTop+34>m.scrollTop+m.clientHeight)m.scrollTop=on.offsetTop+40-m.clientHeight;else if(on.offsetTop<m.scrollTop)m.scrollTop=on.offsetTop-5}}
+const ready=()=>S.from&&/.+@.+/.test(S.to);
+const next=()=>!S.to?'to':!S.subj?'subj':'body';
+function pick(a){S.from=a;S.open=false;S.q='';S.i=0;S.say='';S.focus=next();draw()}
+function shut(){S.open=false;S.q='';S.i=0}
+function send(){if(!S.from){S.say='Choose who it is from';S.open=true;S.focus='q';return draw()}if(!/.+@.+/.test(S.to)){S.say='Add who it goes to';S.focus='to';return draw()}last={...S,say:''};S={page:'list',toast:'Sent from '+S.from};draw()}
+p.addEventListener('mousedown',e=>{if(e.target.closest('.menu'))e.preventDefault()});
+p.addEventListener('click',e=>{const t=e.target.closest('button');if(t){const d=t.dataset;if(d.pick)return pick(d.pick);if(d.open){S.open=true;S.focus='q';return draw()}if(d.go){S=d.go=='write'?fresh():{page:'list'};return draw()}if(d.send)return send();if(d.back){S=last;S.focus='body';return draw()}if(d.att){S.files.push(['photo.jpg','contract.pdf','notes.txt'][S.files.length%3]);S.focus='body';shut();return draw()}}
+ if(S.page=='write'&&S.open&&!e.target.closest('.f')){shut();S.focus='body';draw()}});
+p.addEventListener('focusin',e=>{const id=e.target.id;if(!id||S.page!='write')return;if(id=='q'){if(!S.open){S.open=true;S.focus='q';draw()}}else if(S.open){shut();S.focus=id;draw()}else S.focus=id});
+p.addEventListener('input',e=>{const id=e.target.id;if(id=='q'){S.q=e.target.value;S.i=0;S.open=true;return draw()}S[id]=e.target.value;S.say='';p.querySelector('.send').setAttribute('aria-disabled',!ready())});
+document.addEventListener('keydown',e=>{const k=e.key;if(S.page!='write'){if(k=='w'){e.preventDefault();S=fresh();draw()}return}
+ if(k=='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();return send()}
+ if(S.open&&e.target.id=='q'){const o=options();if(k=='ArrowDown'||k=='ArrowUp'){e.preventDefault();S.i=(S.i+(k=='ArrowDown'?1:o.length-1))%Math.max(1,o.length);return draw()}if((k=='Enter'||k=='Tab'&&!e.shiftKey&&S.q)&&o[S.i]){e.preventDefault();return pick(o[S.i].a)}if(k=='Escape'){e.preventDefault();if(S.from||S.q){const f=S.from;shut();S.open=!f;S.focus=f?next():'q'}else S={page:'list'};return draw()}}
+ else if(k=='Escape'){e.preventDefault();S={page:'list'};draw()}
+ else if(k=='Enter'&&(e.target.id=='to'||e.target.id=='subj')){e.preventDefault();S.focus=e.target.id=='to'?'subj':'body';draw()}});
+draw();
+</script></body></html>

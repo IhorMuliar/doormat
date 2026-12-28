@@ -391,8 +391,9 @@ pub enum SenderKind {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, uniffi::Record)]
 pub struct SenderAddress {
     pub address: String,
-    /// The address of the account that sends it.
+    /// The address of the account that sends it, and its id (its colour).
     pub account: String,
+    pub account_id: i64,
     pub kind: SenderKind,
 }
 
@@ -985,6 +986,7 @@ impl MailCore {
                 .map(|a| SenderAddress {
                     address: a.address,
                     account: a.account_address,
+                    account_id: a.account_id,
                     kind: match a.kind {
                         doormat_core::SenderKind::Account => SenderKind::Account,
                         doormat_core::SenderKind::Identity => SenderKind::Identity,

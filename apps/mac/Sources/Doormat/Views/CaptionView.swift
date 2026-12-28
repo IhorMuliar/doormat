@@ -15,6 +15,8 @@ final class CaptionView: NSView {
         /// Instead of the tabs (the single letter's "New mail", a part's).
         var title: String?
         var count = 0, pins = 0
+        /// The page of a new email: its title larger, with a button to close it.
+        var isPage = false
         /// The board is the current tab.
         var onBoard = false
         var problem: String?
@@ -28,6 +30,9 @@ final class CaptionView: NSView {
 
     /// A tab was clicked: true for the board's.
     var click: (Bool) -> Void = { _ in }
+    /// The page's close button was.
+    var close: () -> Void = {}
+    private let closeButton = IconButton("xmark", "Close (Esc)", size: 12, target: nil, action: nil)
 
     private let title = CaptionView.label(weight: .semibold)
     private let mat = PanelButton(title: "On the mat", style: .tab, target: nil, action: nil)
@@ -56,7 +61,9 @@ final class CaptionView: NSView {
             tab.target = self
             tab.action = #selector(tabClicked(_:))
         }
-        for view in [mat, board, title, problemIcon, problem, silentIcon, silent, settings] as [NSView] { addSubview(view) }
+        closeButton.target = self
+        closeButton.action = #selector(closeClicked)
+        for view in [closeButton, mat, board, title, problemIcon, problem, silentIcon, silent, settings] as [NSView] { addSubview(view) }
     }
 
     required init?(coder: NSCoder) { fatalError("CaptionView is built in code") }
@@ -71,6 +78,9 @@ final class CaptionView: NSView {
         shown = content
         title.stringValue = content.title ?? ""
         title.isHidden = content.title == nil
+        title.font = content.isPage ? Theme.Font.title : Theme.Font.metaSemibold
+        title.textColor = content.isPage ? Theme.Color.text : Theme.Color.secondary
+        closeButton.isHidden = !content.isPage
         // A tab with nothing in it has no number.
         mat.set(title: "On the mat", detail: content.count > 0 ? "\(content.count)" : nil)
         board.set(title: "Board", detail: content.pins > 0 ? "\(content.pins)" : nil)
@@ -110,6 +120,12 @@ final class CaptionView: NSView {
         // draws its text 2 points inside its frame, so the outer ones reach
         // 2 points into the padding to put the text where SwiftUI's was.
         var right = bounds.width - Self.padX + 2 + Self.spacing
+        if !closeButton.isHidden {
+            let size = IconButton.size
+            right = bounds.width - Theme.cardInset
+            place(closeButton, x: right - size.width, width: size.width, height: size.height)
+            right -= size.width
+        }
         if !silent.isHidden {
             for view in [settings, silent] as [NSView] {
                 let s = size(view)
@@ -145,6 +161,8 @@ final class CaptionView: NSView {
 
     @objc private func tabClicked(_ tab: NSButton) { click(tab === board) }
 
+    @objc private func closeClicked() { close() }
+
     @objc private func openSettings() { SystemBannerCenter.openSettings() }
 
     private static func label(weight: NSFont.Weight = .regular) -> NSTextField {
@@ -171,7 +189,7 @@ final class CaptionView: NSView {
         let part = router.caption
         let permission = announcer.permission
         return Content(title: router.showsTabs ? nil : part?.title ?? "New mail", count: model.counts.inbox,
-                       pins: router.board.rows.count, onBoard: router.view == .board,
+                       pins: router.board.rows.count, isPage: router.view == .write, onBoard: router.view == .board,
                        problem: model.listProblem ?? model.syncProblem,
                        silent: permission.silent ? silence(permission) : nil)
     }

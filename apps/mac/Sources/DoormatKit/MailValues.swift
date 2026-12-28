@@ -140,8 +140,8 @@ extension SavedDraft {
 }
 
 extension SenderAddress {
-    public static func make(address: String, account: String, kind: SenderKind) -> SenderAddress {
-        SenderAddress(address: address, account: account, kind: kind)
+    public static func make(address: String, account: String, kind: SenderKind, accountID: Int64 = 1) -> SenderAddress {
+        SenderAddress(address: address, account: account, kind: kind, accountID: accountID)
     }
 }
 

@@ -16,7 +16,7 @@ final class WriteView: NSView {
         addSubview(form)
         NSLayoutConstraint.activate([
             // Its text starts where a card's would.
-            form.topAnchor.constraint(equalTo: topAnchor, constant: -Theme.Space.s),
+            form.topAnchor.constraint(equalTo: topAnchor, constant: 0),
             form.bottomAnchor.constraint(equalTo: bottomAnchor),
             form.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.edge - Theme.cardPad),
             form.trailingAnchor.constraint(equalTo: trailingAnchor, constant: Theme.cardPad - Theme.edge),

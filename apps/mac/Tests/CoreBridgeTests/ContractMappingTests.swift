@@ -69,9 +69,9 @@ struct ContractMappingTests {
         #expect(core.files == ["/tmp/a.pdf"])
         #expect(Convert.draft(core) == draft)
         let choices = Convert.senders(DoormatCore.SenderChoices(
-            addresses: [DoormatCore.SenderAddress(address: "me@doormat.test", account: "me@doormat.test", kind: .account),
-                        DoormatCore.SenderAddress(address: "shop@doormat.test", account: "me@doormat.test", kind: .arrival),
-                        DoormatCore.SenderAddress(address: "alias@doormat.test", account: "me@doormat.test", kind: .identity)],
+            addresses: [DoormatCore.SenderAddress(address: "me@doormat.test", account: "me@doormat.test", accountId: 1, kind: .account),
+                        DoormatCore.SenderAddress(address: "shop@doormat.test", account: "me@doormat.test", accountId: 1, kind: .arrival),
+                        DoormatCore.SenderAddress(address: "alias@doormat.test", account: "me@doormat.test", accountId: 1, kind: .identity)],
             domains: ["doormat.test"]))
         #expect(choices.addresses.map(\.kind) == [.account, .arrival, .identity])
         #expect(choices.domains == ["doormat.test"])

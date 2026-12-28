@@ -264,9 +264,14 @@ counted.[^jmapsend][^draftscommit]
 ## The window
 
 `ComposeModel`: R opens the composer under the letter, From the address it
-was sent to; w opens new mail with From still to choose and the picker
-open. The picker offers the arrival address, the owner's addresses, then
-any name at one of the domains. Files are added through the open panel, up
+was sent to; w opens new mail with From still to choose and the keys there.
+From offers only the accounts' own addresses (in a reply, the arrival
+address first); typing finds any other by the start of a word, six at most,
+and offers the typed name at each of the owner's domains as a new address
+(`senderOptions`). Every address the owner ever got mail at used to be a
+button on the page: 35 of them, which hid the fields and which the owner
+could not use. Esc clears what is typed, then leaves a change of sender,
+and only then closes the draft; the close button closes it at once. Files are added through the open panel, up
 to 25 MB in all. ⌘Enter queues the send for 10 s and puts a replied mat
 letter away; Z cancels it and brings back both the draft and the letter. A
 refused or failed send reopens the draft as it was, its files then the

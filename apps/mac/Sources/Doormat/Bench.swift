@@ -716,9 +716,8 @@ final class Bench {
         let aliasSubject = "Window flow from \(alias)"
         _ = router.handle(.write)
         _ = await wait(seconds: 5, until: { router.compose.choices != nil })
-        let domain = router.compose.domains.first ?? "none"
         router.compose.setAlias(alias)
-        router.compose.useAlias(domain: domain)
+        router.compose.chooseHighlighted()
         let aliasFrom = router.compose.from ?? "none"
         router.compose.setTo(to)
         router.compose.setSubject(aliasSubject)

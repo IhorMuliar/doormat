@@ -153,27 +153,52 @@ struct ComposeModelTests {
         #expect(!compose.picking, "the From button closes it again")
     }
 
-    @Test func anyNameAtTheOwnersDomain() {
+    @Test func fromOffersTheAccountsThenWhatIsTyped() {
         panel.handle(.write)
         worker.drain()
-        compose.setAlias("   ")
-        compose.useAlias(domain: "mydomain.example")
-        #expect(toast == "Type the name before the @.")
-        #expect(compose.from == nil)
-        #expect(compose.picking)
-        compose.setAlias(" shop@elsewhere.example ")
-        compose.useAlias(domain: "mydomain.example")
-        #expect(compose.from == "shop@mydomain.example", "anything after the @ is dropped")
-        #expect(!compose.picking)
+        #expect(compose.senderOptions.map(\.address) == ["me@work.example", "me@gmail.example", "me@mydomain.example", "me@university.example"])
+        #expect(compose.senderOptions.map(\.accountID) == [1, 2, 3, 4])
+        compose.setAlias("pens")
+        #expect(compose.senderOptions == [SenderOption(address: "penstore@mydomain.example", accountID: nil, isNew: false),
+                                          SenderOption(address: "pens@mydomain.example", accountID: nil, isNew: true)])
+        compose.moveHighlight(by: -1)
+        compose.chooseHighlighted()
+        #expect(compose.from == "pens@mydomain.example", "a name made on the spot")
+        #expect(!compose.picking && compose.alias.isEmpty)
         #expect(compose.focusRequest?.field == .to, "new mail with no To yet")
         compose.togglePicker()
-        compose.setAlias("@mydomain.example")
-        compose.useAlias(domain: "mydomain.example")
-        #expect(toast == "Type the name before the @.")
-        #expect(compose.from == "shop@mydomain.example", "kept")
         compose.setAlias("магазин")
-        compose.useAlias(domain: "mydomain.example")
+        compose.chooseHighlighted()
         #expect(compose.from == "магазин@mydomain.example", "typed in any script")
+        compose.togglePicker()
+        compose.setAlias("two words")
+        #expect(compose.senderOptions.isEmpty)
+        compose.setAlias("shop@elsewhere.example")
+        #expect(compose.senderOptions.isEmpty, "not a domain of the owner's")
+    }
+
+    @Test func escStepsOutOfTheAddressesBeforeItClosesTheDraft() {
+        panel.handle(.write)
+        worker.drain()
+        compose.setAlias("pen")
+        #expect(panel.handle(.escape))
+        #expect(compose.alias.isEmpty && compose.picking)
+        compose.choose("me@work.example")
+        compose.togglePicker()
+        #expect(panel.handle(.escape))
+        #expect(!compose.picking && compose.from == "me@work.example" && compose.draft != nil)
+        #expect(panel.handle(.escape))
+        #expect(compose.draft == nil)
+    }
+
+    @Test func goingOnWithoutChoosingClosesTheAddresses() {
+        panel.handle(.write)
+        worker.drain()
+        compose.leftSender()
+        #expect(!compose.picking && compose.needsFrom && !compose.canSend)
+        compose.setTo("friend@example.org")
+        compose.choose("me@work.example")
+        #expect(compose.canSend)
     }
 
     // MARK: New mail
@@ -185,9 +210,9 @@ struct ComposeModelTests {
         #expect(!compose.isReplying)
         #expect(panel.caption == PanelCaption("New email", escape: "cancel"))
         #expect(compose.needsFrom, "the warning style")
-        #expect(compose.fromTitle == "Choose who this is from")
+        #expect(compose.fromTitle == "Choose your address")
         #expect(compose.picking, "the picker is open")
-        #expect(compose.focusRequest?.field == .to)
+        #expect(compose.focusRequest?.field == .alias)
         #expect(!compose.isReply)
         worker.drain()
         #expect(compose.fromChoices == (try? core.senders())?.addresses.map(\.address))

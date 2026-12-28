@@ -1,11 +1,15 @@
 import AppKit
 import DoormatKit
 
-/// The composer, as the prototype's `composer()` lays it out: From with its
-/// picker, To (typed for new mail, fixed for a reply), Subject (new mail;
-/// fixed for a reply on the sheet), the plain text, the files, and Send,
-/// Attach a file, Cancel. `WriteView` shows it on the whole panel and
-/// `ReplyComposerView` as a row under the letter replied to.
+/// The composer: From, To and Subject a line each with a hairline under it,
+/// then the text in all the room there is, the files, and Send with the
+/// paperclip. `WriteView` shows it on the whole panel and
+/// `ReplyComposerView` as a row under the letter replied to (its To and
+/// subject fixed, the letter above saying the subject).
+///
+/// From is chosen in its line: it opens as a field with the accounts'
+/// addresses under it (`SenderMenu`), typing finds any other or makes a new
+/// one, and once chosen it is one label (`SenderButton`).
 ///
 /// Laid out by hand, so the row's height for a width is the same sum that
 /// places the parts. The model is the source of everything but what is
@@ -23,71 +27,61 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     var heightChanged: (() -> Void)?
 
     private let fromLabel = ComposerForm.caption("From")
-    private let fromButton = PanelButton(title: "", style: .filled, target: nil, action: nil)
+    private let fromButton = SenderButton()
     private let arrivalNote = ComposerForm.note("the address it was sent to")
-    private var choiceButtons: [PanelButton] = []
     private let aliasField = ComposeTextField()
-    private let domainLabel = ComposerForm.note("")
-    private let domainPopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let useButton = PanelButton(title: "Use", style: .filled, target: nil, action: nil)
+    private let senders = SenderMenu()
     private let toLabel = ComposerForm.caption("To")
     private let toField = ComposeTextField()
     private let toFixed = ComposerForm.note("")
     private let subjectLabel = ComposerForm.caption("Subject")
     private let subjectField = ComposeTextField()
     private let subjectFixed = ComposerForm.note("")
+    private let lines = (0..<3).map { _ in FillView(Theme.Color.separator) }
     private let textScroll = NSScrollView()
-    /// The text's well, drawn under its scroll view.
-    private let textWell = WellView()
     private let textView = ComposeTextView.make(frame: NSRect(x: 0, y: 0, width: 400, height: 110))
     private var fileChips: [PanelButton] = []
-    private let sendButton = PanelButton(title: "Send", key: "⌘Enter", style: .filledProminent, target: nil, action: nil)
-    private let attachButton = PanelButton(title: "Attach a file", style: .filled, target: nil, action: nil)
-    private let cancelButton = PanelButton(title: "Cancel", key: "Esc", style: .filled, target: nil, action: nil)
+    private let sendButton = PanelButton(title: "Send", style: .send, target: nil, action: nil)
+    private let attachButton = IconButton("paperclip", "Attach a file", size: 14, target: nil, action: nil)
+    /// In place only; the page has its own in the caption.
+    private let closeButton = IconButton("xmark", "Close (Esc)", size: 12, target: nil, action: nil)
 
     private var observer: ModelObserver?
     private var filledFor = -1
     private var appliedFocus = 0
-    private var shownChoices: [String] = []
-    private var shownDomains: [String] = []
     private var shownFiles: [URL] = []
     /// What the height depends on, to tell the table only when it changes.
     private var shape: [Int] = []
     private var choosingFile = false
-    private var shownFrom: (String, Bool)?
-    /// Natural widths of the buttons and labels, measured once per title:
-    /// measuring a button's title was most of a layout pass, and the form is
-    /// measured (the row's height) and laid out on every opened reply.
-    private var widths: [ObjectIdentifier: CGFloat] = [:]
-    private var fromWidths: [String: CGFloat] = [:]
 
-    private static let pad = Theme.cardPad, labelWidth: CGFloat = 62, rowHeight = Theme.Size.control, gap = Theme.Space.m
-    private static let rowTextHeight: CGFloat = 104, minTextHeight: CGFloat = 96, buttonsHeight = Theme.Size.control
+    private static let pad = Theme.cardPad, labelWidth: CGFloat = 60, lineHeight: CGFloat = 42
+    private static let rowTextHeight: CGFloat = 104, minTextHeight: CGFloat = 96, footer: CGFloat = 30
 
     init(router: PanelModel, mode: Mode) {
         self.router = router
         self.mode = mode
         super.init(frame: .zero)
-        for button in [fromButton, useButton, sendButton, attachButton, cancelButton] { button.target = self }
+        for button in [fromButton, sendButton, attachButton, closeButton] as [NSButton] { button.target = self }
         fromButton.action = #selector(toggleFrom)
-        useButton.action = #selector(useAlias)
         sendButton.action = #selector(send)
+        sendButton.toolTip = "⌘Enter"
         attachButton.action = #selector(attach)
-        cancelButton.action = #selector(cancel)
-        domainPopup.controlSize = .small
-        domainPopup.font = Theme.Font.chip
-        domainLabel.font = Theme.Font.chip
+        closeButton.action = #selector(close)
 
-        aliasField.placeholderString = "any-name"
-        aliasField.setAccessibilityLabel("New address on your domain")
-        aliasField.font = Theme.Font.field
+        aliasField.placeholderAttributedString = NSAttributedString(string: "Choose your address", attributes: [
+            .font: Theme.Font.field, .foregroundColor: Theme.Color.faint,
+        ])
+        aliasField.setAccessibilityLabel("From")
         toField.setAccessibilityLabel("To")
         subjectField.setAccessibilityLabel("Subject")
         for field in [aliasField, toField, subjectField] {
             field.delegate = self
-            field.bezelStyle = .roundedBezel
+            field.isBordered = false
+            field.isBezeled = false
+            field.drawsBackground = false
+            field.focusRingType = .none
             field.font = Theme.Font.field
-            field.focusRingType = .exterior
+            field.textColor = Theme.Color.text
             field.lineBreakMode = .byTruncatingHead
             field.cell?.isScrollable = true
             field.cell?.wraps = false
@@ -96,6 +90,13 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             label.font = Theme.Font.field
             label.textColor = Theme.Color.text
         }
+        senders.pick = { [weak self] i in
+            self?.model.highlight(i)
+            self?.model.chooseHighlighted()
+        }
+        senders.highlight = { [weak self] i in self?.model.highlight(i) }
+        // Going on to another field ends the choosing.
+        for field in [toField, subjectField] { field.onFocus = { [weak self] in self?.model.leftSender() } }
         // Tab from field to field (hidden ones are skipped); in the text,
         // Tab is a tab.
         aliasField.nextKeyView = toField
@@ -103,7 +104,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         subjectField.nextKeyView = textView
 
         textView.delegate = self
-        textView.onFocus = { [weak self] on in self?.textWell.isFocused = on }
+        textView.onFocus = { [weak self] in self?.model.leftSender() }
         textView.setAccessibilityLabel("Message")
         textScroll.documentView = textView
         textScroll.hasVerticalScroller = true
@@ -111,9 +112,9 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         textScroll.borderType = .noBorder
         textScroll.drawsBackground = false
 
-        for view in [textWell, fromLabel, fromButton, arrivalNote, aliasField, domainLabel, domainPopup, useButton, toLabel, toField,
-                     toFixed, subjectLabel, subjectField, subjectFixed, textScroll, sendButton, attachButton,
-                     cancelButton] as [NSView] {
+        // The menu last: it lies over the lines under From.
+        for view in lines as [NSView] + [fromLabel, fromButton, arrivalNote, aliasField, toLabel, toField, toFixed, subjectLabel,
+                     subjectField, subjectFixed, textScroll, sendButton, attachButton, closeButton, senders] as [NSView] {
             addSubview(view)
         }
         observer = ModelObserver { [weak self] in self?.update() }
@@ -134,29 +135,31 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         let active = isActive
         let reply = model.isReply
         let picking = model.picking
-        let choices = model.fromChoices
-        let domains = model.domains
+        let options = active && picking ? model.senderOptions : []
         let files = model.files
 
         if opened != filledFor {
             filledFor = opened
             if toField.stringValue != model.to { toField.stringValue = model.to }
             if subjectField.stringValue != model.subject { subjectField.stringValue = model.subject }
-            if aliasField.stringValue != model.alias { aliasField.stringValue = model.alias }
             if textView.string != model.text { textView.string = model.text }
         }
 
-        let from = (model.fromTitle, model.needsFrom)
-        if shownFrom.map({ $0 != from }) ?? true {
-            shownFrom = from
-            fromButton.style = from.1 ? .warning : .filled
-            fromButton.set(title: from.0)
-            // The From title goes from the provisional one to the address
-            // and back on every reply: its widths are kept by title.
-            widths[ObjectIdentifier(fromButton)] = fromWidths["\(from.0)\u{1}\(from.1)"]
-            needsLayout = true
+        if aliasField.stringValue != model.alias { aliasField.stringValue = model.alias }
+        aliasField.isHidden = !picking
+        fromButton.isHidden = picking
+        fromButton.show(model.fromTitle, account: model.fromAccountID, placeholder: model.from == nil)
+        arrivalNote.isHidden = !model.fromIsArrival || picking
+        senders.isHidden = !(active && picking)
+        if active, picking {
+            let others = model.fromChoices.count - options.count
+            let note = !model.alias.isEmpty ? (options.isEmpty ? "No address of yours like that." : "")
+                : others > 0 ? "Type to find your \(others) other addresses, or to make a new one"
+                : model.domains.isEmpty ? "" : "Type to make a new one"
+            senders.show(options, current: model.highlighted, note: note)
         }
-        arrivalNote.isHidden = !model.fromIsArrival
+        sendButton.isCurrent = model.canSend
+        closeButton.isHidden = mode == .sheet
         toFixed.stringValue = model.fixedTo
         subjectFixed.stringValue = model.fixedSubject
         let typedTo = !reply
@@ -167,52 +170,12 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         subjectField.isHidden = !showsSubject || reply
         subjectFixed.isHidden = !showsSubject || !reply
 
-        // The picker's address buttons exist only once the picker is open on
-        // the form on screen, and are kept and retitled after: a store with
-        // several accounts has dozens of addresses, and making a button for
-        // each on every opened draft, in both forms, cost 10-20 ms per w or R.
-        if active, picking, choices != shownChoices {
-            shownChoices = choices
-            while choiceButtons.count < choices.count {
-                let b = PanelButton(title: "", style: .chip, target: self, action: #selector(choose(_:)))
-                addSubview(b)
-                choiceButtons.append(b)
-            }
-            if choiceButtons.count > choices.count {
-                choiceButtons[choices.count...].forEach {
-                    forgetWidth($0)
-                    $0.removeFromSuperview()
-                }
-                choiceButtons.removeLast(choiceButtons.count - choices.count)
-            }
-            for (b, address) in zip(choiceButtons, choices) where b.title != address {
-                b.set(title: address)
-                forgetWidth(b)
-            }
-        }
-        if domains != shownDomains {
-            shownDomains = domains
-            domainPopup.removeAllItems()
-            domainPopup.addItems(withTitles: domains.map { "@\($0)" })
-            domainLabel.stringValue = domains.first.map { "@\($0)" } ?? ""
-            forgetWidth(domainPopup)
-            forgetWidth(domainLabel)
-        }
-        for b in choiceButtons where b.isHidden == picking { b.isHidden = !picking }
-        aliasField.isHidden = !picking || domains.isEmpty
-        useButton.isHidden = aliasField.isHidden
-        domainLabel.isHidden = aliasField.isHidden || domains.count > 1
-        domainPopup.isHidden = aliasField.isHidden || domains.count <= 1
-
         if files != shownFiles {
             shownFiles = files
-            fileChips.forEach {
-                forgetWidth($0)
-                $0.removeFromSuperview()
-            }
+            fileChips.forEach { $0.removeFromSuperview() }
             fileChips = files.map { url in
-                let chip = PanelButton(title: url.lastPathComponent, style: .chip, target: nil, action: nil)
-                addSubview(chip)
+                let chip = PanelButton(title: url.lastPathComponent, style: .file, target: nil, action: nil)
+                addSubview(chip, positioned: .below, relativeTo: senders)
                 return chip
             }
         }
@@ -224,7 +187,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         }
         applyFocus()
 
-        let newShape = [picking ? 1 : 0, choices.count, domains.isEmpty ? 0 : 1, files.count, reply ? 1 : 0,
+        let newShape = [picking ? Int(senders.height) : 0, Int(fromButton.size.width), files.count, reply ? 1 : 0,
                         files.map { $0.lastPathComponent.count }.reduce(0, +)]
         if newShape != shape {
             shape = newShape
@@ -272,20 +235,6 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
     // MARK: Layout
 
-    private func naturalWidth(_ view: NSView) -> CGFloat {
-        let id = ObjectIdentifier(view)
-        if let w = widths[id] { return w }
-        let w = view.intrinsicContentSize.width
-        widths[id] = w
-        if view === fromButton, let from = shownFrom { fromWidths["\(from.0)\u{1}\(from.1)"] = w }
-        return w
-    }
-
-    /// `view`'s title changed (or it is going away).
-    private func forgetWidth(_ view: NSView) {
-        widths[ObjectIdentifier(view)] = nil
-    }
-
     /// The height the form needs at `width` (the row's; the sheet's text
     /// grows to fill whatever is left).
     func height(forWidth width: CGFloat) -> CGFloat {
@@ -305,81 +254,44 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     /// rest leaves.
     @discardableResult
     private func arrange(width: CGFloat, height: CGFloat?, place: Bool = true) -> CGFloat {
-        let pad = Self.pad, rowH = Self.rowHeight, gap = Self.gap
-        let left = pad, fieldX = pad + Self.labelWidth, right = max(fieldX + 60, width - pad)
-        let fieldW = right - fieldX
+        let left = Self.pad, right = max(left + 160, width - Self.pad), lineH = Self.lineHeight
+        let fieldX = left + Self.labelWidth, fieldW = right - fieldX
         var frames: [(NSView, NSRect)] = []
-        var y = pad
+        var y: CGFloat = 0
 
-        // From
-        frames.append((fromLabel, NSRect(x: left, y: y + 4, width: Self.labelWidth - 6, height: 14)))
-        let fromW = min(fieldW, naturalWidth(fromButton))
-        frames.append((fromButton, NSRect(x: fieldX, y: y, width: fromW, height: rowH)))
-        if !arrivalNote.isHidden {
-            let x = fieldX + fromW + Theme.Space.l - 2
-            frames.append((arrivalNote, NSRect(x: x, y: y + 4, width: max(0, right - x), height: 14)))
-        }
-        y += rowH + gap
-
-        // The picker: the addresses, then any name at a domain.
-        if model.picking {
-            var x = fieldX
-            var any = false
-            for b in choiceButtons {
-                let w = min(fieldW, naturalWidth(b))
-                if x > fieldX, x + w > right {
-                    x = fieldX
-                    y += rowH + 6
-                }
-                frames.append((b, NSRect(x: x, y: y, width: w, height: rowH)))
-                x += w + 6
-                any = true
+        // A line: its label, what it says, the hairline under it.
+        func line(_ index: Int, _ label: NSTextField, _ parts: [(NSView, CGFloat, CGFloat, CGFloat)]) {
+            frames.append((label, NSRect(x: left - 2, y: y + (lineH - 17) / 2, width: Self.labelWidth, height: 17)))
+            for (view, x, w, h) in parts {
+                frames.append((view, NSRect(x: x, y: (y + (lineH - h) / 2).rounded(), width: max(0, w), height: h)))
             }
-            if any { y += rowH + 6 }
-            if !aliasField.isHidden {
-                let domain: NSView = domainPopup.isHidden ? domainLabel : domainPopup
-                let domainW = domainPopup.isHidden
-                    ? naturalWidth(domainLabel) + 4 : naturalWidth(domainPopup)
-                let useW = naturalWidth(useButton)
-                let aliasW = max(60, min(160, fieldW - domainW - useW - 12))
-                frames.append((aliasField, NSRect(x: fieldX, y: y, width: aliasW, height: rowH)))
-                let dy: CGFloat = domainPopup.isHidden ? 4 : 0
-                frames.append((domain, NSRect(x: fieldX + aliasW + 4, y: y + dy, width: domainW,
-                                              height: domainPopup.isHidden ? 14 : rowH)))
-                frames.append((useButton, NSRect(x: fieldX + aliasW + 4 + domainW + 6, y: y, width: useW, height: rowH)))
-                y += rowH
-            } else if any {
-                y -= 6
-            }
-            y += gap
+            y += lineH
+            frames.append((lines[index], NSRect(x: left, y: y - 1, width: right - left, height: 1)))
         }
 
-        // To
-        frames.append((toLabel, NSRect(x: left, y: y + 4, width: Self.labelWidth - 6, height: 14)))
-        if model.isReply {
-            frames.append((toFixed, NSRect(x: fieldX, y: y + 3, width: fieldW, height: 16)))
-        } else {
-            frames.append((toField, NSRect(x: fieldX, y: y, width: fieldW, height: rowH)))
-        }
-        y += rowH + gap
-
-        // Subject (the sheet only: in place, the letter above says it)
+        let closeW = closeButton.isHidden ? 0 : IconButton.size.width
+        let fromW = min(fieldW - closeW, fromButton.size.width)
+        let noteX = fieldX + fromW + Theme.Space.xs
+        line(0, fromLabel, [
+            (fromButton, fieldX, fromW, fromButton.size.height), (aliasField, fieldX - 2, fieldW - closeW, 18),
+            (arrivalNote, noteX, right - closeW - noteX, 15), (closeButton, right - closeW + 6, closeW, IconButton.size.height),
+        ])
+        // Over the lines below, a little wider than the field.
+        let menuRect = NSRect(x: fieldX - 12, y: y - 3, width: right - fieldX + 12, height: senders.height)
+        frames.append((senders, menuRect))
+        line(1, toLabel, [(model.isReply ? toFixed : toField, fieldX - 2, fieldW, 18)])
         if mode == .sheet {
-            frames.append((subjectLabel, NSRect(x: left, y: y + 4, width: Self.labelWidth - 6, height: 14)))
-            if model.isReply {
-                frames.append((subjectFixed, NSRect(x: fieldX, y: y + 3, width: fieldW, height: 16)))
-            } else {
-                frames.append((subjectField, NSRect(x: fieldX, y: y, width: fieldW, height: rowH)))
-            }
-            y += rowH + gap
+            line(2, subjectLabel, [(model.isReply ? subjectFixed : subjectField, fieldX - 2, fieldW, 18)])
+        } else {
+            lines[2].isHidden = true
         }
 
-        // What comes under the text, measured first so the sheet's text can
+        // What comes under the text, measured first so the page's text can
         // take the rest.
         var chipRows: [[(PanelButton, CGFloat)]] = []
         var x = left
         for chip in fileChips {
-            let w = min(right - left, naturalWidth(chip))
+            let w = min(right - left, chip.size.width)
             if chipRows.isEmpty || (x > left && x + w > right) {
                 chipRows.append([])
                 x = left
@@ -387,36 +299,32 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             chipRows[chipRows.count - 1].append((chip, w))
             x += w + 6
         }
-        let chipsHeight = chipRows.isEmpty ? 0 : CGFloat(chipRows.count) * 20 + CGFloat(chipRows.count - 1) * 6 + gap
-        let below = gap + chipsHeight + Self.buttonsHeight + pad
+        let chipsHeight = CGFloat(chipRows.count) * (Theme.Size.control + 6)
+        let below = Theme.Space.l + chipsHeight + Self.footer + Self.pad
 
         let textH: CGFloat = if let height { max(Self.minTextHeight, height - y - below) } else { Self.rowTextHeight }
-        frames.append((textWell, NSRect(x: left, y: y, width: right - left, height: textH)))
-        frames.append((textScroll, NSRect(x: left + 1, y: y + 1, width: right - left - 2, height: textH - 2)))
-        y += textH + gap
+        frames.append((textScroll, NSRect(x: left - 5, y: y, width: right - left + 10, height: textH)))
+        y += textH + Theme.Space.l
 
         for row in chipRows {
             var cx = left
             for (chip, w) in row {
-                frames.append((chip, NSRect(x: cx, y: y, width: w, height: Theme.Size.control - 2)))
+                frames.append((chip, NSRect(x: cx, y: y, width: w, height: Theme.Size.control)))
                 cx += w + 6
             }
-            y += 26
+            y += Theme.Size.control + 6
         }
-        if !chipRows.isEmpty { y += gap - 6 }
 
-        var bx = left
-        for b in [sendButton, attachButton, cancelButton] {
-            let w = naturalWidth(b)
-            frames.append((b, NSRect(x: bx, y: y, width: w, height: Self.buttonsHeight)))
-            bx += w + Theme.Space.xs
-        }
-        y += Self.buttonsHeight + pad
+        let sendW = sendButton.size.width
+        frames.append((sendButton, NSRect(x: left, y: y, width: sendW, height: Self.footer)))
+        frames.append((attachButton, NSRect(x: left + sendW + Theme.Space.s, y: y + 3, width: IconButton.size.width, height: IconButton.size.height)))
+        y += Self.footer + Self.pad
 
         if place {
             for (view, frame) in frames where view.frame != frame { view.frame = frame }
         }
-        return y
+        // In place, the row holds the addresses while they are open.
+        return senders.isHidden ? y : max(y, menuRect.maxY + Self.pad)
     }
 
     // MARK: Typing
@@ -424,18 +332,32 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     func controlTextDidChange(_ obj: Notification) {
         guard let field = obj.object as? NSTextField else { return }
         switch field {
-        case toField: model.setTo(field.stringValue)
+        case toField:
+            model.setTo(field.stringValue)
+            sendButton.isCurrent = model.canSend
         case subjectField: model.setSubject(field.stringValue)
         case aliasField: model.setAlias(field.stringValue)
         default: break
         }
     }
 
-    /// Enter in the name field is Use; Enter in To and Subject does
-    /// nothing (the prototype's form has no submit; ⌘Enter sends).
+    /// In From, ↑ and ↓ move over the addresses, Enter takes one, and so does
+    /// Tab once something is typed. Enter in To and Subject goes on to the
+    /// next line (⌘Enter sends); Shift-Tab in To goes back to From.
     func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
-        if control === aliasField { useAlias() }
+        switch selector {
+        case #selector(NSResponder.moveDown(_:)) where control === aliasField: model.moveHighlight(by: 1)
+        case #selector(NSResponder.moveUp(_:)) where control === aliasField: model.moveHighlight(by: -1)
+        case #selector(NSResponder.insertTab(_:)) where control === aliasField && !model.alias.isEmpty: model.chooseHighlighted()
+        case #selector(NSResponder.insertBacktab(_:)) where control === toField: model.togglePicker()
+        case #selector(NSResponder.insertNewline(_:)):
+            if control === aliasField {
+                model.chooseHighlighted()
+            } else {
+                window?.makeFirstResponder(control === toField && !subjectField.isHidden ? subjectField : self.textView)
+            }
+        default: return false
+        }
         return true
     }
 
@@ -447,19 +369,9 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
     @objc private func toggleFrom() { model.togglePicker() }
 
-    @objc private func choose(_ sender: NSButton) { model.choose(sender.title) }
-
-    @objc private func useAlias() {
-        model.setAlias(aliasField.stringValue)
-        let domains = model.domains
-        guard !domains.isEmpty else { return }
-        let index = domains.count > 1 ? max(0, domainPopup.indexOfSelectedItem) : 0
-        model.useAlias(domain: domains[min(index, domains.count - 1)])
-    }
-
     @objc private func send() { router.handle(.send) }
 
-    @objc private func cancel() { router.handle(.escape) }
+    @objc private func close() { router.closePage() }
 
     /// "Attach a file": the open panel as a sheet on the panel. The sheet
     /// takes the key; the panel stays up for it (`KeyLoss`) and is key
@@ -489,7 +401,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 
     private static func caption(_ text: String) -> NSTextField {
         let label = NSTextField(labelWithString: text)
-        label.font = Theme.Font.metaMedium
+        label.font = Theme.Font.fieldLabel
         label.textColor = Theme.Color.secondary
         return label
     }
@@ -508,48 +420,29 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 /// A composer field. Typing in it with every input method is
 /// `TypingActivation`'s (the owner's first key press or click activates the
 /// app; taking the focus does not).
-final class ComposeTextField: NSTextField {}
+final class ComposeTextField: NSTextField {
+    /// It took the keys.
+    var onFocus: () -> Void = {}
 
-/// The composer's text well: a fill under the text with a hairline edge,
-/// blue while it has the keys.
-final class WellView: NSView {
-    var isFocused = false { didSet { if oldValue != isFocused { needsDisplay = true } } }
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-    }
-
-    required init?(coder: NSCoder) { fatalError("WellView is built in code") }
-
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = Theme.Color.well.cgColor
-            layer?.borderColor = (isFocused ? Theme.Color.link : Theme.Color.separator).cgColor
-        }
-        layer?.borderWidth = 1
-        layer?.cornerRadius = Theme.Radius.control
+    override func becomeFirstResponder() -> Bool {
+        let took = super.becomeFirstResponder()
+        // The field's editor would paint the window's colour over a card.
+        (currentEditor() as? NSTextView)?.drawsBackground = false
+        if took { onFocus() }
+        return took
     }
 }
 
 /// The plain text of a draft: no rich text, no smart quotes or dashes, a
 /// placeholder while empty.
 final class ComposeTextView: NSTextView {
-    /// It took the keys, or gave them up.
-    var onFocus: ((Bool) -> Void)?
+    /// It took the keys.
+    var onFocus: () -> Void = {}
 
     override func becomeFirstResponder() -> Bool {
         let took = super.becomeFirstResponder()
-        if took { onFocus?(true) }
+        if took { onFocus() }
         return took
-    }
-
-    override func resignFirstResponder() -> Bool {
-        let gave = super.resignFirstResponder()
-        if gave { onFocus?(false) }
-        return gave
     }
 
     /// The text system it was made with, kept alive here (TextKit 1: the
@@ -591,9 +484,13 @@ final class ComposeTextView: NSTextView {
         isEditable = true
         isSelectable = true
         drawsBackground = false
-        font = Theme.Font.body
-        textColor = Theme.Color.text
-        textContainerInset = NSSize(width: Theme.Space.s, height: Theme.Space.s)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 4
+        defaultParagraphStyle = paragraph
+        font = Theme.Font.letter
+        textColor = Theme.Color.body
+        typingAttributes = [.font: Theme.Font.letter, .foregroundColor: Theme.Color.body, .paragraphStyle: paragraph]
+        textContainerInset = NSSize(width: 0, height: Theme.Space.xl)
         isVerticallyResizable = true
         isHorizontallyResizable = false
         autoresizingMask = [.width]
@@ -603,8 +500,8 @@ final class ComposeTextView: NSTextView {
         isAutomaticTextReplacementEnabled = false
         isAutomaticLinkDetectionEnabled = false
         isAutomaticDataDetectionEnabled = false
-        let placeholder = NSAttributedString(string: "Plain text", attributes: [
-            .foregroundColor: Theme.Color.faint, .font: Theme.Font.body,
+        let placeholder = NSAttributedString(string: "Write your email", attributes: [
+            .foregroundColor: Theme.Color.faint, .font: Theme.Font.letter,
         ])
         // NSTextView draws this while empty; the property is not public, so
         // only where it is there.

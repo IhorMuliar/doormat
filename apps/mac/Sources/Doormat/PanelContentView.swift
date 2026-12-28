@@ -109,6 +109,7 @@ final class PanelContentView: NSView {
 
         actions.perform = { [weak router] command in router?.handle(command) }
         caption.click = { [weak router] board in router?.clickTab(board: board) }
+        caption.close = { [weak router] in router?.closePage() }
         captionObserver = ModelObserver { [weak self, announcer] in
             guard let self else { return }
             self.caption.show(CaptionView.content(self.router, announcer))

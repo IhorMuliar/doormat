@@ -120,8 +120,11 @@ enum Theme {
         static let code = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
         static let reason = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
         static let bigCode = NSFont.monospacedSystemFont(ofSize: 30, weight: .semibold)
-        static let field = NSFont.systemFont(ofSize: 12.5)
-        static let fieldMedium = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        /// The composer's lines, and what stands before each.
+        static let field = NSFont.systemFont(ofSize: 14)
+        static let fieldLabel = NSFont.systemFont(ofSize: 13)
+        /// A page's title ("New email").
+        static let title = NSFont.systemFont(ofSize: 15, weight: .semibold)
     }
 
     // MARK: Colour
@@ -161,8 +164,8 @@ enum Theme {
         /// A search match, under the text's own colour.
         static let match = both("match", dark: 0x6E5700, light: 0xFFE066)
         static let onAccentMatch = NSColor.white.withAlphaComponent(0.3)
-        /// The composer's text well.
-        static let well = both("well", dark: 0x141414, light: 0xF3F3F5)
+        /// The addresses offered under From.
+        static let menu = both("menu", dark: 0x2B2B2B, light: 0xFFFFFF)
         /// The toast: an inverted capsule (dark on light, light on dark).
         static let toast = both("toast", dark: 0xF2F2F2, light: 0x222222)
         static let onToast = both("onToast", dark: 0x111111, light: 0xFFFFFF)
@@ -281,10 +284,8 @@ class PanelButton: NSButton {
         case plain
         /// The action bar's first action: semibold.
         case prominent
-        /// The composer's: a fill.
-        case filled
-        /// The composer's Send: accent fill, white text.
-        case filledProminent
+        /// The composer's Send: blue, or grey while it would not send.
+        case send
         /// A chip ("Pen Store 3", an address to send from): a capsule fill,
         /// inverted when on.
         case chip
@@ -294,15 +295,13 @@ class PanelButton: NSButton {
         case code, link, file
         /// The mat's and the board's tabs: a capsule under the current one.
         case tab
-        /// From, before it is chosen: the warning tint.
-        case warning
     }
 
     var style: Style { didSet { remeasure() } }
     private(set) var key: String?
     /// On the selected card.
     var onAccent = false { didSet { if oldValue != onAccent { needsDisplay = true } } }
-    /// The tab of what is on screen.
+    /// The tab of what is on screen; for Send, that it would send.
     var isCurrent = false { didSet { if oldValue != isCurrent { needsDisplay = true } } }
     /// Only shown: a click goes to what is under it.
     var isPassive = false
@@ -348,11 +347,10 @@ class PanelButton: NSButton {
 
     private var titleFont: NSFont {
         switch style {
-        case .prominent, .filledProminent: Theme.Font.actionProminent
+        case .prominent, .send: Theme.Font.actionProminent
         case .chip: Theme.Font.chip
         case .quiet: Theme.Font.quiet
-        case .warning: Theme.Font.fieldMedium
-        case .plain, .filled: Theme.Font.action
+        case .plain: Theme.Font.action
         case .code: Theme.Font.code
         case .tab: Theme.Font.tab
         case .link, .file: Theme.Font.cardChip
@@ -365,11 +363,12 @@ class PanelButton: NSButton {
     private var padX: CGFloat {
         switch style {
         case .chip, .quiet, .code, .link, .file, .tab: 9
+        case .send: Theme.Space.xxl
         default: Theme.Space.s
         }
     }
 
-    private var height: CGFloat { style == .quiet ? 22 : Theme.Size.control }
+    private var height: CGFloat { style == .send ? 30 : Theme.Size.control }
 
     private func remeasure() {
         var w = ceil((title as NSString).size(withAttributes: [.font: titleFont]).width)
@@ -385,7 +384,7 @@ class PanelButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         let rect = bounds
-        let radius = style == .chip || style == .tab ? rect.height / 2 : Theme.Radius.control
+        let radius = style == .chip || style == .tab ? rect.height / 2 : style == .send ? 8 : Theme.Radius.control
         var background: NSColor?
         var text = Theme.Color.text
         var secondary = Theme.Color.secondary
@@ -396,13 +395,9 @@ class PanelButton: NSButton {
             background = isHighlighted ? Theme.Color.fill : nil
         case .prominent:
             background = isHighlighted ? Theme.Color.fill : nil
-        case .filled:
-            background = isHighlighted ? Theme.Color.fillStrong : Theme.Color.fill
-        case .filledProminent:
-            background = Theme.Color.accent.withSystemEffect(isHighlighted ? .pressed : .none)
-            text = Theme.Color.onAccent
-            keyText = Theme.Color.onAccent
-            keyFill = Theme.Color.onAccentFill
+        case .send:
+            background = isCurrent ? Theme.Color.accent.withAlphaComponent(isHighlighted ? 0.8 : 1) : Theme.Color.fill
+            text = isCurrent ? Theme.Color.onAccent : Theme.Color.faint
         case .chip, .quiet:
             if isOn {
                 background = Theme.Color.text
@@ -423,9 +418,6 @@ class PanelButton: NSButton {
             background = isCurrent ? Theme.Color.fillStrong : isHighlighted ? Theme.Color.fill : nil
             text = isCurrent ? Theme.Color.text : Theme.Color.secondary
             secondary = text
-        case .warning:
-            background = Theme.Color.warningFill
-            text = Theme.Color.warning
         }
         if !isEnabled {
             text = Theme.Color.faint
@@ -456,6 +448,56 @@ class PanelButton: NSButton {
         if let key {
             KeyCap.draw(key, x: x + 5, midY: rect.midY, text: keyText, fill: keyFill)
         }
+    }
+}
+
+// MARK: - Icon buttons
+
+/// A button that is only a symbol (new email, attach, close), on a fill or
+/// bare, with its words as the tooltip and for VoiceOver.
+final class IconButton: NSButton {
+    private let filled: Bool
+    private let symbol: NSImage?
+
+    init(_ name: String, _ words: String, size: CGFloat = 13, filled: Bool = false, target: AnyObject?, action: Selector?) {
+        self.filled = filled
+        symbol = NSImage(systemSymbolName: name, accessibilityDescription: words)?
+            .withSymbolConfiguration(.init(pointSize: size, weight: .medium))
+        super.init(frame: .zero)
+        title = ""
+        isBordered = false
+        focusRingType = .none
+        setButtonType(.momentaryPushIn)
+        toolTip = words
+        setAccessibilityLabel(words)
+        self.target = target
+        self.action = action
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+
+    required init?(coder: NSCoder) { fatalError("IconButton is built in code") }
+
+    static let size = NSSize(width: 30, height: 24)
+    override var intrinsicContentSize: NSSize { Self.size }
+    override var isHighlighted: Bool { didSet { if oldValue != isHighlighted { needsDisplay = true } } }
+    private var hovered = false { didSet { if oldValue != hovered { needsDisplay = true } } }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+    override func viewDidHide() {
+        super.viewDidHide()
+        hovered = false
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if filled || hovered || isHighlighted {
+            (hovered || isHighlighted ? Theme.Color.fillStrong : Theme.Color.fill).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: Theme.Radius.control, yRadius: Theme.Radius.control).fill()
+        }
+        let color = filled || hovered ? Theme.Color.text : Theme.Color.secondary
+        guard let image = symbol?.withSymbolConfiguration(.init(paletteColors: [color])) else { return }
+        let size = image.size
+        image.draw(in: NSRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2, width: size.width, height: size.height),
+                   from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
 }
 

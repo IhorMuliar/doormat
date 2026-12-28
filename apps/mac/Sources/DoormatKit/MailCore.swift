@@ -83,7 +83,7 @@ public struct UnfinishedDraft: Equatable, Sendable { public var id: Int64; publi
 // account that received it), and the unfinished send it came back from, if any.
 public struct SavedDraft: Equatable, Sendable { public var draft: Draft; public var entry: Int64? }
 public enum SenderKind: Equatable, Sendable { case account, identity, arrival }
-public struct SenderAddress: Equatable, Sendable { public var address: String; public var account: String; public var kind: SenderKind }
+public struct SenderAddress: Equatable, Sendable { public var address: String; public var account: String; public var kind: SenderKind; public var accountID: Int64 = 1 }
 public struct SenderChoices: Equatable, Sendable { public var addresses: [SenderAddress]; public var domains: [String] }  // any name @ a domain
 public enum OutgoingState: Equatable, Sendable { case sent, failed(String), cancelled }
 public enum FileOutcome: Equatable, Sendable { case ready(URL), failed(String) }

@@ -2,8 +2,8 @@ import AppKit
 import DoormatKit
 
 /// The search line over the list, the board and the results: the largest
-/// text on the panel (21 points, no box), with the Files switch and the Write
-/// button after it.
+/// text on the panel (21 points, no box), with the Files switch and the
+/// pencil that starts a new email after it.
 ///
 /// Which keys it has is the model's (`PanelModel.wantsSearchFocus`; the
 /// content view moves the focus). Typing for every input method is
@@ -15,7 +15,7 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
     private let router: PanelModel
     let field = SearchField()
     private let files = PanelButton(title: "Files", style: .quiet, target: nil, action: nil)
-    private let write = PanelButton(title: "Write", style: .quiet, target: nil, action: nil)
+    private let write = IconButton("square.and.pencil", "New email (W)", filled: true, target: nil, action: nil)
 
     init(router: PanelModel) {
         self.router = router
@@ -46,7 +46,7 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
         files.action = #selector(toggleFiles)
         write.target = self
         write.action = #selector(writeNew)
-        for button in [files, write] {
+        for button in [files, write] as [NSButton] {
             button.setContentHuggingPriority(.required, for: .horizontal)
             button.setContentCompressionResistancePriority(.required, for: .horizontal)
         }

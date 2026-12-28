@@ -7,7 +7,9 @@ extension FakeMailCore {
     /// per-site addresses on the owner's domain that mail arrived at.
     public func senders() throws -> SenderChoices {
         state.withLock { s in
-            var out = Sample.accounts.map { SenderAddress(address: $0, account: $0, kind: .account) }
+            var out = Sample.accounts.enumerated().map { i, a in
+                SenderAddress(address: a, account: a, kind: .account, accountID: Int64(i + 1))
+            }
             let arrivals = s.messages.values.sorted { Self.newestFirst($0.row, $1.row) }.compactMap(\.deliveredTo)
             for a in arrivals where a.hasSuffix("@\(Sample.domain)") && !out.contains(where: { $0.address == a }) {
                 out.append(SenderAddress(address: a, account: Sample.own, kind: .arrival))

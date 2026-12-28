@@ -2,6 +2,15 @@ import Foundation
 import Observation
 import Synchronization
 
+/// An address From offers.
+public struct SenderOption: Equatable, Sendable {
+    public var address: String
+    /// The account whose own address it is (its colour); nil for any other.
+    public var accountID: Int64?
+    /// Typed just now, never used before.
+    public var isNew: Bool
+}
+
 /// Writing: a reply in place under its letter, or a new email on its own
 /// sheet; the From picker, files, sending through the delayed outbox and
 /// taking it back. See `docs/knowledge/decisions/sending.md`, and the
@@ -92,7 +101,10 @@ public final class ComposeModel: PanelPart {
     @ObservationIgnored public private(set) var to = ""
     @ObservationIgnored public private(set) var subject = ""
     @ObservationIgnored public private(set) var text = ""
-    @ObservationIgnored public private(set) var alias = ""
+    /// What is typed to find an address (From, while `picking`).
+    public private(set) var alias = ""
+    /// Which of `senderOptions` Enter takes.
+    public private(set) var highlighted = 0
 
     /// What was chosen and attached; the typed parts are read at sending.
     private var base: Draft?
@@ -192,7 +204,7 @@ public final class ComposeModel: PanelPart {
     /// From still has to be chosen: drawn in the warning style.
     public var needsFrom: Bool { base != nil && base?.from == nil && !loading }
     /// What the From button says.
-    public var fromTitle: String { loading ? "…" : base?.from ?? "Choose who this is from" }
+    public var fromTitle: String { loading ? "…" : base?.from ?? "Choose your address" }
     /// "the address it was sent to" shows beside From.
     public var fromIsArrival: Bool { base?.replyTo != nil && arrival != nil && base?.from == arrival }
     /// The reply's fixed recipients.
@@ -214,6 +226,50 @@ public final class ComposeModel: PanelPart {
         return out
     }
 
+    /// What From offers while an address is being chosen. Nothing typed: the
+    /// accounts' own addresses (after the one a reply's letter came to), a
+    /// handful, not every address the owner has ever used. Typed: those with
+    /// a word starting with it, six at most, then the typed name at each of
+    /// the owner's domains, as an address made on the spot.
+    public var senderOptions: [SenderOption] {
+        let own = choices?.addresses.filter { $0.kind == .account } ?? []
+        func option(_ address: String, isNew: Bool = false) -> SenderOption {
+            SenderOption(address: address, accountID: own.first { $0.address.caseInsensitiveCompare(address) == .orderedSame }?.accountID,
+                         isNew: isNew)
+        }
+        let typed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+        let all = fromChoices
+        guard !typed.isEmpty else {
+            return all.map { option($0) }.filter { $0.accountID != nil || (isReply && $0.address == arrival) }
+        }
+        let q = typed.lowercased()
+        var out = all.filter { address in
+            let a = address.lowercased()
+            return a.hasPrefix(q) || a.split(whereSeparator: { ".@-_+".contains($0) }).contains { $0.hasPrefix(q) }
+        }.prefix(6).map { option($0) }
+        let parts = typed.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
+        let name = String(parts[0])
+        guard !name.isEmpty, !name.contains(where: { $0.isWhitespace || ",;<>()\"".contains($0) }) else { return out }
+        for domain in domains where parts.count == 1 || domain.hasPrefix(parts[1].lowercased()) {
+            let made = "\(name)@\(domain)"
+            if !all.contains(where: { $0.caseInsensitiveCompare(made) == .orderedSame }) { out.append(option(made, isNew: true)) }
+        }
+        return out
+    }
+
+    /// The account whose own address From is, for its colour.
+    public var fromAccountID: Int64? {
+        guard let from = base?.from else { return nil }
+        return choices?.addresses.first { $0.kind == .account && $0.address.caseInsensitiveCompare(from) == .orderedSame }?.accountID
+    }
+
+    /// Send would send: From is chosen and To says who to.
+    public var canSend: Bool {
+        guard let base, !loading, base.from != nil else { return false }
+        let recipients = isReply ? base.to : Self.addresses(to)
+        return !recipients.isEmpty && (isReply || recipients.allSatisfy(Self.looksLikeAddress))
+    }
+
     /// The domains any name can be sent from.
     public var domains: [String] { choices?.domains ?? [] }
 
@@ -233,7 +289,7 @@ public final class ComposeModel: PanelPart {
             return
         }
         present(Kept(base: .new, to: "", subject: "", text: "", alias: "", arrival: nil, picking: true))
-        requestFocus(.to)
+        requestFocus(.alias)
     }
 
     /// R on a letter (the list's selection, an opened letter, the letter a
@@ -269,7 +325,7 @@ public final class ComposeModel: PanelPart {
                 self.changed()
                 if made.from == nil {
                     self.picking = true
-                    self.requestFocus(self.domains.isEmpty ? .text : .alias)
+                    self.requestFocus(.alias)
                 }
             case .failure(let error):
                 self.say("Not done: \(CatchUpModel.describe(error))")
@@ -280,7 +336,7 @@ public final class ComposeModel: PanelPart {
                     // Typed while the draft was being read: kept, From to
                     // be chosen.
                     self.picking = true
-                    self.requestFocus(self.domains.isEmpty ? .text : .alias)
+                    self.requestFocus(.alias)
                 }
             }
         }
@@ -292,13 +348,53 @@ public final class ComposeModel: PanelPart {
     public func setTo(_ value: String) { to = value; changed() }
     public func setSubject(_ value: String) { subject = value; changed() }
     public func setText(_ value: String) { text = value; changed() }
-    public func setAlias(_ value: String) { alias = value; changed() }
+    public func setAlias(_ value: String) {
+        guard value != alias else { return }
+        alias = value
+        highlighted = 0
+        changed()
+    }
 
-    /// The From button: the picker opens (focus on the name) or closes.
+    /// The From label: choosing starts (the focus on what is typed) or ends.
     public func togglePicker() {
         guard base != nil else { return }
-        picking.toggle()
-        requestFocus(picking && !domains.isEmpty ? .alias : .text)
+        if picking {
+            stopPicking()
+            requestFocus(afterFrom)
+        } else {
+            picking = true
+            highlighted = 0
+            requestFocus(.alias)
+        }
+    }
+
+    /// The owner went on to another field without choosing.
+    public func leftSender() {
+        if picking { stopPicking() }
+    }
+
+    private func stopPicking() {
+        picking = false
+        highlighted = 0
+        if !alias.isEmpty { alias = "" }
+    }
+
+    /// ↓ and ↑ over the options, round the ends.
+    public func moveHighlight(by step: Int) {
+        let count = senderOptions.count
+        guard count > 0 else { return }
+        highlighted = ((highlighted + step) % count + count) % count
+    }
+
+    public func highlight(_ index: Int) {
+        if index != highlighted, senderOptions.indices.contains(index) { highlighted = index }
+    }
+
+    /// Enter: the highlighted option is the sender.
+    public func chooseHighlighted() {
+        let options = senderOptions
+        guard options.indices.contains(highlighted) else { return }
+        choose(options[highlighted].address)
     }
 
     /// One of the picker's addresses.
@@ -307,29 +403,9 @@ public final class ComposeModel: PanelPart {
         b.from = address
         b.fromIsArrival = isReply && address == arrival
         base = b
-        picking = false
+        stopPicking()
         requestFocus(afterFrom)
         resolveAccount(address)
-        changed()
-    }
-
-    /// "Use" (or Enter in the name field): any name at one of the owner's
-    /// domains. Anything after an `@` in the name is dropped.
-    public func useAlias(domain: String) {
-        guard var b = base else { return }
-        let name = alias.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false).first
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
-        guard !name.isEmpty else {
-            say("Type the name before the @.")
-            requestFocus(.alias)
-            return
-        }
-        b.from = "\(name)@\(domain)"
-        b.fromIsArrival = isReply && b.from == arrival
-        base = b
-        picking = false
-        requestFocus(afterFrom)
-        resolveAccount("\(name)@\(domain)")
         changed()
     }
 
@@ -374,10 +450,26 @@ public final class ComposeModel: PanelPart {
 
     public func handle(_ command: PanelCommand) -> Bool {
         switch command {
-        case .escape: return cancel()
+        case .escape: return stepBack() || cancel()
         case .send: return send()
         default: return false
         }
+    }
+
+    /// The close button.
+    public func close() { _ = cancel() }
+
+    /// Esc while choosing an address: what was typed goes first, then a
+    /// change of a sender already chosen; only then does the draft close.
+    private func stepBack() -> Bool {
+        guard picking else { return false }
+        if !alias.isEmpty {
+            setAlias("")
+            return true
+        }
+        guard base?.from != nil else { return false }
+        togglePicker()
+        return true
     }
 
     public var actions: ActionSet { .none }
@@ -397,7 +489,7 @@ public final class ComposeModel: PanelPart {
         guard !loading else { return true }
         guard let from = base.from else {
             picking = true
-            requestFocus(domains.isEmpty ? .text : .alias)
+            requestFocus(.alias)
             say("Choose who this is from first.")
             return true
         }
@@ -925,7 +1017,7 @@ public final class ComposeModel: PanelPart {
 
     /// Where the focus goes when a draft opens or comes back.
     private var naturalFocus: Field {
-        if picking, !domains.isEmpty { return .alias }
+        if picking { return .alias }
         return afterFrom
     }
 
