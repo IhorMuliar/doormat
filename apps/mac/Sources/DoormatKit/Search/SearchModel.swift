@@ -304,16 +304,15 @@ public final class SearchModel: PanelPart {
     @ObservationIgnored private var given = 0
 
     /// The results with copies of one mail, or of a file in it, shown once
-    /// (`MailRow.copyGroup`): the oldest on the page, standing for the others,
-    /// and none that an earlier page showed. Name, size and sender alone do
+    /// (`MailRow.copyGroup`): the oldest, the original, standing for the
+    /// others. Only within one page: an original is never left out for a
+    /// copy already shown, so a pair a page parts is two rows. Name, size and sender alone do
     /// not make a copy: every calendar invite is an "invite.ics" of one size,
     /// and anyone can send a file that looks like another.
-    nonisolated static func withoutCopies(_ items: [SearchItem], of shown: [SearchItem] = []) -> [SearchItem] {
+    nonisolated static func withoutCopies(_ items: [SearchItem]) -> [SearchItem] {
         func key(_ item: SearchItem) -> String? {
             item.row.copyGroup.map { "\($0) \(item.file.map { "\($0.size) \($0.name)" } ?? "")" }
         }
-        var before: [String: Int64] = [:]
-        for item in shown { if let k = key(item) { before[k] = item.row.accountID } }
         var out: [SearchItem] = []
         var at: [String: (index: Int, accounts: Set<Int64>)] = [:]
         for item in items.reversed() {
@@ -321,7 +320,6 @@ public final class SearchModel: PanelPart {
                 out.append(item)
                 continue
             }
-            if let account = before[k], account != item.row.accountID { continue }
             if let (i, accounts) = at[k], !accounts.contains(item.row.accountID) {
                 out[i].row.ids += item.row.ids
                 at[k]?.accounts.insert(item.row.accountID)
@@ -434,7 +432,7 @@ public final class SearchModel: PanelPart {
                 return
             }
             let known = Set(self.items.map(\.id))
-            let fresh = Self.withoutCopies(answer.items.filter { !known.contains($0.id) }, of: self.items)
+            let fresh = Self.withoutCopies(answer.items.filter { !known.contains($0.id) })
             if !fresh.isEmpty { self.items.append(contentsOf: fresh) }
             self.hasMore = answer.full && answer.items.last?.after != cursor
             self.cursor = answer.items.last?.after ?? cursor

@@ -1229,8 +1229,8 @@ impl Store {
     }
 
     /// A fingerprint of each of `ids` that is the same only for copies of one
-    /// mail: its `Message-ID`, sender, subject, readable text, links and
-    /// files. A mail one of the owner's accounts forwards to another keeps
+    /// mail: its `Message-ID`, sender, reply address, subject, readable text,
+    /// links and files (name, type and size; the bytes are not here). A mail one of the owner's accounts forwards to another keeps
     /// all of them. None without a `Message-ID`. The whole mail and not only
     /// its headers, because the sender chooses those: a mail that only
     /// claims to be another must never stand in for it.
@@ -1238,15 +1238,16 @@ impl Store {
         use std::hash::{Hash, Hasher};
         let mut stmt = self.conn.prepare_cached(
             "SELECT d.message_id_header, lower(m.sender_email), m.subject, d.body_text, d.links,
-                    (SELECT group_concat(name || char(1) || size, char(2)) FROM
-                       (SELECT coalesce(name, '') AS name, size FROM attachments
-                        WHERE message_id = m.id AND inline = 0 ORDER BY 1, 2))
+                    d.reply_to_addrs,
+                    (SELECT group_concat(quote(name) || ',' || quote(mime) || ',' || size, ';') FROM
+                       (SELECT coalesce(name, '') AS name, lower(mime_type) AS mime, size FROM attachments
+                        WHERE message_id = m.id AND inline = 0 ORDER BY 1, 2, 3))
              FROM messages m JOIN message_details d ON d.message_id = m.id WHERE m.id = ?1",
         )?;
         let mut out = HashMap::with_capacity(ids.len());
         for id in ids {
-            let parts: Option<[Option<String>; 6]> = stmt
-                .query_row([id.0], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?]))
+            let parts: Option<[Option<String>; 7]> = stmt
+                .query_row([id.0], |r| Ok([r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?]))
                 .optional()?;
             let Some(parts) = parts.filter(|p| p[0].as_deref().is_some_and(|h| !h.trim().is_empty())) else {
                 continue;

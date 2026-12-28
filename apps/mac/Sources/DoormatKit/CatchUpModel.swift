@@ -822,19 +822,26 @@ public final class CatchUpModel {
     public func putAwayFromNotification(_ id: Int64, copying: Bool) {
         let core = self.core
         let place = takeBack.reserve()
-        worker.submit({ Result { try core.putAwayIfWaiting(id: id) } }) { [weak self] result in
+        // Its copies in the other accounts go with it, each on the same
+        // condition: only while it still waits.
+        let copies = (row(id: id) ?? single.flatMap { $0.id == id ? $0 : nil })?.ids.filter { $0 != id } ?? []
+        worker.submit({ () -> Result<(row: MailRow, ids: [Int64])?, any Error> in
+            Result {
+                guard let row = try core.putAwayIfWaiting(id: id) else { return nil }
+                return (row, [id] + copies.filter { (try? core.putAwayIfWaiting(id: $0)) ?? nil != nil })
+            }
+        }) { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(let row?):
+            case .success(let (row, done)?):
                 let code = copying ? row.code : nil
                 if let code { self.copyText(code) }
-                let shown = self.row(id: id) ?? self.single.flatMap { $0.id == id ? $0 : nil } ?? row
+                var shown = self.row(id: id) ?? self.single.flatMap { $0.id == id ? $0 : nil } ?? row
                 self.remove(shown, byOwner: false)
                 self.counts.inbox = max(0, self.counts.inbox - 1)
+                // Taking it back brings back what was put away, no more.
+                shown.ids = done
                 self.recordDone(.putAway, row: shown, at: place)
-                // Its copies in the other accounts go with it.
-                let copies = shown.ids.filter { $0 != id }
-                if !copies.isEmpty { self.send(.putAway, copies) }
                 self.showToast(code.map { "Copied \($0) and put away." } ?? "Put away. Search finds it.", canTakeBack: true)
                 self.statusChanged()
                 self.mailChanged()

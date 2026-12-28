@@ -707,13 +707,12 @@ final class TimedWorker: CoreWorker {
                                    hasAttachment: true, place: place, accountID: account, copyKey: key)
             return SearchItem(file: .make(file: .make(name: "receipt.pdf", mimeType: "", size: 10, id: id), row: row, nameMarks: []))
         }
-        func shown(_ items: [SearchItem], after: [SearchItem] = []) -> [Int64] {
-            SearchModel.withoutCopies(items, of: after).map(\.id)
+        func shown(_ items: [SearchItem]) -> [Int64] {
+            SearchModel.withoutCopies(items).map(\.id)
         }
         let copy = item(2, account: 2, key: "m"), original = item(1, account: 1, key: "m")
         #expect(shown([copy, original]) == [1], "the original stays")
         #expect(SearchModel.withoutCopies([copy, original]).first?.row.ids == [1, 2])
-        #expect(shown([original], after: [copy]) == [], "on the next page too")
         #expect(shown([copy, item(1, account: 1, key: "other")]) == [2, 1], "a mail that only looks the same")
         #expect(shown([copy, item(1, account: 2, key: "m")]) == [2, 1], "twice in one mail")
         #expect(shown([item(3, account: 2, key: "m", place: .junk), original]) == [3, 1], "junk hides nothing")
