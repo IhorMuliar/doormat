@@ -190,8 +190,7 @@ text as designed, the single button appeared on hover without an "Options"
 menu, and pressing it copied the code and put the message away on the
 server without bringing the app forward. The banner cuts a button title off
 at about twenty characters ("Copy 482913 and put a…"), so the title is
-"Copy & put away" and the code is read from the banner's text. The app has
-no icon yet, so the banner shows the system's placeholder.
+"Copy & put away" and the code is read from the banner's text.
 
 Also confirmed by the owner on the same day, with three test messages: a
 message without a code shows the single button "Put away"; a click on the

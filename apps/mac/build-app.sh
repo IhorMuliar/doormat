@@ -16,6 +16,10 @@
 # ⌃⌥⇧⌘F19, and never the default store (see LaunchOptions.swift). The test
 # scripts (measure.sh, test-flow.sh) run it, with --fake-notifications too.
 #
+# The app icon is the layered Icon Composer document Resources/AppIcon.icon,
+# compiled by Xcode's actool into Contents/Resources (Assets.car and
+# AppIcon.icns). Open it in Icon Composer to change it.
+#
 # Run it:  open build/Doormat.app                       (the real core, default store)
 #          build/Doormat.app/Contents/MacOS/Doormat       (same, logging to the terminal)
 #          build/Doormat.app/Contents/MacOS/Doormat --fake-core   (invented mail)
@@ -40,13 +44,22 @@ swift build -c "$config" --product Doormat
 bin="$(swift build -c "$config" --show-bin-path)/Doormat"
 if [ "$test" = 1 ]; then app=build/DoormatTest.app; else app=build/Doormat.app; fi
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp Resources/Info.plist "$app/Contents/Info.plist"
 if [ "$test" = 1 ]; then
     plutil -replace CFBundleIdentifier -string local.doormat.test "$app/Contents/Info.plist"
     plutil -replace CFBundleName -string "Doormat Test" "$app/Contents/Info.plist"
 fi
 cp "$bin" "$app/Contents/MacOS/Doormat"
+# --skip-app-store-deployment leaves out flat 1024-pixel copies only the App
+# Store reads: 0.3 MB instead of 2.1 MB. actool exits 0 on some errors, so
+# the result is checked.
+icon_log=build/icon.log
+xcrun actool Resources/AppIcon.icon --compile "$app/Contents/Resources" --app-icon AppIcon \
+    --platform macosx --minimum-deployment-target 26.0 --skip-app-store-deployment \
+    --output-partial-info-plist build/icon.plist \
+    --output-format human-readable-text --errors --warnings >"$icon_log" 2>&1 || true
+[ -f "$app/Contents/Resources/Assets.car" ] || { cat "$icon_log" >&2; echo "build-app.sh: the app icon did not compile (above); it needs Xcode, not only the Command Line Tools" >&2; exit 1; }
 if [ "$config" = release ]; then strip -x "$app/Contents/MacOS/Doormat"; fi
 codesign --force --sign - --timestamp=none "$app"
 echo "built $app ($(du -sh "$app" | cut -f1))"

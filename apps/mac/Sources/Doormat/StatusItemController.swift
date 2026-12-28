@@ -1,10 +1,10 @@
 import AppKit
 import DoormatKit
 
-/// The menu-bar item: "Mail 3 + 2 junk", a click toggles the panel, a
-/// right-click or ⌃-click opens a small menu (check now, open at login,
-/// quit). A sync problem adds a warning symbol and says what it is in the
-/// tooltip, so it is visible without opening the panel.
+/// The menu-bar item: the glyph and "3 + 2 junk", a click toggles the panel,
+/// a right-click or ⌃-click opens a small menu (check now, open at login,
+/// quit). A sync problem adds a warning symbol after the glyph and says what
+/// it is in the tooltip, so it is visible without opening the panel.
 ///
 /// "Open at Login" shows the login item's live state, read each time the
 /// menu opens (the owner can change it in System Settings too); while macOS
@@ -13,7 +13,6 @@ import DoormatKit
 final class StatusItemController: NSObject, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
-    private let warning = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Sync problem")
 
     private let loginItem: any LoginItem
     private let loginMenuItem = NSMenuItem(title: "Open at Login", action: #selector(toggleLogin), keyEquivalent: "")
@@ -25,8 +24,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         self.loginItem = loginItem
         super.init()
         if let button = item.button {
-            button.title = "Mail"
+            button.image = MenuBarGlyph.image
             button.imagePosition = .imageLeading
+            button.setAccessibilityLabel(Self.spoken(title: "", problem: nil))
             button.target = self
             button.action = #selector(clicked(_:))
             button.sendAction(on: [.leftMouseDown, .rightMouseDown])
@@ -49,15 +49,25 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     func update(counts: Counts?, problem: String?) {
         guard let button = item.button else { return }
-        var title = "Mail"
-        if let counts {
-            title += " \(counts.inbox)"
-            if counts.junkUnseen > 0 { title += " + \(counts.junkUnseen) junk" }
-        }
+        let title = Self.title(for: counts)
+        let image = problem == nil ? MenuBarGlyph.image : MenuBarGlyph.withWarning
+        guard button.title != title || button.image !== image || button.toolTip != problem else { return }
         if button.title != title { button.title = title }
-        let image = problem == nil ? nil : warning
         if button.image !== image { button.image = image }
-        if button.toolTip != problem { button.toolTip = problem }
+        button.toolTip = problem
+        button.setAccessibilityLabel(Self.spoken(title: title, problem: problem))
+    }
+
+    /// "3 + 2 junk": junk is named, never only counted.
+    static func title(for counts: Counts?) -> String {
+        guard let counts else { return "" }
+        return counts.junkUnseen > 0 ? "\(counts.inbox) + \(counts.junkUnseen) junk" : "\(counts.inbox)"
+    }
+
+    /// The glyph has no name of its own, so VoiceOver is told what it is.
+    static func spoken(title: String, problem: String?) -> String {
+        let mail = title.isEmpty ? "Mail" : "Mail \(title)"
+        return problem.map { "\(mail), \($0)" } ?? mail
     }
 
     @objc private func clicked(_ sender: NSStatusBarButton) {

@@ -1,0 +1,139 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "srgb:0.13725,0.53333,0.41569,1.00000",
+          "srgb:0.04314,0.27451,0.21176,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.5,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.5,
+            "y": 1
+          }
+        }
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.09020,0.34118,0.26667,1.00000",
+          "srgb:0.02745,0.14902,0.11373,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.5,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.5,
+            "y": 1
+          }
+        }
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "letter",
+      "layers": [
+        {
+          "image-name": "3-shade.svg",
+          "name": "shade",
+          "glass": false
+        },
+        {
+          "image-name": "3-ink.svg",
+          "name": "ink",
+          "glass": false
+        },
+        {
+          "image-name": "3-letter.svg",
+          "name": "letter",
+          "glass": true
+        }
+      ],
+      "lighting": "individual",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.9
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    },
+    {
+      "name": "slots",
+      "layers": [
+        {
+          "image-name": "2-slots.svg",
+          "name": "slots",
+          "glass": false
+        }
+      ],
+      "lighting": "individual",
+      "shadow": {
+        "kind": "none",
+        "opacity": 1
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    },
+    {
+      "name": "brass",
+      "layers": [
+        {
+          "image-name-specializations": [
+            {
+              "value": "1-screws.svg"
+            },
+            {
+              "appearance": "dark",
+              "value": "1-screws-dark.svg"
+            }
+          ],
+          "name": "screws",
+          "glass": true
+        },
+        {
+          "image-name-specializations": [
+            {
+              "value": "1-plate.svg"
+            },
+            {
+              "appearance": "dark",
+              "value": "1-plate-dark.svg"
+            }
+          ],
+          "name": "plate",
+          "glass": true
+        }
+      ],
+      "lighting": "individual",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.9
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

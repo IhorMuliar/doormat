@@ -160,7 +160,7 @@ design:
 
 Still under test: the owner has not judged any of it on screen.
 
-## Visual design (look chosen; motion and icon not done yet)
+## Visual design (look and icon chosen; motion not done yet)
 
 The requirement is "clean". The interaction prototype
 (`prototypes/ux-doormat.html`) stays the behaviour spec; its fonts, colours
@@ -181,9 +181,16 @@ Every value lives in one theme file, `apps/mac/Sources/Doormat/Theme.swift`.
 The values and their reasons are in
 `docs/knowledge/decisions/visual-design.md`.
 
+The app icon is the letter slot, chosen by the owner out of five concepts on
+2026-12-28: a green front door whose brass letter plate and two screws make a
+face, with a letter coming out like a tongue. The menu-bar item is the same
+face as a one-colour glyph with the counts after it ("3 + 2 junk"), and a
+warning symbol between them when sync has a problem. Both follow the system's
+light, dark and tinted appearances. How they are drawn and built is in
+`docs/knowledge/decisions/app-icon.md`.
+
 Still to do: motion (rows leaving, a letter opening and closing, the panel
-appearing, toasts; short and quiet, and nothing moves under Reduce Motion), the app
-icon and the menu-bar item.
+appearing, toasts; short and quiet, and nothing moves under Reduce Motion).
 
 ## Design questions (answered by testing prototypes)
 
@@ -243,7 +250,7 @@ synthetic corpus for scale. Details and method:
    | Launch to ready | 150 ms | 120 ms |
    | Memory, idle / with a letter open | 25 MB / 30 MB | 18 MB / 19 MB |
    | CPU while hidden | 0% | 0% |
-   | App bundle, core included | 10 MB | 9.2 MiB (9.6 MB) |
+   | App bundle, core and icon included | 10 MB, as `du` counts it (MiB) | 9.8 MiB (10.3 MB), measured 2026-12-28 |
 
    Measured values are medians; each is inside its budget in all three
    runs of `measure.sh`, except R. The owner accepts R as it is (stated
