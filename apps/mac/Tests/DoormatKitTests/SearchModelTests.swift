@@ -701,8 +701,9 @@ final class TimedWorker: CoreWorker {
     }
 
     @Test func aFileIsHiddenOnlyAsTheForwardedCopyOfTheSameMail() {
-        func item(_ id: Int64, account: Int64, mail: String?, name: String = "receipt.pdf", place: Place = .archive) -> SearchItem {
-            let row = MailRow.make(id: id, ids: [id], account: "a\(account)", senderName: "Shop", senderEmail: "shop@example.org",
+        func item(_ id: Int64, account: Int64, mail: String?, name: String = "receipt.pdf", place: Place = .archive,
+                  sender: String = "shop@example.org") -> SearchItem {
+            let row = MailRow.make(id: id, ids: [id], account: "a\(account)", senderName: "Shop", senderEmail: sender,
                                    subject: "", preview: "", receivedAt: Date(timeIntervalSince1970: 0), seen: true, flagged: false,
                                    hasAttachment: true, place: place, accountID: account)
             return SearchItem(file: .make(file: .make(name: name, mimeType: "", size: 10, id: id), row: row, nameMarks: [], messageID: mail))
@@ -716,6 +717,7 @@ final class TimedWorker: CoreWorker {
         #expect(shown([first, item(2, account: 2, mail: "other")]) == [1, 2], "another mail that only looks the same")
         #expect(shown([first, item(2, account: 1, mail: "m")]) == [1, 2], "twice in one mail")
         #expect(shown([first, item(2, account: 2, mail: nil)]) == [1, 2])
+        #expect(shown([item(3, account: 2, mail: "m", sender: "other@example.org"), first]) == [3, 1], "a reused Message-ID")
         #expect(shown([item(3, account: 2, mail: "m", place: .junk), first]) == [3, 1], "junk hides nothing")
     }
 }

@@ -305,16 +305,19 @@ public final class SearchModel: PanelPart {
 
     /// The files without second copies: one of the owner's accounts forwards
     /// to another and both keep the mail, so its files come twice. A copy is
-    /// the same mail (its `Message-ID`) in another account, with a file of
-    /// the same name and size; the newest is shown. Name, size and sender
+    /// the same mail (its `Message-ID`, sender and subject, all of which
+    /// forwarding keeps) in another account, with a file of the same name
+    /// and size; the newest is shown. The `Message-ID` alone is the sender's
+    /// to choose, so another recipient could reuse it. Name, size and sender
     /// alone are not enough: every calendar invite is an "invite.ics" of one
     /// size, and anyone can send a file that looks like another. Junk never
     /// hides a file and is never hidden.
     nonisolated static func withoutCopies(_ items: [SearchItem], of shown: [SearchItem] = []) -> [SearchItem] {
-        struct Key: Hashable { var mail: String, name: String, size: Int64 }
+        struct Key: Hashable { var mail: String, sender: String, subject: String, name: String, size: Int64 }
         func key(_ item: SearchItem) -> Key? {
             guard let file = item.file, let mail = item.messageID, item.row.place != .junk else { return nil }
-            return Key(mail: mail, name: file.name, size: file.size)
+            return Key(mail: mail, sender: item.row.senderEmail.lowercased(), subject: item.row.subject,
+                       name: file.name, size: file.size)
         }
         var account: [Key: Int64] = [:]
         for item in shown { if let k = key(item), account[k] == nil { account[k] = item.row.accountID } }
