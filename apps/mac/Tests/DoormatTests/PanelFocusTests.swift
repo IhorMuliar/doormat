@@ -152,17 +152,44 @@ struct PanelFocusTests {
         #expect(panel.list.openID == nil, "Return in the empty field over the list opens nothing")
         panel.press(kVK_DownArrow)
         #expect(panel.list.selectedID != selected, "the arrows still move the list")
+        #expect(panel.holder == .list, "and give it the keys")
+        try panel.expectListKeysWork(after: "an arrow in the empty field")
+
+        panel.typeKeys("/")
         panel.press(kVK_Escape)
         #expect(panel.holder == .list)
         #expect(panel.router.isShown, "the first Esc only leaves the field")
         try panel.expectListKeysWork()
+    }
 
+    /// The empty field never keeps the list's keys for the next show.
+    @Test func hidingWithNothingTypedGivesTheKeysBack() throws {
+        let panel = TestPanel()
+        panel.show()
         panel.typeKeys("/")
+        #expect(panel.holder == .search)
         panel.hide()
         panel.show()
-        #expect(panel.holder == .search, "/ is kept across a hide, as the prototype's focusQ")
-        panel.press(kVK_Escape)
-        #expect(panel.holder == .list)
+        #expect(panel.holder == .list, "\(panel.holder) has the keys")
+        try panel.expectListKeysWork(after: "a hide with the field focused")
+    }
+
+    /// A click anywhere but the field takes the keys from it (the
+    /// prototype's click handler), so Enter and ⌫ act on the mail clicked.
+    @Test func aClickOnAMailTakesTheKeysFromTheSearchField() throws {
+        let panel = TestPanel()
+        panel.show()
+        let bar = try #require(panel.content.layoutParts.searchBar as? SearchBarView)
+        panel.typeKeys("/")
+        panel.click(bar.field)
+        #expect(panel.holder == .search, "a click into the field leaves it the keys")
+        let table = panel.content.list.table
+        panel.click(table, at: NSPoint(x: 40, y: table.rect(ofRow: 1).midY))
+        #expect(panel.list.openID != nil, "the click opens the mail")
+        #expect(panel.holder == .list, "\(panel.holder) has the keys")
+        panel.press(kVK_Return)
+        #expect(panel.list.openID == nil, "Enter closes it")
+        try panel.expectListKeysWork(after: "a click on a mail")
     }
 
     @Test func resultsThenEscTwice() throws {
@@ -483,6 +510,21 @@ extension TestPanel {
                 charactersIgnoringModifiers: chars, isARepeat: false, keyCode: UInt16(keyCode)) else { continue }
             window.sendEvent(event)
         }
+        settle()
+    }
+
+    /// A left click handed to the panel's own click handler, then to the view
+    /// AppKit would find under it (the panel is not on screen to route it).
+    /// A field is only told, not clicked: its mouse tracking waits for the
+    /// real mouse button.
+    func click(_ view: NSView, at point: NSPoint? = nil) {
+        let point = point ?? NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+        guard let event = NSEvent.mouseEvent(
+            with: .leftMouseDown, location: view.convert(point, to: nil), modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1) else { return }
+        window.mouseDownHandler?(event)
+        if !(view is NSTextField) { view.mouseDown(with: event) }
         settle()
     }
 

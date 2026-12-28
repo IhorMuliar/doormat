@@ -85,8 +85,8 @@ public final class PanelModel {
 
     /// The search field should have the keys: always on the board and the
     /// results, and over the list after `/`, a click into it or typing in
-    /// it, until the search is cleared or the field is left (the
-    /// prototype's `focusQ`). When this turns false the field gives the
+    /// it, until the search is cleared or the field is left: Esc, an arrow,
+    /// a click anywhere else, or the panel hiding with nothing typed. When this turns false the field gives the
     /// keys up, so list keys are never typed into it (after Tab back to the
     /// mat, "Junk again", a search cleared).
     public var wantsSearchFocus: Bool {
@@ -169,9 +169,9 @@ public final class PanelModel {
         searchFocusRequests += 1
     }
 
-    /// Esc in the search field over the list: the field gives up the keys
-    /// (the prototype's blur), nothing else happens. The view moves the
-    /// focus.
+    /// Esc in the search field over the list, or a click outside the field:
+    /// the field gives up the keys (the prototype's blur), nothing else
+    /// happens. The view moves the focus.
     public func leaveSearchField() {
         search.fieldLeft()
     }
@@ -274,6 +274,11 @@ public final class PanelModel {
         case .unsubscribe:
             guard let row = list.selectedRow, row.place == .junk else { return false }
             return junk.unsubscribe(row)
+        case .next, .previous:
+            // An arrow in the empty search field goes into the list, and the
+            // keys with it: Enter and ⌫ then act on the row it moved to.
+            search.fieldLeft()
+            return list.handle(command == .next ? .next : .previous)
         case .open where search.fieldWanted:
             // Return in the search field over the list, nothing typed: the
             // prototype opens nothing (only results and the board open).

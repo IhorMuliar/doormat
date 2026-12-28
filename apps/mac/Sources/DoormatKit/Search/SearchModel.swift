@@ -174,14 +174,18 @@ public final class SearchModel: PanelPart {
         if !fieldWanted { fieldWanted = true }
     }
 
-    /// The field gave the keys up (Esc over the list).
+    /// The field gave the keys up (Esc or an arrow over the list, a click
+    /// anywhere else).
     public func fieldLeft() {
         if fieldWanted { fieldWanted = false }
     }
 
     /// The panel hid: a result opened on its own and Quick Look close, so
-    /// the next show is the results; what is typed stays.
+    /// the next show is the results; what is typed stays. With nothing
+    /// typed the field gives the keys up, so the next show on the list has
+    /// its keys.
     public func panelHidden() {
+        if !isActive { fieldLeft() }
         closeLetter()
         if preview != nil { preview = nil }
     }

@@ -98,7 +98,7 @@ struct PanelModelTests {
         #expect(list.openID == nil)
         #expect(panel.handle(.next), "the arrows still move the list")
         #expect(list.selectedID == 2)
-        panel.leaveSearchField()
+        #expect(!panel.wantsSearchFocus, "and take the keys with them")
         #expect(panel.handle(.open))
         #expect(list.openID == 2)
     }

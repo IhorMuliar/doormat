@@ -206,7 +206,9 @@ final class PanelController: NSObject, NSWindowDelegate {
         DispatchQueue.main.async { [weak self] in self?.keyWentElsewhere() }
     }
 
-    /// A click into one of the panel's text fields starts typing there.
+    /// A click into one of the panel's text fields starts typing there; one
+    /// anywhere but the search field takes the keys from it, so they act on
+    /// the mail clicked.
     private func clicked(_ event: NSEvent) {
         guard let content = panel.contentView else { return }
         var view = content.superview?.hitTest(event.locationInWindow)
@@ -215,6 +217,7 @@ final class PanelController: NSObject, NSWindowDelegate {
             if let field = v as? NSTextField, field.isEditable { return typing.startUsingField() }
             view = v.superview
         }
+        router.leaveSearchField()
     }
 
     private func handleKey(_ event: NSEvent) -> Bool {
