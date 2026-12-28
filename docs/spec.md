@@ -185,7 +185,9 @@ The app icon is the letter slot, chosen by the owner out of five concepts on
 2026-12-28: a green front door whose brass letter plate and two screws make a
 face, with a letter coming out like a tongue. The menu-bar item is the same
 face as a one-colour glyph with the counts after it ("3 + 2 junk"), and a
-warning symbol between them when sync has a problem. Both follow the system's
+warning symbol between them when sync has a problem. The letter is out while
+there is mail in the list and goes in when there is none, so a clean mat shows
+at a glance; junk alone does not bring it out. Both follow the system's
 light, dark and tinted appearances. How they are drawn and built is in
 `docs/knowledge/decisions/app-icon.md`.
 

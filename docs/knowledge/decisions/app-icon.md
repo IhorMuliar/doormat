@@ -65,6 +65,11 @@ door itself rather than a frame around a symbol.[^shape]
 `AppIcon.icns`; `Info.plist` names them in `CFBundleIconName` and
 `CFBundleIconFile`. No Xcode project is needed, but Xcode is.[^noxcode]
 
+`actool` gets full paths. It hands the work to a background process shared by
+every checkout, and that process reads relative paths from the folder it was
+first started in: with relative ones a build in one worktree wrote its icon
+into another checkout's app and broke that app's signature.
+
 `--skip-app-store-deployment` leaves out flat 1024-pixel copies:
 `Assets.car` is 0.28 MB instead of 2.05 MB. One flat 512-pixel copy stays
 (0.24 MB of it) and no option tried removes it.[^measure]
@@ -75,6 +80,11 @@ An 18-point template image, so the menu bar colours it, with the counts as
 the button's title.[^glyph][^bjango] Junk is named in the title and is never
 only a number. The button holds one image, so for a sync problem the glyph
 and the warning symbol are one wider image.
+
+The letter is out only while the inbox count is above zero, so the clean mat
+shows at a glance (the owner asked for it on 2026-12-28). Junk alone leaves it
+in: junk stays unread for weeks and would keep the letter out for good, and it
+has its own number.[^glyph]
 
 It is drawn in code with its gaps cut by the clear blend mode. The same shape
 built with `CGPath` union and subtraction used about 0.2 MB more memory at

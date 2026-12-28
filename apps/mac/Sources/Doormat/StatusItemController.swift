@@ -24,7 +24,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         self.loginItem = loginItem
         super.init()
         if let button = item.button {
-            button.image = MenuBarGlyph.image
+            button.image = MenuBarGlyph.image(letter: false, warning: false)
             button.imagePosition = .imageLeading
             button.setAccessibilityLabel(Self.spoken(title: "", problem: nil))
             button.target = self
@@ -50,13 +50,17 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     func update(counts: Counts?, problem: String?) {
         guard let button = item.button else { return }
         let title = Self.title(for: counts)
-        let image = problem == nil ? MenuBarGlyph.image : MenuBarGlyph.withWarning
+        let image = MenuBarGlyph.image(letter: Self.hasMail(counts), warning: problem != nil)
         guard button.title != title || button.image !== image || button.toolTip != problem else { return }
         if button.title != title { button.title = title }
         if button.image !== image { button.image = image }
         button.toolTip = problem
         button.setAccessibilityLabel(Self.spoken(title: title, problem: problem))
     }
+
+    /// Whether the glyph's letter is out. Junk alone leaves it in: junk has
+    /// its own number, and would otherwise keep the letter out for good.
+    static func hasMail(_ counts: Counts?) -> Bool { (counts?.inbox ?? 0) > 0 }
 
     /// "3 + 2 junk": junk is named, never only counted.
     static func title(for counts: Counts?) -> String {

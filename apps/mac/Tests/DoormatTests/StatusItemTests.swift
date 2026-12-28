@@ -18,26 +18,33 @@ struct StatusItemTests {
         #expect(StatusItemController.title(for: nil) == "")
     }
 
+    @Test func theLetterIsOutOnlyWhileThereIsMail() {
+        #expect(StatusItemController.hasMail(Counts(inbox: 1, junkUnseen: 0)))
+        #expect(!StatusItemController.hasMail(Counts(inbox: 0, junkUnseen: 5)), "junk is not mail on the mat")
+        #expect(!StatusItemController.hasMail(nil))
+    }
+
     @Test func voiceOverHearsWhatTheGlyphShows() {
         #expect(StatusItemController.spoken(title: "3 + 2 junk", problem: nil) == "Mail 3 + 2 junk")
         #expect(StatusItemController.spoken(title: "", problem: "No connection") == "Mail, No connection")
     }
 
     @Test func theGlyphIsATemplateWithItsGapsCutOut() throws {
-        for image in [MenuBarGlyph.image, MenuBarGlyph.withWarning] {
+        let mail = MenuBarGlyph.image(letter: true, warning: false)
+        for image in [mail, MenuBarGlyph.image(letter: false, warning: false), MenuBarGlyph.image(letter: true, warning: true)] {
             #expect(image.isTemplate)
             #expect(image.size.height <= 22, "a menu-bar item is at most 22 points tall")
         }
-        #expect(MenuBarGlyph.withWarning.size.width > MenuBarGlyph.image.size.width)
+        #expect(MenuBarGlyph.image(letter: true, warning: true).size.width > mail.size.width)
 
-        let scale = 10, size = MenuBarGlyph.image.size
+        let scale = 10, size = mail.size
         let rep = try #require(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: Int(size.width) * scale, pixelsHigh: Int(size.height) * scale, bitsPerSample: 8, samplesPerPixel: 4,
             hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
         rep.size = size
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-        MenuBarGlyph.image.draw(in: NSRect(origin: .zero, size: size))
+        mail.draw(in: NSRect(origin: .zero, size: size))
         NSGraphicsContext.restoreGraphicsState()
         func inked(_ x: Double, _ y: Double) -> Bool {
             (rep.colorAt(x: Int(x * Double(scale)), y: Int(y * Double(scale)))?.alphaComponent ?? 0) > 0.5
@@ -52,7 +59,7 @@ struct StatusItemTests {
 
     @Test func draws() throws {
         guard let dir = ProcessInfo.processInfo.environment["DOORMAT_LAYOUT_PNG_DIR"] else { return }
-        let scale: CGFloat = 2, bar = NSSize(width: 260, height: 24)
+        let scale: CGFloat = 2, bar = NSSize(width: 360, height: 24)
         let rep = try #require(NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: Int(bar.width * scale), pixelsHigh: Int(bar.height * 2 * scale), bitsPerSample: 8,
             samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
@@ -65,7 +72,10 @@ struct StatusItemTests {
             colors.0.setFill()
             NSRect(x: 0, y: y, width: bar.width, height: bar.height).fill()
             var x: CGFloat = 10
-            for (image, title) in [(MenuBarGlyph.image, "3 + 2 junk"), (MenuBarGlyph.withWarning, "3")] {
+            for (image, title) in [
+                (MenuBarGlyph.image(letter: true, warning: false), "3 + 2 junk"), (MenuBarGlyph.image(letter: false, warning: false), "0 + 2 junk"),
+                (MenuBarGlyph.image(letter: true, warning: true), "3"),
+            ] {
                 let tinted = NSImage(size: image.size, flipped: false) { rect in
                     image.draw(in: rect)
                     colors.1.setFill()

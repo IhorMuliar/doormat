@@ -55,9 +55,12 @@ cp "$bin" "$app/Contents/MacOS/Doormat"
 # Store reads: 0.3 MB instead of 2.1 MB. actool exits 0 on some errors, so
 # the result is checked.
 icon_log=build/icon.log
-xcrun actool Resources/AppIcon.icon --compile "$app/Contents/Resources" --app-icon AppIcon \
+# Full paths: actool hands the work to a shared background process, which
+# reads relative ones from the folder it was first started in, another
+# checkout's perhaps.
+xcrun actool "$PWD/Resources/AppIcon.icon" --compile "$PWD/$app/Contents/Resources" --app-icon AppIcon \
     --platform macosx --minimum-deployment-target 26.0 --skip-app-store-deployment \
-    --output-partial-info-plist build/icon.plist \
+    --output-partial-info-plist "$PWD/build/icon.plist" \
     --output-format human-readable-text --errors --warnings >"$icon_log" 2>&1 || true
 [ -f "$app/Contents/Resources/Assets.car" ] || { cat "$icon_log" >&2; echo "build-app.sh: the app icon did not compile (above); it needs Xcode, not only the Command Line Tools" >&2; exit 1; }
 if [ "$config" = release ]; then strip -x "$app/Contents/MacOS/Doormat"; fi
