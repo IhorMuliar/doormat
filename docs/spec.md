@@ -246,7 +246,8 @@ synthetic corpus for scale. Details and method:
    | App bundle, core included | 10 MB | 9.2 MiB (9.6 MB) |
 
    Measured values are medians; each is inside its budget in all three
-   runs of `measure.sh`, except R.
+   runs of `measure.sh`, except R. The owner accepts R as it is (stated
+   2026-12-28).
 
 ## Open technical question
 
