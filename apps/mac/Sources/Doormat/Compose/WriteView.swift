@@ -15,20 +15,20 @@ final class WriteView: NSView {
         form.translatesAutoresizingMaskIntoConstraints = false
         addSubview(form)
         NSLayoutConstraint.activate([
-            // The well sits 6 in from the panel, as the rows' selection does.
-            form.topAnchor.constraint(equalTo: topAnchor, constant: Theme.Space.xxs),
-            form.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Theme.rowInset),
-            form.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.rowInset),
-            form.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Theme.rowInset),
+            // Its text starts where a card's would.
+            form.topAnchor.constraint(equalTo: topAnchor, constant: -Theme.Space.s),
+            form.bottomAnchor.constraint(equalTo: bottomAnchor),
+            form.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.edge - Theme.cardPad),
+            form.trailingAnchor.constraint(equalTo: trailingAnchor, constant: Theme.cardPad - Theme.edge),
         ])
     }
 
     required init?(coder: NSCoder) { fatalError("WriteView is built in code") }
 }
 
-/// A reply written in place: the composer under its letter, as one more
-/// row of the list's table (`CatchUpList` asks for its height and shows
-/// it).
+/// A reply written in place: the last part of its mail's card, under a
+/// hairline, as one more row of the list's table (`CatchUpList` asks for its
+/// height and shows it).
 final class ReplyComposerView: NSView {
     private let router: PanelModel
     private let form: ComposerForm
@@ -37,26 +37,24 @@ final class ReplyComposerView: NSView {
         self.router = router
         form = ComposerForm(router: router, mode: .row)
         super.init(frame: .zero)
-        form.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(form)
-        NSLayoutConstraint.activate([
-            form.topAnchor.constraint(equalTo: topAnchor),
-            form.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Self.margin.bottom),
-            form.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.margin.left),
-            form.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.margin.right),
-        ])
+        let hairline = FillView(Theme.Color.separator)
+        for view in [form, hairline] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(view)
+            view.topAnchor.constraint(equalTo: topAnchor).isActive = true
+            view.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.cardInset).isActive = true
+            view.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Theme.cardInset).isActive = true
+        }
+        hairline.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        form.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -Theme.cardGap).isActive = true
         form.heightChanged = { [weak self] in self?.remeasure() }
     }
 
     required init?(coder: NSCoder) { fatalError("ReplyComposerView is built in code") }
 
-    /// Under the letter's text: the letter's text edge (the 16-point edge,
-    /// its 2-point rule and 14), out to the panel's 16-point edge.
-    private static let margin = (left: Theme.edge + Theme.Size.letterRule + 14, right: Theme.edge, bottom: Theme.Space.m)
-
-    /// The row's height in the table for a width.
+    /// Its height for the list's width (the row adds the gap under a card).
     func height(forWidth width: CGFloat) -> CGFloat {
-        form.height(forWidth: width - Self.margin.left - Self.margin.right) + Self.margin.bottom
+        form.height(forWidth: width - 2 * Theme.cardInset)
     }
 
     /// The picker opened or a file was added: the table measures the row

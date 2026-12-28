@@ -12,9 +12,10 @@ struct ContractMappingTests {
 
     private func coreRow(id: Int64 = 7) -> DoormatCore.MailRow {
         DoormatCore.MailRow(
-            id: id, ids: [id], account: "alice@doormat.test", senderName: "Pen Store", senderEmail: "orders@pen.example",
+            id: id, ids: [id], account: "alice@doormat.test", accountId: 3, senderName: "Pen Store", senderEmail: "orders@pen.example",
             subject: "Order 58213", preview: "On its way", receivedAt: when, seen: true, flagged: true,
-            hasAttachment: true, place: .junk, code: nil, until: when, junkWhy: "Gmail: SPF pass", canUnsubscribe: true)
+            hasAttachment: true, place: .junk, code: nil, until: when, junkWhy: "Gmail: SPF pass", canUnsubscribe: true,
+            fileName: "a.pdf", link: DoormatCore.LinkChip(label: "Track parcel", url: "https://t.example/1"))
     }
 
     @Test func rowsCarryUntilReasonAndUnsubscribe() {
@@ -22,6 +23,9 @@ struct ContractMappingTests {
         #expect(row.until == when)
         #expect(row.junkWhy == "Gmail: SPF pass")
         #expect(row.canUnsubscribe)
+        #expect(row.accountID == 3)
+        #expect(row.fileName == "a.pdf")
+        #expect(row.link == .make(label: "Track parcel", url: "https://t.example/1"))
     }
 
     @Test func lettersCarryCcReplyToReasonsAndFileIds() {
@@ -86,7 +90,7 @@ struct ContractMappingTests {
 
     @Test func searchHitsCarryTheirLinkChipAndFilePagesTheirSenders() {
         let row = DoormatCore.MailRow(
-            id: 7, ids: [7], account: "alice@doormat.test", senderName: "Pen Store", senderEmail: "orders@pen.example",
+            id: 7, ids: [7], account: "alice@doormat.test", accountId: 3, senderName: "Pen Store", senderEmail: "orders@pen.example",
             subject: "Order 58213", preview: "", receivedAt: Date(timeIntervalSince1970: 1_800_000_000), seen: true,
             flagged: false, hasAttachment: true, place: .archive, code: nil)
         let hit = DoormatCore.SearchHit(row: row, hit: "Track", hitMarks: [], subjectMarks: [], senderMarks: [],

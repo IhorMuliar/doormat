@@ -10,12 +10,12 @@ extension MailRow {
         id: Int64, ids: [Int64], account: String, senderName: String, senderEmail: String,
         subject: String, preview: String, receivedAt: Date, seen: Bool, flagged: Bool,
         hasAttachment: Bool, place: Place, code: String? = nil, until: Date? = nil, junkWhy: String? = nil,
-        canUnsubscribe: Bool = false
+        canUnsubscribe: Bool = false, accountID: Int64 = 1, fileName: String? = nil, link: LinkChip? = nil
     ) -> MailRow {
         MailRow(id: id, ids: ids, account: account, senderName: senderName, senderEmail: senderEmail,
                 subject: subject, preview: preview, receivedAt: receivedAt, seen: seen, flagged: flagged,
                 hasAttachment: hasAttachment, place: place, code: code, until: until, junkWhy: junkWhy,
-                canUnsubscribe: canUnsubscribe)
+                canUnsubscribe: canUnsubscribe, accountID: accountID, fileName: fileName, link: link)
     }
 }
 

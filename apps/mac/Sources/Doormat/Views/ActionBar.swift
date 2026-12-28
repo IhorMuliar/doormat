@@ -32,7 +32,7 @@ final class ActionBarView: NSView {
     /// A hairline, then the buttons centred in the theme's 42 points; the
     /// first button's title lands on the 16-point edge (10 of bar, 6 of
     /// button). A note goes under them, 2 below, with 8 under it.
-    private static let padX = Theme.edge - Theme.Space.s, spacing = Theme.Space.xs
+    private static let padX = Theme.edge - Theme.Space.s, spacing = Theme.Space.xxs
     private static let noteGap = Theme.Space.xxs, noteBottom = Theme.Space.m
 
     override init(frame: NSRect) {

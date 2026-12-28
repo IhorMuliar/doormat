@@ -290,7 +290,8 @@ public enum Convert {
         .make(id: r.id, ids: r.ids, account: r.account, senderName: r.senderName, senderEmail: r.senderEmail,
               subject: r.subject, preview: r.preview, receivedAt: r.receivedAt, seen: r.seen, flagged: r.flagged,
               hasAttachment: r.hasAttachment, place: place(r.place), code: r.code, until: r.until, junkWhy: r.junkWhy,
-              canUnsubscribe: r.canUnsubscribe)
+              canUnsubscribe: r.canUnsubscribe, accountID: r.accountId, fileName: r.fileName,
+              link: r.link.map { .make(label: $0.label, url: $0.url) })
     }
 
     public static func file(_ f: DoormatCore.MailFile) -> DoormatKit.MailFile {

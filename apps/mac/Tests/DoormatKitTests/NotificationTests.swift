@@ -557,6 +557,17 @@ struct NotificationTests {
         #expect(model.row(id: 7) == nil)
     }
 
+    @Test func clickingTheCodeOnAnotherRowIsCOnThatRow() {
+        model.handle(.toggleOpen)
+        model.clickCode(7)
+        #expect(copied.value == ["7710"])
+        #expect(model.openID == nil)
+        #expect(model.row(id: 7) == nil)
+        #expect(model.row(id: 1) != nil, "the row that was selected stays")
+        model.clickCode(2)
+        #expect(copied.value == ["7710"], "a row without a code does nothing")
+    }
+
     @Test func cOnALetterWithoutACodeDoesNothing() {
         select(2)
         #expect(!model.handle(.copyCode))

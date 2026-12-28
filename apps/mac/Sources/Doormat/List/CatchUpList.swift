@@ -21,7 +21,8 @@ import Observation
 final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     /// One line of the table.
     enum Item: Equatable {
-        case row(MailRow)
+        /// `open`: its letter or its reply is under it, on the same card.
+        case row(MailRow, open: Bool)
         case junkHeading(count: Int)
         case letter(MailRow, CatchUpModel.LetterState?)
         /// The reply being written to this row's message, under its letter.
@@ -29,7 +30,7 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
 
         var key: Key {
             switch self {
-            case .row(let r): .row(r.id)
+            case .row(let r, _): .row(r.id)
             case .junkHeading: .junkHeading
             case .letter(let r, _): .letter(r.id)
             case .composer(let id): .composer(id)
@@ -42,6 +43,9 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     let scrollView = NSScrollView()
     let table = ClickTable()
     var click: (Int64) -> Void = { _ in }
+    /// The code or the link on a row's card was clicked.
+    var copyCode: (Int64) -> Void = { _ in }
+    var openLink: (URL) -> Void = { _ in }
     /// Told the selection it has just put on screen (the model holds
     /// destructive keys until a selection a reload chose has been shown).
     var shown: (Int64?) -> Void = { _ in }
@@ -65,16 +69,6 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         table.onClickRow = { [weak self] index in self?.clicked(index) }
     }
 
-    /// Whether the selection is drawn in the accent: not while a reply is
-    /// written under the selected row (the keys are in the composer).
-    private var focused = true {
-        didSet {
-            guard oldValue != focused else { return }
-            letterCell.quiet = !focused
-            table.enumerateAvailableRowViews { view, _ in (view as? PanelRowView)?.focused = focused }
-        }
-    }
-
     /// Brings the table to the model's state with the smallest change.
     /// `composerFor`: the message a reply is being written to, whose row
     /// gets the composer under it (and under its letter, when open).
@@ -84,19 +78,18 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         next.reserveCapacity(rows.count + 3)
         for (i, row) in rows.enumerated() {
             if i == junkStart { next.append(.junkHeading(count: rows.count - junkStart)) }
-            next.append(.row(row))
-            if row.id == openID { next.append(.letter(row, letter)) }
-            if row.id == composerFor, composerView != nil { next.append(.composer(row.id)) }
+            let open = row.id == openID, replying = row.id == composerFor && composerView != nil
+            next.append(.row(row, open: open || replying))
+            if open { next.append(.letter(row, letter)) }
+            if replying { next.append(.composer(row.id)) }
         }
         let old = items
         items = next
-        focused = composerFor == nil
         if old.map(\.key) == next.map(\.key) {
             let changed = IndexSet(next.indices.filter { old[$0] != next[$0] })
             if !changed.isEmpty {
-                let letters = IndexSet(changed.filter { if case .letter = next[$0] { true } else { false } })
                 table.reloadData(forRowIndexes: changed, columnIndexes: [0])
-                if !letters.isEmpty { table.noteHeightOfRows(withIndexesChanged: letters) }
+                noteHeights(changed.filter { resized(next[$0], from: old[$0]) })
             }
         } else {
             let diff = next.map(\.key).difference(from: old.map(\.key))
@@ -114,11 +107,44 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
             if !changed.isEmpty { table.reloadData(forRowIndexes: changed, columnIndexes: [0]) }
             table.endUpdates()
             // A letter whose text arrived in this same update would keep its
-            // loading height unless told.
-            let letters = IndexSet(changed.filter { if case .letter = next[$0] { true } else { false } })
-            if !letters.isEmpty { table.noteHeightOfRows(withIndexesChanged: letters) }
+            // loading height unless told, and a row opened or closed its old one.
+            noteHeights(changed.filter { i in oldByKey[next[i].key].map { resized(next[i], from: $0) } ?? true })
+        }
+        // An opened or closed row's card gains or loses its lower part.
+        table.enumerateAvailableRowViews { view, row in
+            guard self.items.indices.contains(row), let card = view as? CardRowView else { return }
+            card.shape = self.shape(row)
         }
         select(selectedID, open: openID)
+    }
+
+    private func noteHeights(_ rows: [Int]) {
+        guard !rows.isEmpty else { return }
+        // A view-based table animates a new height unless told not to.
+        NSAnimationContext.beginGrouping()
+        NSAnimationContext.current.duration = 0
+        table.noteHeightOfRows(withIndexesChanged: IndexSet(rows))
+        NSAnimationContext.endGrouping()
+    }
+
+    private func resized(_ item: Item, from old: Item) -> Bool {
+        switch (item, old) {
+        case (.letter, _): true
+        case (.row(let new, let open), .row(let was, let wasOpen)):
+            open != wasOpen || (new.junkWhy == nil) != (was.junkWhy == nil) || (open && new.subject != was.subject)
+        default: false
+        }
+    }
+
+    /// Which part of a card this row is.
+    private func shape(_ row: Int) -> CardRowView.Shape {
+        // A letter's card goes on only into its reply.
+        let last = if row + 1 < items.count, case .composer = items[row + 1] { false } else { true }
+        switch items[row] {
+        case .row(_, let open): return open ? .top : .whole
+        case .letter, .composer: return last ? .bottom : .middle
+        case .junkHeading: return .whole
+        }
     }
 
     private func select(_ id: Int64?, open: Int64?) {
@@ -130,13 +156,41 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
         if table.selectedRowIndexes != [index] {
             table.selectRowIndexes([index], byExtendingSelection: false)
         }
-        if open == id, index + 1 < items.count { table.scrollRowToVisible(index + 1) }
-        table.scrollRowToVisible(index)
+        place(id, index, open: open == id)
         shown(id)
     }
 
+    /// What was last brought into view, so a list read again after a sync
+    /// does not scroll a letter being read.
+    private var placed: (id: Int64, rows: Int, height: CGFloat)?
+
+    /// An opened mail goes to the top, so it has all the room there is; the
+    /// reply under it, being written, is shown whole; any other selected
+    /// card is only brought into view.
+    private func place(_ id: Int64, _ index: Int, open: Bool) {
+        guard open else {
+            placed = nil
+            table.scrollRowToVisible(index)
+            return
+        }
+        var last = index
+        while last + 1 < items.count, items[last + 1].key == .letter(id) || items[last + 1].key == .composer(id) { last += 1 }
+        let height = table.rect(ofRow: last).maxY - table.rect(ofRow: index).minY
+        if let placed, placed.id == id, placed.rows == last - index, placed.height == height { return }
+        placed = (id, last - index, height)
+        if items[last].key == .composer(id) {
+            table.scrollRowToVisible(index)
+            table.scrollRowToVisible(last)
+        } else {
+            let clip = scrollView.contentView
+            let top = NSPoint(x: 0, y: table.rect(ofRow: index).minY - scrollView.contentInsets.top)
+            clip.scroll(to: clip.constrainBoundsRect(NSRect(origin: top, size: clip.bounds.size)).origin)
+            scrollView.reflectScrolledClipView(clip)
+        }
+    }
+
     private func clicked(_ index: Int) {
-        guard items.indices.contains(index), case .row(let row) = items[index] else { return }
+        guard items.indices.contains(index), case .row(let row, _) = items[index] else { return }
         click(row.id)
     }
 
@@ -146,20 +200,23 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         switch items[row] {
-        case .row(let mail): return RowCell.height(for: mail)
+        case .row(let mail, open: true): return CardCell.openHeight(subject: mail.subject, width: contentWidth)
+        case .row(let mail, open: false): return CardCell.height(reason: JunkText.reasonLine(for: mail) != nil) + Theme.cardGap
         case .junkHeading: return HeadingCell.height
         case .letter(let mail, let state):
             letterCell.show(mail, state)
-            return letterCell.height(forWidth: contentWidth)
-        case .composer: return composerHeight(contentWidth)
+            return letterCell.height(forWidth: contentWidth) + CardRowView.gap(shape(row))
+        case .composer: return composerHeight(contentWidth) + Theme.cardGap
         }
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         switch items[row] {
-        case .row(let mail):
-            let cell = tableView.makeView(withIdentifier: RowCell.identifier, owner: nil) as? RowCell ?? RowCell()
-            cell.show(mail)
+        case .row(let mail, let open):
+            let cell = CardCell.reused(by: tableView)
+            cell.show(.list(mail, open: open))
+            cell.copyCode = { [weak self] in self?.copyCode(mail.id) }
+            cell.openLink = { [weak self] link in if let url = URL(string: link.url) { self?.openLink(url) } }
             return cell
         case .junkHeading(let count):
             let cell = tableView.makeView(withIdentifier: HeadingCell.identifier, owner: nil) as? HeadingCell ?? HeadingCell()
@@ -176,14 +233,11 @@ final class CatchUpList: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     /// Selection belongs to the model; the table only shows it.
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
 
-    /// The letter and composer rows are never drawn as selected.
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         switch items[row] {
-        case .letter, .composer: return PlainRowView()
-        default:
-            let view = PanelRowView()
-            view.focused = focused
-            return view
+        case .junkHeading: return PlainRowView()
+        case .row(let mail, _): return CardRowView(shape: shape(row), junk: mail.place == .junk)
+        case .letter, .composer: return CardRowView(shape: shape(row))
         }
     }
 

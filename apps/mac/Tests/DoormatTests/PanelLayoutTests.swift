@@ -18,7 +18,7 @@ import Testing
 @MainActor
 struct PanelLayoutTests {
     enum Part: String, CaseIterable, CustomTestStringConvertible {
-        case list, emptyMat, noAccount, board, search, files, openLetter, reply, write, single, toast
+        case list, emptyMat, noAccount, board, search, files, openLetter, junk, reply, write, single, toast
         var testDescription: String { rawValue }
     }
 
@@ -128,7 +128,10 @@ final class TestPanel {
         case .files:
             router.handle(.toggleFiles)
         case .openLetter:
-            router.handle(.open)
+            // The e-ticket: empty lines, a link and a file.
+            router.list.click(try #require(list.rows.first { $0.senderName == "Lufthansa" }).id)
+        case .junk:
+            router.list.click(try #require(list.rows.last { $0.place == .junk }).id)
         case .reply:
             router.handle(.open)
             settle()
@@ -146,7 +149,7 @@ final class TestPanel {
         }
         settle()
         let wanted: PanelModel.View = switch part {
-        case .list, .openLetter, .reply, .toast, .noAccount: .list
+        case .list, .openLetter, .junk, .reply, .toast, .noAccount: .list
         case .emptyMat, .board: .board
         case .search, .files: .find
         case .write: .write
@@ -258,7 +261,7 @@ final class TestPanel {
         let appearance = controller.panel.effectiveAppearance
         let composed = NSImage(size: view.bounds.size, flipped: false) { rect in
             appearance.performAsCurrentDrawingAppearance {
-                NSColor.windowBackgroundColor.setFill()
+                Theme.Color.panel.setFill()
                 rect.fill()
             }
             image.draw(in: rect)

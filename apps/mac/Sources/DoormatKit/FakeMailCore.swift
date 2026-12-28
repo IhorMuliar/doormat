@@ -134,7 +134,12 @@ public final class FakeMailCore: MailCore {
         try state.withLock { s in
             if s.failReads { throw FakeError.unreadable }
             s.snapshots += 1
-            return CatchUp(rows: Self.list(s, limit: limit), counts: Self.count(s))
+            var rows = Self.list(s, limit: limit)
+            // As the core: the link only on the mat's rows, and not beside a code.
+            for i in rows.indices where rows[i].place == .inbox && rows[i].code == nil {
+                rows[i].link = s.messages[rows[i].id].flatMap(Self.usefulLink)
+            }
+            return CatchUp(rows: rows, counts: Self.count(s))
         }
     }
 

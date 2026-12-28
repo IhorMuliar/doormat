@@ -61,7 +61,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     private var widths: [ObjectIdentifier: CGFloat] = [:]
     private var fromWidths: [String: CGFloat] = [:]
 
-    private static let pad = Theme.Space.xl, labelWidth: CGFloat = 62, rowHeight = Theme.Size.control, gap = Theme.Space.m
+    private static let pad = Theme.cardPad, labelWidth: CGFloat = 62, rowHeight = Theme.Size.control, gap = Theme.Space.m
     private static let rowTextHeight: CGFloat = 104, minTextHeight: CGFloat = 96, buttonsHeight = Theme.Size.control
 
     init(router: PanelModel, mode: Mode) {
@@ -103,6 +103,7 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         subjectField.nextKeyView = textView
 
         textView.delegate = self
+        textView.onFocus = { [weak self] on in self?.textWell.isFocused = on }
         textView.setAccessibilityLabel("Message")
         textScroll.documentView = textView
         textScroll.hasVerticalScroller = true
@@ -115,25 +116,12 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
                      cancelButton] as [NSView] {
             addSubview(view)
         }
-        wantsLayer = true
         observer = ModelObserver { [weak self] in self?.update() }
     }
 
     required init?(coder: NSCoder) { fatalError("ComposerForm is built in code") }
 
     override var isFlipped: Bool { true }
-
-    /// The composer is a well on the material (the prototype's `.comp`):
-    /// a fill with the rows' 10-point corners, under the letter in place or
-    /// filling the panel for new mail.
-    override var wantsUpdateLayer: Bool { true }
-
-    override func updateLayer() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = Theme.Color.fill.cgColor
-        }
-        layer?.cornerRadius = Theme.Radius.row
-    }
 
     /// This form is the one on screen for the draft.
     private var isActive: Bool { mode == .sheet ? model.isWritingNew : model.isReplying }
@@ -522,8 +510,11 @@ final class ComposerForm: NSView, NSTextFieldDelegate, NSTextViewDelegate {
 /// app; taking the focus does not).
 final class ComposeTextField: NSTextField {}
 
-/// The composer's text well: a hairline-edged fill under the text.
+/// The composer's text well: a fill under the text with a hairline edge,
+/// blue while it has the keys.
 final class WellView: NSView {
+    var isFocused = false { didSet { if oldValue != isFocused { needsDisplay = true } } }
+
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
@@ -536,9 +527,9 @@ final class WellView: NSView {
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = Theme.Color.well.cgColor
-            layer?.borderColor = Theme.Color.separator.cgColor
+            layer?.borderColor = (isFocused ? Theme.Color.link : Theme.Color.separator).cgColor
         }
-        layer?.borderWidth = 0.5
+        layer?.borderWidth = 1
         layer?.cornerRadius = Theme.Radius.control
     }
 }
@@ -546,6 +537,21 @@ final class WellView: NSView {
 /// The plain text of a draft: no rich text, no smart quotes or dashes, a
 /// placeholder while empty.
 final class ComposeTextView: NSTextView {
+    /// It took the keys, or gave them up.
+    var onFocus: ((Bool) -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let took = super.becomeFirstResponder()
+        if took { onFocus?(true) }
+        return took
+    }
+
+    override func resignFirstResponder() -> Bool {
+        let gave = super.resignFirstResponder()
+        if gave { onFocus?(false) }
+        return gave
+    }
+
     /// The text system it was made with, kept alive here (TextKit 1: the
     /// text storage owns the layout manager, which owns the container).
     private var storage: NSTextStorage?

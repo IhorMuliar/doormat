@@ -106,7 +106,7 @@ const NOT_USEFUL: &[&str] = &[
     "youtube", "telegram", "tiktok", "help", "support", "contact", "app store", "google play", "download the app",
 ];
 
-/// The message's one useful link, for a search result's chip: the only
+/// The message's one useful link, for a row's chip: the only
 /// web link left once unsubscribe, settings, social and footer links are
 /// set aside, with its label (the host when the label is the address
 /// itself). `None` when there is not exactly one.
@@ -267,13 +267,29 @@ impl Local {
     /// `limit`) with both counts and the account addresses, all from one
     /// snapshot, so a sync committing meanwhile cannot show a message twice
     /// or count it in the wrong list. Recorded as what the window shows.
+    ///
+    /// An inbox row without a code carries its one useful link; junk never
+    /// does, so a link in it is not one click away.
     pub fn catch_up(&self, limit: u32) -> CoreResult<CatchUpList> {
         let store = self.store();
-        let (c, accounts) = store.snapshot(|s| Ok((s.catch_up(limit as usize)?, s.accounts()?)))?;
+        let (c, accounts, links) = store.snapshot(|s| {
+            let c = s.catch_up(limit as usize)?;
+            let ids: Vec<MessageId> = c.inbox.iter().filter(|r| r.code.is_none()).map(|r| r.id).collect();
+            let links = s.links_of(&ids)?;
+            Ok((c, s.accounts()?, links))
+        })?;
         drop(store);
         self.window.set(limit as usize, c.fingerprint);
+        let mut inbox: Vec<MessageSummary> = c.inbox.into_iter().map(MessageSummary::from_row).collect();
+        // `links` is in the rows' order, with some left out.
+        let mut links = links.iter().peekable();
+        for row in &mut inbox {
+            if let Some((_, l)) = links.next_if(|(id, _)| id.0 == row.id) {
+                row.link = useful_link(l);
+            }
+        }
         Ok(CatchUpList {
-            inbox: c.inbox.into_iter().map(MessageSummary::from_row).collect(),
+            inbox,
             unseen_junk: c.unseen_junk.into_iter().map(MessageSummary::from_row).collect(),
             inbox_count: c.inbox_count,
             unseen_junk_count: c.unseen_junk_count,
@@ -346,6 +362,8 @@ impl Local {
                 seen: m.seen,
                 kept: m.flagged,
                 has_files,
+                file_name: m.attachments.iter().find(|(_, a)| !a.inline).and_then(|(_, a)| a.name.clone()),
+                link: None,
                 location: Location::from_role(m.role),
                 code: m.code,
                 until: crate::api::still_to_come(m.until),

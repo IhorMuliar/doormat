@@ -14,6 +14,7 @@ public enum Sample: Sendable {
 
     /// One invented letter, before it has an id and a time.
     struct Template: Sendable {
+        static let accountsInOrder = Sample.accounts
         var account: String
         var to: String
         var name: String
@@ -44,7 +45,8 @@ public enum Sample: Sendable {
                 id: id, ids: [id], account: account, senderName: name, senderEmail: email,
                 subject: subject, preview: preview, receivedAt: receivedAt, seen: seen,
                 flagged: flagged, hasAttachment: !files.isEmpty, place: place, code: code,
-                until: untilDays.map { Sample.day(now, plus: $0) }, junkWhy: junkWhy, canUnsubscribe: canUnsubscribe)
+                until: untilDays.map { Sample.day(now, plus: $0) }, junkWhy: junkWhy, canUnsubscribe: canUnsubscribe,
+                accountID: Int64((Self.accountsInOrder.firstIndex(of: account) ?? 0) + 1), fileName: files.first?.name)
             let mailLinks = links.compactMap { link -> MailLink? in
                 guard let range = text.range(of: link.label) else { return nil }
                 let start = text.utf8.distance(from: text.startIndex, to: range.lowerBound)

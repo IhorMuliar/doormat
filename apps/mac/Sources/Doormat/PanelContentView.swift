@@ -70,21 +70,18 @@ final class PanelContentView: NSView {
             guard let router, router.view == .list || router.view == .single, !router.compose.isReplying else { return }
             router.list.click(id)
         }
+        list.copyCode = { [weak router] id in
+            guard let router, router.view == .list, !router.compose.isReplying else { return }
+            router.list.clickCode(id)
+        }
+        // The browser comes to the front, so the panel hides, as for a link
+        // in a letter.
+        list.openLink = { NSWorkspace.shared.open($0) }
         list.shown = { [weak model] id in model?.selectionShown(id) }
         list.composerHeight = { [weak self] width in self?.composer?.height(forWidth: width) ?? 0 }
 
         let body = self.body
         for view in [list.scrollView, board, find] as [NSView] { fill(view) }
-        // The material first, under everything (see `Theme.material`).
-        let background = Theme.backgroundView()
-        background.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(background)
-        NSLayoutConstraint.activate([
-            background.topAnchor.constraint(equalTo: topAnchor),
-            background.bottomAnchor.constraint(equalTo: bottomAnchor),
-            background.leadingAnchor.constraint(equalTo: leadingAnchor),
-            background.trailingAnchor.constraint(equalTo: trailingAnchor),
-        ])
         let stack = NSStackView(views: [searchBar, rule, caption, body, actions])
         stack.orientation = .vertical
         stack.alignment = .leading

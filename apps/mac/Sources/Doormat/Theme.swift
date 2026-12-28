@@ -2,15 +2,14 @@ import AppKit
 import SwiftUI
 
 /// Every value the panel draws with: type, spacing, colour, radii, and the
-/// few drawn parts that use them (key hints, buttons, the row selection).
-/// Every view reads from here, so the parts cannot drift apart. The look
-/// ("Spotlight": the panel is a translucent material called up over other
-/// work, the search line is the largest thing on it, rows sit on the
-/// material and the selection is the system's filled accent) and the reason
-/// for each value are in `docs/knowledge/decisions/visual-design.md`.
+/// few drawn parts that use them (key hints, buttons). Every view reads from
+/// here, so the parts cannot drift apart. The look ("Cards": an opaque panel,
+/// every mail a card of its own with its subject the largest thing on it,
+/// the selected card filled blue; see `CardCell`) and the reason for each
+/// value are in `docs/knowledge/decisions/visual-design.md`.
 ///
-/// Only what AppKit draws cheaply: system fonts (SF Pro, SF Mono), semantic
-/// system colours, the accent colour, one `NSVisualEffectView`, plain fills.
+/// Only what AppKit draws cheaply: system fonts (SF Pro, SF Mono) and plain
+/// opaque fills. Text contrast is held by `ThemeTests`.
 @MainActor
 enum Theme {
     // MARK: Spacing
@@ -27,20 +26,22 @@ enum Theme {
         static let xxxl: CGFloat = 20
     }
 
-    /// Where every line of text starts, from the panel's left (and where it
-    /// ends, from its right): the search glyph, the caption, row text, the
-    /// action bar's first title.
+    /// Where the bars' text starts, from the panel's sides: the search text,
+    /// the caption, headings, the action bar's first title.
     static let edge: CGFloat = Space.xxl
-    /// How far a row's selection sits in from the panel's sides; a row pads
-    /// its text `edge - rowInset` inside the selection.
-    static let rowInset: CGFloat = Space.s
+    /// How far a card sits in from the panel's sides, how far its text sits
+    /// in from its own, and the space under it.
+    static let cardInset: CGFloat = Space.l
+    static let cardPad: CGFloat = 14
+    static let cardGap: CGFloat = Space.m
+    /// A card's text, from the panel's sides.
+    static let cardEdge: CGFloat = cardInset + cardPad
 
     // MARK: Sizes
 
     enum Size {
-        /// The search bar, the hero: 21-point text on a 54-point line.
+        /// The search bar: 21-point text on a 54-point line.
         static let searchBar: CGFloat = 54
-        static let searchGlyph: CGFloat = 17
         /// The caption: an 11-point line centred in 32. Never less: with no
         /// search bar the caption is the panel's top, in the hidden title
         /// bar's 32-point strip, and a list reaching into that strip gets
@@ -48,55 +49,62 @@ enum Theme {
         static let caption: CGFloat = 32
         /// The action bar's buttons row, without a note.
         static let actionBar: CGFloat = 42
-        /// A two-line row: 6, a 17-point line, 1, a 17-point line, 5.
-        static let row: CGFloat = 46
-        /// What a junk reason line adds to a row.
-        static let reasonLine: CGFloat = 16
-        /// A group heading ("Junk · 5", "Until a date"): 10, 14, 4.
-        static let heading: CGFloat = 28
-        /// The line of a row's text, and of the letter's.
-        static let line: CGFloat = 17
-        static let letterLine: CGFloat = 19
+        /// A card: 10, the sender's 18, 3, the subject's 21, the preview's
+        /// 18, 11.
+        static let card: CGFloat = 81
+        static let cardTop: CGFloat = 10
+        static let senderLine: CGFloat = 18
+        static let subjectGap: CGFloat = 3
+        static let subjectLine: CGFloat = 21
+        static let previewLine: CGFloat = 18
+        static let cardBottom: CGFloat = 11
+        /// What a junk reason line adds to a card.
+        static let reasonLine: CGFloat = 18
+        /// A group heading ("Junk · 5", "Until a date"): 12, 15, 7.
+        static let heading: CGFloat = 34
+        /// The letter's text, and an empty line in it (machine-sent mail has
+        /// one after nearly every line).
+        static let letterLine: CGFloat = 23
+        static let letterBlank: CGFloat = 12
         /// A key hint's cap.
         static let key: CGFloat = 17
         /// A small control: a chip, a composer field, a button.
         static let control: CGFloat = 22
-        /// The 2-point rule down the left of an open letter.
-        static let letterRule: CGFloat = 2
     }
 
     // MARK: Radii
 
-    /// Concentric: the panel's 16 minus the rows' 6-point inset gives the
-    /// rows' and wells' 10, so a selected row's corners follow the panel's.
     enum Radius {
         static let panel: CGFloat = 16
-        static let row: CGFloat = 10
+        static let card: CGFloat = 12
         static let control: CGFloat = 6
         static let key: CGFloat = 4
     }
 
     // MARK: Type
 
-    /// SF Pro and SF Mono only, in four sizes: 21 (search), 13 (body and
-    /// letter), 11 (meta), 28 (a one-time code); 12 and 12.5 for controls.
+    /// SF Pro and SF Mono only: 21 (search), 17 (an open mail's subject), 15
+    /// (subjects and the letter), 13 (sender and preview), 11 (meta), 30 (a
+    /// one-time code); 12 and 12.5 for controls.
     @MainActor
     enum Font {
         static let search = NSFont.systemFont(ofSize: 21)
         static let body = NSFont.systemFont(ofSize: 13)
-        static let bodyMedium = NSFont.systemFont(ofSize: 13, weight: .medium)
+        /// A card's sender: unseen mail's is semibold, seen is regular.
         static let bodySemibold = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        /// Unseen mail's sender; seen is regular; junk a step lighter.
-        static func sender(seen: Bool, junk: Bool) -> NSFont {
-            seen ? body : junk ? bodyMedium : bodySemibold
-        }
+        static func sender(unseen: Bool) -> NSFont { unseen ? bodySemibold : body }
+        /// The largest thing on a card; junk's is a step lighter.
+        static let subject = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        static let subjectJunk = NSFont.systemFont(ofSize: 15, weight: .medium)
+        /// The subject of an open mail, whole.
+        static let subjectOpen = NSFont.systemFont(ofSize: 17, weight: .semibold)
+        static let letter = NSFont.systemFont(ofSize: 15)
+        static let letterMeta = NSFont.systemFont(ofSize: 12)
         static let meta = NSFont.systemFont(ofSize: 11)
         static let metaMedium = NSFont.systemFont(ofSize: 11, weight: .medium)
         static let metaSemibold = NSFont.systemFont(ofSize: 11, weight: .semibold)
         /// Times: tabular figures, so they line up down the list.
         static let time = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-        /// A search hit line.
-        static let hit = NSFont.systemFont(ofSize: 12)
         /// Buttons in the action bar and the composer.
         static let action = NSFont.systemFont(ofSize: 12.5)
         static let actionProminent = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
@@ -105,87 +113,85 @@ enum Theme {
         static let quiet = NSFont.systemFont(ofSize: 12, weight: .medium)
         static let key = NSFont.systemFont(ofSize: 11, weight: .medium)
         static let captionKey = NSFont.systemFont(ofSize: 10, weight: .medium)
+        /// The buttons on a card.
+        static let cardChip = NSFont.systemFont(ofSize: 12, weight: .medium)
         /// SF Mono, only for one-time codes and junk reasons.
-        static let code = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
+        static let code = NSFont.monospacedSystemFont(ofSize: 13, weight: .semibold)
         static let reason = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        static let bigCode = NSFont.monospacedSystemFont(ofSize: 28, weight: .medium)
-        static let link = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        static let bigCode = NSFont.monospacedSystemFont(ofSize: 30, weight: .semibold)
         static let field = NSFont.systemFont(ofSize: 12.5)
         static let fieldMedium = NSFont.systemFont(ofSize: 12.5, weight: .medium)
     }
 
     // MARK: Colour
 
-    /// Semantic system colours, so light, dark, increased contrast and the
-    /// owner's accent colour come from the system.
+    /// Opaque, light and dark. Nothing here depends on what is behind the
+    /// panel or on the system's accent: on the translucent material it had
+    /// first, a dark panel over a white window turned mid-grey, and with the
+    /// Graphite accent the selection was grey on that.
     @MainActor
     enum Color {
-        static let text = NSColor.labelColor
-        static let secondary = NSColor.secondaryLabelColor
+        static let panel = both("panel", dark: 0x141414, light: 0xE8E9EC)
+        static let card = both("card", dark: 0x262626, light: 0xFFFFFF)
+        /// Who and what; the letter; everything else.
+        static let text = both("text", dark: 0xF7F7F7, light: 0x101010)
+        static let body = both("body", dark: 0xEDEDED, light: 0x1C1C1C)
+        static let secondary = both("secondary", dark: 0xA8A8A8, light: 0x5E5E5E)
         /// Placeholders and what cannot be pressed now.
-        static let faint = NSColor.tertiaryLabelColor
-        static let separator = NSColor.separatorColor
-        /// Chips, key hints, quiet buttons, wells.
-        static let fill = NSColor.quaternarySystemFill
-        /// Key caps, pressed, buttons on a well.
-        static let fillStrong = NSColor.tertiarySystemFill
-        static let accent = NSColor.controlAccentColor
-        /// Text in the accent: codes, links, pin dates, the first action.
-        /// With the Graphite accent the accent is a grey that reads as
-        /// disabled, so such text is the label colour there (it keeps its
-        /// weight or face: semibold, SF Mono).
-        static let accentText = NSColor(name: "doormat.accentText") { _ in
-            let accent = NSColor.controlAccentColor.usingColorSpace(.sRGB)
-            return (accent?.saturationComponent ?? 1) < 0.15 ? .labelColor : .controlAccentColor
-        }
-        /// A selected row while the list has the keys.
-        static let selection = NSColor.selectedContentBackgroundColor
-        /// A selected row while the keys are elsewhere (its reply below).
-        static let selectionUnfocused = NSColor.unemphasizedSelectedContentBackgroundColor
-        /// Text on the selection and on the accent.
+        static let faint = both("faint", dark: 0x8A8A8A, light: 0x767676)
+        static let separator = both("separator", dark: 0xFFFFFF, 0.11, light: 0x000000, 0.12)
+        /// Chips, quiet buttons.
+        static let fill = both("fill", dark: 0xFFFFFF, 0.09, light: 0x000000, 0.06)
+        /// Key caps, pressed.
+        static let fillStrong = both("fillStrong", dark: 0xFFFFFF, 0.15, light: 0x000000, 0.11)
+        /// The selected card and Send, and what is written on them.
+        static let accent = both("accent", dark: 0x0B5CD5, light: 0x0B5CD5)
         static let onAccent = NSColor.white
-        static let onAccentSecondary = NSColor.white.withAlphaComponent(0.78)
+        static let onAccentSecondary = both("onAccentSecondary", dark: 0xE3EDFF, light: 0xE3EDFF)
+        static let onAccentFill = NSColor.white.withAlphaComponent(0.18)
+        /// Links, and the field being typed in.
+        static let link = both("link", dark: 0x5CACFF, light: 0x0058C7)
         /// Junk, and what needs doing before it can go on ("Choose who this
-        /// is from"): system orange, darkened in light so it reads as text.
-        static let warning = NSColor(name: "doormat.warning") { appearance in
-            appearance.isDark ? .systemOrange : NSColor(srgbRed: 0.77, green: 0.33, blue: 0, alpha: 1)
-        }
-        static let warningFill = NSColor(name: "doormat.warningFill") { appearance in
-            NSColor.systemOrange.withAlphaComponent(appearance.isDark ? 0.16 : 0.14)
-        }
+        /// is from").
+        static let warning = both("warning", dark: 0xFFA344, light: 0xA84600)
+        static let warningFill = both("warningFill", dark: 0xFFA344, 0.15, light: 0xFFA344, 0.2)
         /// Only what failed (a send that failed, a file that could not be fetched).
-        static let error = NSColor.systemRed
+        static let error = both("error", dark: 0xFF7A70, light: 0xC4231A)
         /// A search match, under the text's own colour.
-        static let match = NSColor(name: "doormat.match") { appearance in
-            NSColor.systemYellow.withAlphaComponent(appearance.isDark ? 0.36 : 0.45)
-        }
-        /// The composer's text well on the material.
-        static let well = NSColor(name: "doormat.well") { appearance in
-            appearance.isDark ? NSColor.black.withAlphaComponent(0.25) : NSColor.white.withAlphaComponent(0.7)
-        }
+        static let match = both("match", dark: 0x6E5700, light: 0xFFE066)
+        static let onAccentMatch = NSColor.white.withAlphaComponent(0.3)
+        /// The composer's text well.
+        static let well = both("well", dark: 0x141414, light: 0xF3F3F5)
         /// The toast: an inverted capsule (dark on light, light on dark).
-        static let toast = NSColor(name: "doormat.toast") { appearance in
-            appearance.isDark ? NSColor(white: 0.93, alpha: 0.96) : NSColor(white: 0.12, alpha: 0.9)
-        }
-        static let onToast = NSColor(name: "doormat.onToast") { appearance in
-            appearance.isDark ? NSColor(white: 0.07, alpha: 1) : .white
-        }
-        static let onToastSecondary = NSColor(name: "doormat.onToastSecondary") { appearance in
-            appearance.isDark ? NSColor(white: 0, alpha: 0.55) : NSColor(white: 1, alpha: 0.62)
-        }
-    }
+        static let toast = both("toast", dark: 0xF2F2F2, light: 0x222222)
+        static let onToast = both("onToast", dark: 0x111111, light: 0xFFFFFF)
+        static let onToastSecondary = both("onToastSecondary", dark: 0x5A5A5A, light: 0xB8B8B8)
 
-    /// The panel's background: the popover material, blended with what is
-    /// behind the window, kept active while the app is not frontmost (the
-    /// panel never activates it).
-    static let material = NSVisualEffectView.Material.popover
+        /// The owner's own addresses, one colour each, so the inbox a mail
+        /// came to is seen before it is read: the label's fill and its text.
+        /// By the account's id, so accounts added one after another differ.
+        static func address(_ account: Int64) -> (fill: NSColor, text: NSColor) {
+            addresses[Int((max(1, account) - 1) % Int64(addresses.count))]
+        }
+        static let addresses: [(fill: NSColor, text: NSColor)] = [
+            (both("amber", dark: 0x5B3A12, light: 0xFFE6C4), both("onAmber", dark: 0xFFC98A, light: 0x6B3D00)),
+            (both("pink", dark: 0x4D2038, light: 0xFFDBE8), both("onPink", dark: 0xFFABCD, light: 0x7D1F4B)),
+            (both("cyan", dark: 0x124350, light: 0xCDEFF7), both("onCyan", dark: 0x8AE0F4, light: 0x0A4C5C)),
+            (both("green", dark: 0x24472D, light: 0xD5F2DC), both("onGreen", dark: 0x9FE6B1, light: 0x1C5A2E)),
+            (both("violet", dark: 0x3C2C66, light: 0xE7DEFC), both("onViolet", dark: 0xCDBBFF, light: 0x4A2C94)),
+            (both("slate", dark: 0x3D414C, light: 0xE0E3EA), both("onSlate", dark: 0xD7DBE6, light: 0x363C4A)),
+        ]
 
-    static func backgroundView() -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = material
-        view.blendingMode = .behindWindow
-        view.state = .active
-        return view
+        private static func both(_ name: String, dark: UInt32, _ darkAlpha: CGFloat = 1,
+                                 light: UInt32, _ lightAlpha: CGFloat = 1) -> NSColor {
+            let d = rgb(dark, darkAlpha), l = rgb(light, lightAlpha)
+            return NSColor(name: "doormat.\(name)") { $0.isDark ? d : l }
+        }
+
+        private static func rgb(_ hex: UInt32, _ alpha: CGFloat) -> NSColor {
+            NSColor(srgbRed: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255,
+                    blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
+        }
     }
 
     // MARK: Shared parts
@@ -205,9 +211,9 @@ enum Theme {
         ceil(label.intrinsicContentSize.width) + 6
     }
 
-    /// A list, the board or the results: a plain table on the material,
-    /// whose rows draw `PanelRowView`'s selection. The table never selects
-    /// by itself; the model does.
+    /// A list, the board or the results: a plain table on the panel, whose
+    /// rows are cards (`CardRowView`). The table never selects by itself;
+    /// the model does.
     static func configure(_ table: NSTableView, _ scrollView: NSScrollView) {
         table.headerView = nil
         table.style = .plain
@@ -272,23 +278,29 @@ class PanelButton: NSButton {
     enum Style {
         /// The action bar: borderless text.
         case plain
-        /// The action bar's first action: accent, semibold.
+        /// The action bar's first action: semibold.
         case prominent
-        /// On a well (the composer): a fill.
+        /// The composer's: a fill.
         case filled
         /// The composer's Send: accent fill, white text.
         case filledProminent
         /// A chip ("Pen Store 3", an address to send from): a capsule fill,
-        /// accent when on.
+        /// inverted when on.
         case chip
-        /// The search bar's Files and Write: a quiet fill, accent when on.
+        /// The search bar's Files and Write: a quiet fill, inverted when on.
         case quiet
+        /// On a card or in a letter: a code to copy, a link to open, a file.
+        case code, link, file
         /// From, before it is chosen: the warning tint.
         case warning
     }
 
     var style: Style { didSet { remeasure() } }
     private(set) var key: String?
+    /// On the selected card.
+    var onAccent = false { didSet { if oldValue != onAccent { needsDisplay = true } } }
+    /// Only shown: a click goes to what is under it.
+    var isPassive = false
     /// After the title, in the secondary colour ("Pen Store" then "3").
     private(set) var detail: String?
     private var measured = NSSize.zero
@@ -324,6 +336,9 @@ class PanelButton: NSButton {
     override var state: NSControl.StateValue { didSet { if oldValue != state { needsDisplay = true } } }
     override var isHighlighted: Bool { didSet { if oldValue != isHighlighted { needsDisplay = true } } }
 
+    override func hitTest(_ point: NSPoint) -> NSView? { isPassive ? nil : super.hitTest(point) }
+
+    private var isOnCard: Bool { style == .code || style == .link || style == .file }
     private var isOn: Bool { (style == .chip || style == .quiet) && state == .on }
 
     private var titleFont: NSFont {
@@ -333,13 +348,17 @@ class PanelButton: NSButton {
         case .quiet: Theme.Font.quiet
         case .warning: Theme.Font.fieldMedium
         case .plain, .filled: Theme.Font.action
+        case .code: Theme.Font.code
+        case .link, .file: Theme.Font.cardChip
         }
     }
 
+    private var detailFont: NSFont { isOnCard ? Theme.Font.chip : titleFont }
+    private var detailGap: CGFloat { isOnCard ? Theme.Space.m : 4 }
+
     private var padX: CGFloat {
         switch style {
-        case .chip: 9
-        case .quiet: 9
+        case .chip, .quiet, .code, .link, .file: 9
         default: Theme.Space.s
         }
     }
@@ -348,7 +367,7 @@ class PanelButton: NSButton {
 
     private func remeasure() {
         var w = ceil((title as NSString).size(withAttributes: [.font: titleFont]).width)
-        if let detail { w += 4 + ceil((detail as NSString).size(withAttributes: [.font: titleFont]).width) }
+        if let detail { w += detailGap + ceil((detail as NSString).size(withAttributes: [.font: detailFont]).width) }
         if let key { w += 5 + KeyCap.size(key).width }
         measured = NSSize(width: w + 2 * padX, height: height)
         invalidateIntrinsicContentSize()
@@ -371,24 +390,28 @@ class PanelButton: NSButton {
             background = isHighlighted ? Theme.Color.fill : nil
         case .prominent:
             background = isHighlighted ? Theme.Color.fill : nil
-            text = Theme.Color.accentText
-            keyText = Theme.Color.accentText
         case .filled:
-            background = isHighlighted ? Theme.Color.fill : Theme.Color.fillStrong
-            keyFill = Theme.Color.fill
+            background = isHighlighted ? Theme.Color.fillStrong : Theme.Color.fill
         case .filledProminent:
             background = Theme.Color.accent.withSystemEffect(isHighlighted ? .pressed : .none)
             text = Theme.Color.onAccent
             keyText = Theme.Color.onAccent
-            keyFill = NSColor.white.withAlphaComponent(0.22)
+            keyFill = Theme.Color.onAccentFill
         case .chip, .quiet:
             if isOn {
-                background = Theme.Color.accent
-                text = Theme.Color.onAccent
-                secondary = Theme.Color.onAccentSecondary
+                background = Theme.Color.text
+                text = Theme.Color.panel
+                secondary = Theme.Color.panel
             } else {
                 background = isHighlighted ? Theme.Color.fillStrong : Theme.Color.fill
-                if style == .quiet { text = Theme.Color.secondary }
+            }
+        case .code, .link, .file:
+            background = onAccent ? Theme.Color.onAccentFill : isHighlighted ? Theme.Color.fillStrong : Theme.Color.fill
+            if onAccent {
+                text = Theme.Color.onAccent
+                secondary = Theme.Color.onAccentSecondary
+            } else if style == .link {
+                text = Theme.Color.link
             }
         case .warning:
             background = Theme.Color.warningFill
@@ -403,16 +426,22 @@ class PanelButton: NSButton {
             background.setFill()
             NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
         }
-        let attributes: [NSAttributedString.Key: Any] = [.font: titleFont, .foregroundColor: text]
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingMiddle
+        let attributes: [NSAttributedString.Key: Any] = [.font: titleFont, .foregroundColor: text, .paragraphStyle: paragraph]
         let titleSize = (title as NSString).size(withAttributes: attributes)
         var x = padX
         let y = rect.midY - titleSize.height / 2
-        (title as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: attributes)
-        x += ceil(titleSize.width)
+        // Narrower than it asked for (a long file name): the title gives.
+        let titleW = max(0, ceil(titleSize.width) - max(0, measured.width - rect.width))
+        (title as NSString).draw(in: NSRect(x: x, y: y, width: titleW + 0.5, height: titleSize.height), withAttributes: attributes)
+        x += titleW
         if let detail {
-            x += 4
-            (detail as NSString).draw(at: NSPoint(x: x, y: y), withAttributes: [.font: titleFont, .foregroundColor: secondary])
-            x += ceil((detail as NSString).size(withAttributes: [.font: titleFont]).width)
+            x += detailGap
+            let of: [NSAttributedString.Key: Any] = [.font: detailFont, .foregroundColor: secondary]
+            let size = (detail as NSString).size(withAttributes: of)
+            (detail as NSString).draw(at: NSPoint(x: x, y: rect.midY - size.height / 2), withAttributes: of)
+            x += ceil(size.width)
         }
         if let key {
             KeyCap.draw(key, x: x + 5, midY: rect.midY, text: keyText, fill: keyFill)
@@ -420,42 +449,35 @@ class PanelButton: NSButton {
     }
 }
 
-// MARK: - Row selection
+// MARK: - Fills
 
-/// A row on the list, the board or the results: the selection is a filled
-/// rounded rectangle inset 6 points from the panel's sides, the accent
-/// while the list has the keys and grey while they are elsewhere (a reply
-/// under the row). Labels in system colours turn white on the accent by
-/// themselves (the row's interior background style); cells with their own
-/// colours follow `backgroundStyle`.
-final class PanelRowView: NSTableRowView {
-    /// Whether the selection is drawn in the accent (the keys are here).
-    var focused = true {
-        didSet { if oldValue != focused { needsDisplay = true; updateBackgroundStyle() } }
+/// A plain colour, with rounded corners or an outline when asked: a layer's
+/// background, so it costs no bitmap.
+final class FillView: NSView {
+    var color: NSColor? { didSet { if oldValue !== color { needsDisplay = true } } }
+    var outline: NSColor? { didSet { if oldValue !== outline { needsDisplay = true } } }
+    private let radius: CGFloat
+
+    init(_ color: NSColor?, radius: CGFloat = 0) {
+        self.color = color
+        self.radius = radius
+        super.init(frame: .zero)
+        wantsLayer = true
     }
 
-    override var isEmphasized: Bool {
-        get { focused }
-        set {}
-    }
+    required init?(coder: NSCoder) { fatalError("FillView is built in code") }
 
-    private func updateBackgroundStyle() {
-        for case let cell as NSTableCellView in subviews { cell.backgroundStyle = interiorBackgroundStyle }
-    }
+    override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
 
-    override func drawSelection(in dirtyRect: NSRect) {
-        guard selectionHighlightStyle != .none else { return }
-        let rect = bounds.insetBy(dx: Theme.rowInset, dy: 0)
-        (focused ? Theme.Color.selection : Theme.Color.selectionUnfocused).setFill()
-        NSBezierPath(roundedRect: rect, xRadius: Theme.Radius.row, yRadius: Theme.Radius.row).fill()
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = color?.cgColor
+            layer?.borderColor = outline?.cgColor
+        }
+        layer?.borderWidth = outline == nil ? 0 : 1
+        layer?.cornerRadius = radius
     }
-}
-
-/// A row view that never draws a selection or emphasis: the open letter
-/// and the composer under a row.
-final class PlainRowView: NSTableRowView {
-    override func drawSelection(in dirtyRect: NSRect) {}
-    override var isEmphasized: Bool { get { false } set {} }
 }
 
 // MARK: - SwiftUI

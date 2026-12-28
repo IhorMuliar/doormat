@@ -283,6 +283,8 @@ mod tests {
             seen: true,
             kept: false,
             has_files: false,
+            file_name: None,
+            link: None,
             location: Location::Inbox,
             code: None,
             until: None,

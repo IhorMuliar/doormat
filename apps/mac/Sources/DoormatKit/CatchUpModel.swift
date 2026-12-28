@@ -345,6 +345,16 @@ public final class CatchUpModel {
         }
     }
 
+    /// The code on a row's card was clicked: what C does, on that row. Like
+    /// any click it is a deliberate look at the row, so it waits for no hold.
+    public func clickCode(_ id: Int64) {
+        guard single == nil, row(id: id)?.code != nil else { return }
+        releaseHold()
+        if openID != id { close() }
+        select(id)
+        _ = copyCodeSelected()
+    }
+
     public func dismissToast() {
         toaster.dismiss()
     }

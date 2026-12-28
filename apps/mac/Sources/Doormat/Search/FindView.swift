@@ -99,7 +99,7 @@ final class FindView: NSView {
             header.topAnchor.constraint(equalTo: topAnchor),
             header.leadingAnchor.constraint(equalTo: leadingAnchor),
             header.trailingAnchor.constraint(equalTo: trailingAnchor),
-            header.heightAnchor.constraint(equalToConstant: 28),
+            header.heightAnchor.constraint(equalToConstant: 30),
             scrollView.topAnchor.constraint(equalTo: header.bottomAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -245,7 +245,7 @@ private final class ChipButton: PanelButton {
     var email = ""
 }
 
-/// The table's rows: one per result, drawn by `ResultCell`.
+/// The table's rows: one per result, drawn by `CardCell`.
 @MainActor
 private final class ResultsSource: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     private var items: [SearchItem] = []
@@ -271,10 +271,7 @@ private final class ResultsSource: NSObject, NSTableViewDataSource, NSTableViewD
         let sameIDs = old.count == next.count && zip(old, next).allSatisfy { $0.id == $1.id }
         if sameIDs {
             let changed = IndexSet(next.indices.filter { old[$0] != next[$0] || oldStates[next[$0].id] != nextStates[next[$0].id] })
-            if !changed.isEmpty {
-                table.reloadData(forRowIndexes: changed, columnIndexes: [0])
-                table.noteHeightOfRows(withIndexesChanged: changed)
-            }
+            if !changed.isEmpty { table.reloadData(forRowIndexes: changed, columnIndexes: [0]) }
             return false
         }
         let appended = next.count > old.count && zip(old, next).allSatisfy { $0.id == $1.id }
@@ -289,19 +286,22 @@ private final class ResultsSource: NSObject, NSTableViewDataSource, NSTableViewD
     func numberOfRows(in tableView: NSTableView) -> Int { items.count }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        ResultCell.height(for: items[row], state: states[items[row].id])
+        CardCell.height(reason: false) + Theme.cardGap
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let cell = tableView.makeView(withIdentifier: ResultCell.identifier, owner: nil) as? ResultCell ?? ResultCell()
-        cell.copyCode = copyCode
-        cell.openLink = openLink
-        cell.show(items[row], state: states[items[row].id])
+        let cell = CardCell.reused(by: tableView)
+        let id = items[row].id
+        cell.copyCode = { [weak self] in self?.copyCode(id) }
+        cell.openLink = { [weak self] _ in self?.openLink(id) }
+        cell.show(.result(items[row], states[id]))
         return cell
     }
 
     /// Selection belongs to the model; the table only shows it.
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
 
-    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { PanelRowView() }
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        CardRowView(junk: items[row].row.place == .junk)
+    }
 }

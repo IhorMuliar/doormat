@@ -119,6 +119,9 @@ pub struct MailRow {
     pub ids: Vec<i64>,
     /// The address of the account the message is in.
     pub account: String,
+    /// The account's id: small, never reused. The window gives each
+    /// account's address a colour by it.
+    pub account_id: i64,
     /// The sender's display name, or the address when there is none.
     pub sender_name: String,
     /// The sender's address; empty for a message without a sender.
@@ -147,6 +150,13 @@ pub struct MailRow {
     /// A trustworthy one-click unsubscribe exists ("can unsubscribe").
     #[uniffi(default)]
     pub can_unsubscribe: bool,
+    /// The name of its first file, when it has one.
+    #[uniffi(default)]
+    pub file_name: Option<String>,
+    /// Its one useful link ("Track parcel"): only on the catch-up list's
+    /// inbox rows. Never on junk.
+    #[uniffi(default)]
+    pub link: Option<LinkChip>,
 }
 
 /// A link in [`Letter::text`]: the UTF-8 bytes `start..end` of the text are
@@ -556,6 +566,7 @@ fn row(m: MessageSummary, account: String) -> MailRow {
         id: m.id,
         ids: vec![m.id],
         account,
+        account_id: m.account_id,
         sender_name,
         sender_email,
         subject: m.subject,
@@ -569,6 +580,8 @@ fn row(m: MessageSummary, account: String) -> MailRow {
         until: m.until.map(time),
         junk_why: m.junk_why,
         can_unsubscribe: m.can_unsubscribe,
+        file_name: m.file_name,
+        link: m.link.map(|l| LinkChip { label: l.label, url: l.url }),
     }
 }
 

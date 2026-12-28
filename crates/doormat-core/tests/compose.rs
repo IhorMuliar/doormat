@@ -272,6 +272,47 @@ fn search_hits_carry_the_one_useful_link() {
 }
 
 #[test]
+fn the_list_carries_the_file_name_and_the_link_but_never_a_junk_link() {
+    let mut w = world();
+    let links = [Link { start: 0, end: 12, url: "https://post.example/track/2045".into() }];
+    let mut put = |remote: &str, mailbox: &str, code: Option<&str>| {
+        let m = FetchedMessage {
+            remote_id: remote.into(),
+            mailbox_ids: vec![mailbox.into()],
+            received_at: 1_800_000_000,
+            subject: remote.into(),
+            attachments: vec![
+                AttachmentMeta {
+                    remote_ref: "logo".into(),
+                    name: Some("logo.png".into()),
+                    mime_type: "image/png".into(),
+                    size: 1,
+                    inline: true,
+                },
+                AttachmentMeta {
+                    remote_ref: "pdf".into(),
+                    name: Some("ticket.pdf".into()),
+                    mime_type: "application/pdf".into(),
+                    size: 1,
+                    inline: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let account = w.jmap;
+        w.put(account, m, Body { links: &links, code, ..Body::text("Track parcel") })
+    };
+    let (plain, coded, junk) =
+        (put("plain", common::INBOX, None), put("coded", common::INBOX, Some("482913")), put("junk", common::JUNK, None));
+    let list = w.local.catch_up(10).unwrap();
+    let row = |id: i64| list.inbox.iter().chain(&list.unseen_junk).find(|r| r.id == id).unwrap();
+    assert_eq!(row(plain).link.as_ref().map(|l| l.label.as_str()), Some("Track parcel"));
+    assert_eq!(row(plain).file_name.as_deref(), Some("ticket.pdf"), "not the inline image");
+    assert_eq!(row(coded).link, None, "the code is its chip");
+    assert_eq!(row(junk).link, None);
+}
+
+#[test]
 fn file_search_counts_senders_and_filters_by_one() {
     let mut w = world();
     let file = |n: u32| AttachmentMeta {

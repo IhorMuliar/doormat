@@ -2,8 +2,8 @@ import AppKit
 import DoormatKit
 
 /// The search line over the list, the board and the results: the largest
-/// thing on the panel (21 points, no box), with a magnifying glass before
-/// it and the Files switch and the Write button after.
+/// text on the panel (21 points, no box), with the Files switch and the Write
+/// button after it.
 ///
 /// Which keys it has is the model's (`PanelModel.wantsSearchFocus`; the
 /// content view moves the focus). Typing for every input method is
@@ -14,7 +14,6 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
 
     private let router: PanelModel
     let field = SearchField()
-    private let glyph = NSImageView()
     private let files = PanelButton(title: "Files", style: .quiet, target: nil, action: nil)
     private let write = PanelButton(title: "Write", style: .quiet, target: nil, action: nil)
 
@@ -33,9 +32,6 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
         field.placeholderAttributedString = NSAttributedString(string: "Search everything", attributes: [
             .font: Theme.Font.search, .foregroundColor: Theme.Color.faint,
         ])
-        glyph.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: Theme.Size.searchGlyph, weight: .regular))
-        glyph.contentTintColor = Theme.Color.secondary
         field.cell?.isScrollable = true
         field.cell?.wraps = false
         field.cell?.usesSingleLineMode = true
@@ -54,16 +50,13 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
             button.setContentHuggingPriority(.required, for: .horizontal)
             button.setContentCompressionResistancePriority(.required, for: .horizontal)
         }
-        glyph.setContentHuggingPriority(.required, for: .horizontal)
         field.setContentHuggingPriority(.init(1), for: .horizontal)
-        for view in [glyph, field, files, write] as [NSView] {
+        for view in [field, files, write] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
         NSLayoutConstraint.activate([
-            glyph.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.edge),
-            glyph.centerYAnchor.constraint(equalTo: centerYAnchor),
-            field.leadingAnchor.constraint(equalTo: glyph.trailingAnchor, constant: Theme.Space.l - 2),
+            field.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Theme.edge - 2),
             field.centerYAnchor.constraint(equalTo: centerYAnchor),
             files.leadingAnchor.constraint(equalTo: field.trailingAnchor, constant: Theme.Space.m),
             files.centerYAnchor.constraint(equalTo: centerYAnchor),

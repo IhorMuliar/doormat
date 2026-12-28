@@ -198,6 +198,11 @@ pub struct MessageSummary {
     /// Flagged: shown in the Kept list.
     pub kept: bool,
     pub has_files: bool,
+    /// The name of its first file, when it has one.
+    pub file_name: Option<String>,
+    /// Its one useful link, only on the catch-up list's inbox rows (search
+    /// hits have their own); never looked for in junk.
+    pub link: Option<HitLink>,
     pub location: Location,
     /// The one-time code in the message (a sign-in or confirmation code),
     /// found when it was synced, to offer on the row and the notification.
@@ -232,6 +237,8 @@ impl MessageSummary {
             seen: r.seen,
             kept: r.flagged,
             has_files: r.has_attachments,
+            file_name: r.file_name,
+            link: None,
             location: Location::from_role(r.role),
             code: r.code,
             until: still_to_come(r.until),
@@ -403,7 +410,7 @@ pub struct SearchHit {
     pub link: Option<HitLink>,
 }
 
-/// A link worth a chip on a search result: its label and where it goes.
+/// A link worth a chip on a row: its label and where it goes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HitLink {
     pub label: String,

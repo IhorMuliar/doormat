@@ -51,10 +51,9 @@ final class DoormatPanel: NSPanel {
         animationBehavior = .none
         titleVisibility = .hidden
         titlebarAppearsTransparent = true
-        // The content draws the material (`Theme.material`); the system still
-        // draws the rounded corners and the shadow.
-        isOpaque = false
-        backgroundColor = .clear
+        // Opaque: what is behind the panel never changes how it reads. The
+        // system still draws the rounded corners and the shadow.
+        backgroundColor = Theme.Color.panel
         for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
             standardWindowButton(button)?.isHidden = true
         }

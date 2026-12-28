@@ -49,6 +49,8 @@ pub struct MessageRow {
     pub flagged: bool,
     /// Has at least one attachment that is not an inline image.
     pub has_attachments: bool,
+    /// The name of the first of those, when it has one.
+    pub file_name: Option<String>,
     /// The one-time code in the message, if the converter found one.
     pub code: Option<String>,
     /// The message's list role, so search results can be labelled (Trash,
@@ -126,6 +128,7 @@ fn fingerprint(lists: [&[MessageRow]; 2], counts: [u64; 2]) -> u64 {
             eat(r.subject.as_bytes());
             eat(r.preview.as_bytes());
             eat(r.code.as_deref().unwrap_or("").as_bytes());
+            eat(r.file_name.as_deref().unwrap_or("").as_bytes());
             eat(&r.until.unwrap_or(i64::MIN).to_le_bytes());
             eat(r.junk_why.as_deref().unwrap_or("").as_bytes());
             eat(&[r.can_unsubscribe as u8]);
@@ -192,11 +195,13 @@ fn typed_words(input: &str) -> impl Iterator<Item = &str> {
 
 const ROW_COLUMNS: &str = "m.id, m.account_id, m.received_at, m.sender_name, m.sender_email, \
      m.subject, m.preview, m.seen, m.flagged, m.has_attachments, m.role, m.code, \
-     m.until, m.junk_why, m.unsubscribe IS NOT NULL";
+     m.until, m.junk_why, m.unsubscribe IS NOT NULL, \
+     CASE WHEN m.has_attachments THEN (SELECT f.name FROM attachments f \
+     WHERE f.message_id = m.id AND f.inline = 0 ORDER BY f.id LIMIT 1) END";
 
 /// How many columns [`ROW_COLUMNS`] has: columns selected after them start
 /// at this index.
-const ROW_WIDTH: usize = 15;
+const ROW_WIDTH: usize = 16;
 
 fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, Option<i64>)> {
     Ok((
@@ -216,6 +221,7 @@ fn message_row(r: &Row<'_>) -> rusqlite::Result<(MessageRow, Option<i64>)> {
             until: r.get(12)?,
             junk_why: r.get(13)?,
             can_unsubscribe: r.get(14)?,
+            file_name: r.get(15)?,
         },
         r.get(10)?,
     ))

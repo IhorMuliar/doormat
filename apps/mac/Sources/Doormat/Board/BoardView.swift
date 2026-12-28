@@ -137,22 +137,20 @@ final class BoardView: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
         switch items[row] {
-        case .heading: BoardHeadingCell.height
-        case .row: BoardRowCell.height
+        case .heading: HeadingCell.height
+        case .row: CardCell.height(reason: false) + Theme.cardGap
         }
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         switch items[row] {
         case .heading(let dated):
-            let cell = tableView.makeView(withIdentifier: BoardHeadingCell.identifier, owner: nil) as? BoardHeadingCell
-                ?? BoardHeadingCell()
-            cell.show(dated: dated)
+            let cell = tableView.makeView(withIdentifier: HeadingCell.identifier, owner: nil) as? HeadingCell ?? HeadingCell()
+            cell.show(title: dated ? "Until a date" : "Until you take it down", note: dated ? " · comes down by itself" : "")
             return cell
         case .row(let mail):
-            let cell = tableView.makeView(withIdentifier: BoardRowCell.identifier, owner: nil) as? BoardRowCell
-                ?? BoardRowCell()
-            cell.show(mail)
+            let cell = CardCell.reused(by: tableView)
+            cell.show(.board(mail))
             return cell
         }
     }
@@ -163,6 +161,6 @@ final class BoardView: NSView, NSTableViewDataSource, NSTableViewDelegate {
     /// Headings are not drawn as selected or hovered.
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         if case .heading = items[row] { return PlainRowView() }
-        return PanelRowView()
+        return CardRowView()
     }
 }

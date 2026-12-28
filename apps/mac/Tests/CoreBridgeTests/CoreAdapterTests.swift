@@ -11,7 +11,7 @@ struct ConvertTests {
 
     private func coreRow(place: DoormatCore.Place = .inbox, code: String? = nil) -> DoormatCore.MailRow {
         DoormatCore.MailRow(
-            id: 7, ids: [7], account: "alice@doormat.test", senderName: "Pen Store", senderEmail: "orders@pen.example",
+            id: 7, ids: [7], account: "alice@doormat.test", accountId: 1, senderName: "Pen Store", senderEmail: "orders@pen.example",
             subject: "Order 58213", preview: "On its way", receivedAt: when, seen: true, flagged: false,
             hasAttachment: true, place: place, code: code)
     }

@@ -18,6 +18,9 @@ public struct MailRow: Identifiable, Equatable, Sendable {
   public var until: Date? = nil   // the day it is good until (00:00 UTC of that date; format in UTC); nil once over
   public var junkWhy: String? = nil  // junk: the row's reason line, "Gmail: SPF pass"
   public var canUnsubscribe: Bool = false  // junk: a trustworthy one-click unsubscribe exists
+  public var accountID: Int64 = 1        // the account's id: small, never reused; its address's colour
+  public var fileName: String? = nil     // its first file's name
+  public var link: LinkChip? = nil       // its one useful link; only on the catch-up list's inbox rows, never on junk
 }
 public struct MailLink: Equatable, Sendable { public var start: Int; public var end: Int; public var url: String }  // UTF-8 byte range in Letter.text
 public struct MailFile: Equatable, Sendable { public var name: String; public var mimeType: String; public var size: Int64; public var id: Int64 = 0 }  // id: for fetchFile/cachedFile
