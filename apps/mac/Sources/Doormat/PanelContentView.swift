@@ -10,13 +10,12 @@ import SwiftUI
 ///                         results (not over a single letter or new mail),
 ///                         a hairline under it
 /// caption       AppKit    CaptionView: "On the mat · 3", "The board",
-///                         "New mail", sync problem, notifications off, esc
-///                         hint
+///                         "New mail", sync problem, notifications off
 /// body          one of:   CatchUpList (AppKit; a single letter is its one
 ///                         row, open; a reply in place is a row under its
 ///                         letter), the empty state (SwiftUI), BoardView,
 ///                         FindView, WriteView
-/// action bar    AppKit    ActionBarView, the buttons for what is on screen
+/// action bar    AppKit    ActionBarView, only for what no key does
 /// toast         SwiftUI   over the bottom of the body
 /// ```
 ///
@@ -120,7 +119,9 @@ final class PanelContentView: NSView {
         }
         actionsObserver = ModelObserver { [weak self] in
             guard let self else { return }
-            self.actions.show(self.router.actions)
+            // Only what no key does ("Junk again"): the owner knows the keys
+            // and wants the room, so the bar is there for nothing else.
+            self.actions.show(ActionSet(self.router.actions.actions.filter { $0.key == nil }))
         }
         observer = ModelObserver { [weak self] in
             guard let self else { return }
@@ -198,21 +199,11 @@ final class PanelContentView: NSView {
     }
 
     /// Once the panel is ready and the main thread idle (after launch):
-    /// makes the parts left out of launch, and the action bar's buttons for
-    /// the board, the results, a letter on the mat and a junk letter, so the
-    /// first Tab or search does not make them (about 0.5 ms a button).
+    /// makes the parts left out of launch.
     func prepareForFirstUse() {
         makeComposers()
         _ = makeEmpty()
         makeToast()
-        let list = router.list
-        var sets = [router.board.actions, router.search.actions]
-        for row in [list.rows.first { $0.place == .inbox }, list.rows.first { $0.place == .junk }] {
-            guard let row else { continue }
-            sets.append(ListActions.set(for: row, single: false))
-            sets.append(ListActions.set(for: row, single: true))
-        }
-        actions.prepare(sets)
     }
 
     required init?(coder: NSCoder) { fatalError("PanelContentView is built in code") }

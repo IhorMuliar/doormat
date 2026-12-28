@@ -74,14 +74,6 @@ final class ActionBarView: NSView {
         needsLayout = true
     }
 
-    /// Makes the buttons of `sets` ahead of their first use (at launch,
-    /// once the panel is ready and the main thread idle).
-    func prepare(_ sets: [ActionSet]) {
-        for set in sets {
-            for action in set.actions { _ = button(for: action) }
-        }
-    }
-
     private func button(for action: PanelAction) -> (button: PanelButton, size: NSSize) {
         let id = "\(action.title)\u{1}\(action.key ?? "")\u{1}\(action.prominent)"
         if let made = buttons[id] { return made }

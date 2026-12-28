@@ -3,8 +3,7 @@ import DoormatKit
 
 /// The caption: "On the mat · 3" (or "New mail" over a letter a
 /// notification opened, or the caption of the part on screen), any sync
-/// problem, that new mail is silent (with the way to System Settings), and
-/// the Esc hint.
+/// problem, and that new mail is silent (with the way to System Settings).
 ///
 /// AppKit and laid out by hand, because it changes with every switch of
 /// part (Tab to the board and back, w, a search starting): as a SwiftUI
@@ -18,8 +17,6 @@ final class CaptionView: NSView {
         var problem: String?
         /// Why banners do not appear, when they do not.
         var silent: String?
-        /// What Esc does here ("hide", "back", "clear", "cancel").
-        var escape: String
 
         var titleText: String { title ?? (count > 0 ? "On the mat · \(count)" : "Nothing on the mat") }
     }
@@ -34,7 +31,6 @@ final class CaptionView: NSView {
     private let silentIcon = CaptionView.symbol("bell.slash")
     private let silent = CaptionView.label()
     private let settings = NSButton(title: "Settings…", target: nil, action: nil)
-    private let escape = KeyHintView()
     private var shown: Content?
 
     private static let padX = Theme.edge, spacing = Theme.Space.l, iconGap = Theme.Space.xs
@@ -50,7 +46,7 @@ final class CaptionView: NSView {
         settings.target = self
         settings.action = #selector(openSettings)
         problem.lineBreakMode = .byTruncatingTail
-        for view in [title, problemIcon, problem, silentIcon, silent, settings, escape] as [NSView] { addSubview(view) }
+        for view in [title, problemIcon, problem, silentIcon, silent, settings] as [NSView] { addSubview(view) }
     }
 
     required init?(coder: NSCoder) { fatalError("CaptionView is built in code") }
@@ -75,7 +71,6 @@ final class CaptionView: NSView {
         silent.toolTip = content.silent
         silentIcon.toolTip = content.silent
         for view in [silent, silentIcon, settings] as [NSView] where view.isHidden == isSilent { view.isHidden = !isSilent }
-        escape.show(key: "Esc", text: content.escape)
         needsLayout = true
     }
 
@@ -94,14 +89,11 @@ final class CaptionView: NSView {
             let frame = NSRect(x: x, y: (midY - height / 2).rounded(), width: max(0, width), height: height)
             if view.frame != frame { view.frame = frame }
         }
-        // Right to left: the Esc hint, then "New mail is silent" and its
+        // Right to left: "New mail is silent" and its
         // Settings link, then the problem, which takes what is left. A label
         // draws its text 2 points inside its frame, so the outer ones reach
         // 2 points into the padding to put the text where SwiftUI's was.
-        var right = bounds.width - Self.padX + 2
-        let esc = escape.intrinsicContentSize
-        right -= esc.width + 2
-        place(escape, x: right, width: esc.width, height: esc.height)
+        var right = bounds.width - Self.padX + 2 + Self.spacing
         if !silent.isHidden {
             for view in [settings, silent] as [NSView] {
                 let s = size(view)
@@ -153,8 +145,7 @@ final class CaptionView: NSView {
         let permission = announcer.permission
         return Content(title: part?.title ?? (model.single != nil ? "New mail" : nil), count: model.counts.inbox,
                        problem: model.listProblem ?? model.syncProblem,
-                       silent: permission.silent ? silence(permission) : nil,
-                       escape: part?.escape ?? "hide")
+                       silent: permission.silent ? silence(permission) : nil)
     }
 
     private static func silence(_ permission: NotificationPermission) -> String {
@@ -163,36 +154,5 @@ final class CaptionView: NSView {
         case .refused: "macOS refused notifications: new mail is silent"
         default: "Notifications are off: new mail is silent"
         }
-    }
-}
-
-/// A key hint and what it does ("Esc hide"): the key in its cap, then the
-/// words, drawn in one pass.
-final class KeyHintView: NSView {
-    private var key = ""
-    private var text = ""
-    private var size = NSSize.zero
-
-    func show(key: String, text: String) {
-        guard key != self.key || text != self.text else { return }
-        self.key = key
-        self.text = text
-        let cap = KeyCap.size(key, font: Theme.Font.captionKey)
-        let words = (" \(text)" as NSString).size(withAttributes: [.font: Theme.Font.meta])
-        size = NSSize(width: cap.width + ceil(words.width), height: cap.height)
-        invalidateIntrinsicContentSize()
-        needsDisplay = true
-    }
-
-    override var intrinsicContentSize: NSSize { size }
-
-    override func draw(_ dirtyRect: NSRect) {
-        KeyCap.draw(key, x: 0, midY: bounds.midY, font: Theme.Font.captionKey, text: Theme.Color.secondary,
-                    fill: Theme.Color.fillStrong)
-        let cap = KeyCap.size(key, font: Theme.Font.captionKey)
-        let attributes: [NSAttributedString.Key: Any] = [.font: Theme.Font.meta, .foregroundColor: Theme.Color.secondary]
-        let words = " \(text)" as NSString
-        let h = words.size(withAttributes: attributes).height
-        words.draw(at: NSPoint(x: cap.width, y: bounds.midY - h / 2), withAttributes: attributes)
     }
 }

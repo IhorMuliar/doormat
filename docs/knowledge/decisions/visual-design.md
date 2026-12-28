@@ -63,9 +63,9 @@ on, and 7 for the letter and for a card's main text.[^tests]
 | Selection, Send | #0B5CD5 in both | White text on it is 5.9 to 1 |
 | Type | 21 search; 17 an open mail's subject; 15 subject and letter; 13 sender and preview; 11 meta; 30 a one-time code | SF Pro; SF Mono only for codes and junk reasons |
 | Weight | Subject semibold; sender semibold when unseen, regular when seen | Nearly all mail on the mat is unseen, so a dot would sit on every card |
-| Card | 81 tall (10, 18, 3, 21, 18, 11), 8 apart, 10 in from the panel, text 14 in, corners 12; a junk reason adds 18 | Four to five fit |
+| Card | 81 tall (10, 18, 3, 21, 18, 11), 8 apart, 10 in from the panel, text 14 in, corners 12; a junk reason adds 18 | Five to six fit |
 | Letter | An empty line is 12 points, not 23 | Machine-sent mail has one after nearly every line |
-| Bars | Search 54, caption 32, action bar 42 | The caption is never less than 32, see below |
+| Bars | Search 54, caption 32 | The caption is never less than 32, see below |
 
 - **Address colours** go by the account's id (`MailRow.accountID`), so
   accounts added one after another differ and a colour never changes; six,
@@ -81,6 +81,13 @@ on, and 7 for the letter and for a card's main text.[^tests]
   stays the selection's and Send's.
 - **The reply's text** has a blue edge while it has the keys; the card above
   it stays blue.
+
+## No bar of buttons, no key hints
+
+The owner had the action bar at the bottom ("Put away ⌫", "Open Enter", …)
+and the caption's "Esc hide" removed on 2026-12-28: they know the keys, and
+the room goes to mail. Every key works as before. The bar appears only for
+an action no key does, which is the board's "Junk again".
 
 ## How it is drawn
 

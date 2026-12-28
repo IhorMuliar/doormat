@@ -112,7 +112,6 @@ enum Theme {
         static let chip = NSFont.systemFont(ofSize: 12)
         static let quiet = NSFont.systemFont(ofSize: 12, weight: .medium)
         static let key = NSFont.systemFont(ofSize: 11, weight: .medium)
-        static let captionKey = NSFont.systemFont(ofSize: 10, weight: .medium)
         /// The buttons on a card.
         static let cardChip = NSFont.systemFont(ofSize: 12, weight: .medium)
         /// SF Mono, only for one-time codes and junk reasons.
@@ -231,7 +230,7 @@ enum Theme {
         scrollView.hasVerticalScroller = true
         scrollView.autohidesScrollers = true
         scrollView.automaticallyAdjustsContentInsets = false
-        scrollView.contentInsets = NSEdgeInsets(top: Space.xxs, left: 0, bottom: Space.xs, right: 0)
+        scrollView.contentInsets = NSEdgeInsets(top: Space.xxs, left: 0, bottom: Space.xxs, right: 0)
     }
 }
 
