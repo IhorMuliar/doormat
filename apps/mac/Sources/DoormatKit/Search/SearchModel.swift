@@ -199,7 +199,7 @@ public final class SearchModel: PanelPart {
     /// board took down a pin opened from them): the same question again.
     public func refresh() {
         guard isActive else { return }
-        ask(limit: max(Self.pageSize, items.count), keep: selectedID)
+        ask(limit: max(Self.pageSize, given), keep: selectedID)
     }
 
     // MARK: Keys
@@ -290,13 +290,29 @@ public final class SearchModel: PanelPart {
         if let preview { return PanelCaption(preview.name, escape: "close") }
         let n = "\(items.count)\(hasMore ? "+" : "")"
         let typed = !query.trimmingCharacters(in: .whitespaces).isEmpty
-        let title = files ? (typed ? "Files · \(n)" : "All files · \(n)") : "Found · \(n)"
+        let title = files ? (typed ? "Files · \(n)" : (hasMore ? "All files" : "All files · \(n)")) : "Found · \(n)"
         return PanelCaption(title, escape: "clear")
     }
 
     public var openLetter: OpenLetter? { opened }
 
     // MARK: Asking the core
+
+    /// Where the next page starts, and how many rows the core has given:
+    /// not `items`' own, from which second copies of a file are left out.
+    @ObservationIgnored private var cursor: PageAfter?
+    @ObservationIgnored private var given = 0
+
+    /// The files not already shown. The same file often comes twice: one
+    /// account forwards to another, and both keep the mail. A copy has the
+    /// sender, the name and the size of the first; the newest is shown.
+    private static func withoutCopies(_ items: [SearchItem], of shown: [SearchItem] = []) -> [SearchItem] {
+        func key(_ item: SearchItem) -> String? {
+            item.file.map { "\(item.row.senderEmail.lowercased())\u{1}\($0.name)\u{1}\($0.size)" }
+        }
+        var seen = Set(shown.compactMap(key))
+        return items.filter { item in key(item).map { seen.insert($0).inserted } ?? true }
+    }
 
     /// A new question: the first page of what is typed now.
     private func restart() {
@@ -321,7 +337,7 @@ public final class SearchModel: PanelPart {
     private func coreChanged() {
         if let opened { readLetter(opened.row, keepShown: true) }
         guard isActive else { return }
-        ask(limit: max(Self.pageSize, items.count), keep: selectedID)
+        ask(limit: max(Self.pageSize, given), keep: selectedID)
     }
 
     private struct Answer: Sendable {
@@ -357,7 +373,10 @@ public final class SearchModel: PanelPart {
                 self.hasMore = false
                 self.problem = why
                 self.answered = true
-            case .answer(let answer):
+            case .answer(var answer):
+                self.cursor = answer.items.last?.after
+                self.given = answer.items.count
+                answer.items = Self.withoutCopies(answer.items)
                 if self.problem != nil { self.problem = nil }
                 if self.items != answer.items { self.items = answer.items }
                 if let senders = answer.senders, self.senders != senders { self.senders = senders }
@@ -379,26 +398,31 @@ public final class SearchModel: PanelPart {
     /// The next page, after the last result of the first page on screen
     /// (only once the newest question's first page is there).
     private func loadMore() {
-        guard hasMore, loadingPage == nil, answered, shownSerial == serial, let last = items.last else { return }
+        guard hasMore, loadingPage == nil, answered, shownSerial == serial, let cursor else { return }
         pageNumber += 1
         let page = pageNumber
         loadingPage = page
         let mine = serial
-        let job = question(after: last.after, limit: Self.pageSize, mine: mine)
+        let job = question(after: cursor, limit: Self.pageSize, mine: mine)
         worker.submit(job) { [weak self] reply in
             guard let self else { return }
             // Every answer ends its own loading, stale or not.
             if self.loadingPage == page { self.loadingPage = nil }
             // Only for the question and the rows it was asked after.
-            guard self.serial == mine, self.shownSerial == mine, self.items.last?.id == last.id else { return }
+            guard self.serial == mine, self.shownSerial == mine, self.cursor == cursor else { return }
             guard case .answer(let answer) = reply else {
                 self.hasMore = false
                 return
             }
             let known = Set(self.items.map(\.id))
-            let fresh = answer.items.filter { !known.contains($0.id) }
+            let fresh = Self.withoutCopies(answer.items.filter { !known.contains($0.id) }, of: self.items)
             if !fresh.isEmpty { self.items.append(contentsOf: fresh) }
-            self.hasMore = answer.full && !fresh.isEmpty
+            self.hasMore = answer.full && answer.items.last?.after != cursor
+            self.cursor = answer.items.last?.after ?? cursor
+            self.given += answer.items.count
+            // A page of nothing but copies moves no row, so nothing would
+            // ask for the one after it.
+            if fresh.isEmpty { self.loadMore() }
         }
     }
 
@@ -539,7 +563,7 @@ public final class SearchModel: PanelPart {
             guard Self.kind(of: open.row) == .putAway, open.row.place != .inbox, open.row.place != .junk,
                   let board = panel?.board, board.pin(open.row) else { return false }
             closeLetter()
-            if isActive { ask(limit: max(Self.pageSize, items.count), keep: selectedID) }
+            if isActive { ask(limit: max(Self.pageSize, given), keep: selectedID) }
             return true
         default:
             return false

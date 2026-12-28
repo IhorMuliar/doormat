@@ -2,11 +2,12 @@ import AppKit
 import DoormatKit
 import Quartz
 
-/// The results in the list's place: "Only from" chips and a table of
+/// The results in the list's place: a chip per sender to see only
+/// theirs, and a table of
 /// messages or files.
 ///
 /// ```
-/// Only from  [Pen Store 2] [Hetzner 1]          newest first
+/// [Pen Store 2] [Hetzner 1]
 /// ┌ table (reused cells, hundreds of rows cost what fits) ┐
 /// │ Quick Look of a file, over the table, while shown     │
 /// └ "Nothing found for "q". The start of a word is enough." ┘
@@ -24,8 +25,6 @@ final class FindView: NSView {
     private var model: SearchModel { router.search }
 
     private let header = NSStackView()
-    private let onlyFrom = Theme.label(Theme.Font.chip, Theme.Color.secondary)
-    private let newest = Theme.label(Theme.Font.chip, Theme.Color.secondary)
     private let chipBox = NSStackView()
     private var chipButtons: [ChipButton] = []
     private let scrollView = NSScrollView()
@@ -36,14 +35,15 @@ final class FindView: NSView {
     private var observers: [ModelObserver] = []
     private var shownChips: [SenderCount] = []
     private var shownSender: String?
+    private var shownFiles = false
+    /// The chips' line: no height without chips.
+    private var headerHeight: NSLayoutConstraint?
     private var shownPreview: URL?
 
     init(router: PanelModel) {
         self.router = router
         super.init(frame: .zero)
 
-        onlyFrom.stringValue = "Only from"
-        newest.stringValue = "newest first"
         chipBox.orientation = .horizontal
         chipBox.spacing = Theme.Space.s
         chipBox.detachesHiddenViews = true
@@ -55,11 +55,12 @@ final class FindView: NSView {
         chipBox.setClippingResistancePriority(.defaultLow, for: .horizontal)
         let spacer = NSView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+        spacer.heightAnchor.constraint(equalToConstant: 1).isActive = true
         header.orientation = .horizontal
         header.spacing = Theme.Space.m
-        header.edgeInsets = NSEdgeInsets(top: 0, left: Theme.edge - 2, bottom: 0, right: Theme.edge - 2)
+        header.edgeInsets = NSEdgeInsets(top: 0, left: Theme.cardInset, bottom: Theme.Space.xs, right: Theme.cardInset)
         header.detachesHiddenViews = true
-        for view in [onlyFrom, chipBox, spacer, newest] as [NSView] { header.addArrangedSubview(view) }
+        for view in [chipBox, spacer] as [NSView] { header.addArrangedSubview(view) }
 
         let column = NSTableColumn(identifier: .init("main"))
         column.resizingMask = .autoresizingMask
@@ -95,11 +96,13 @@ final class FindView: NSView {
             view.translatesAutoresizingMaskIntoConstraints = false
             addSubview(view)
         }
+        let headerHeight = header.heightAnchor.constraint(equalToConstant: 0)
+        self.headerHeight = headerHeight
         var constraints = [
             header.topAnchor.constraint(equalTo: topAnchor),
             header.leadingAnchor.constraint(equalTo: leadingAnchor),
             header.trailingAnchor.constraint(equalTo: trailingAnchor),
-            header.heightAnchor.constraint(equalToConstant: 30),
+            headerHeight,
             scrollView.topAnchor.constraint(equalTo: header.bottomAnchor),
             scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -174,11 +177,16 @@ final class FindView: NSView {
         let chips = model.chips
         let sender = model.sender
         let show = !chips.isEmpty
-        if onlyFrom.isHidden == show { onlyFrom.isHidden = !show }
         if chipBox.isHidden == show { chipBox.isHidden = !show }
-        guard chips != shownChips || sender != shownSender else { return }
+        let height: CGFloat = show ? 30 : 0
+        if headerHeight?.constant != height { headerHeight?.constant = height }
+        guard chips != shownChips || sender != shownSender || model.files != shownFiles else { return }
         shownChips = chips
         shownSender = sender
+        shownFiles = model.files
+        // Two senders of one name are told apart by their addresses. A
+        // file's count would count its copies, which are not shown.
+        let names = chips.map { chip in chips.filter { $0.name == chip.name }.count > 1 ? chip.email : chip.name }
         // The chips change with nearly every keystroke's answer: the buttons
         // are kept and retitled (making and sizing new ones was most of a
         // keystroke's main-thread work).
@@ -194,9 +202,10 @@ final class FindView: NSView {
                 continue
             }
             let chip = chips[i]
-            if button.title != chip.name || button.detail != "\(chip.count)" {
-                button.set(title: chip.name, detail: "\(chip.count)")
-                button.setAccessibilityLabel("Only from \(chip.name), \(chip.count)")
+            let count = shownFiles ? nil : "\(chip.count)"
+            if button.title != names[i] || button.detail != count {
+                button.set(title: names[i], detail: count)
+                button.setAccessibilityLabel("Only from \(names[i])")
             }
             button.email = chip.email
             let state: NSControl.StateValue = sender?.caseInsensitiveCompare(chip.email) == .orderedSame ? .on : .off

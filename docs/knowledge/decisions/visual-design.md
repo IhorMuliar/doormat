@@ -105,6 +105,18 @@ button, and the pencil on the search line that starts a new email, which was
 a "Write" button. Approved by the owner on 2026-12-28 on a clickable
 prototype (`prototypes/visual-write.html`).
 
+## Files and results
+
+Files is a folder on the search line, beside the pencil, inverted while on.
+Under the caption is only a chip per sender, without the words "Only from"
+and "newest first", which the owner had removed on 2026-12-28 (a sort, if
+one is wanted, has to be a real one). Two senders of one name show their
+addresses. A file's name is cut in its middle, because a service's names
+often differ only at the end, and its card says where the mail is only when
+that is not simply put away. The same file is shown once: the owner's Gmail
+forwards to another account and both keep the mail, so 658 files were 396
+(`SearchModel.withoutCopies`: same sender, name and size; the newest stays).
+
 ## No bar of buttons, no key hints
 
 The owner had the action bar at the bottom ("Put away ⌫", "Open Enter", …)

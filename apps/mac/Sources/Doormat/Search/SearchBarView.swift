@@ -2,8 +2,8 @@ import AppKit
 import DoormatKit
 
 /// The search line over the list, the board and the results: the largest
-/// text on the panel (21 points, no box), with the Files switch and the
-/// pencil that starts a new email after it.
+/// text on the panel (21 points, no box), with the folder that
+/// switches to files and the pencil that starts a new email after it.
 ///
 /// Which keys it has is the model's (`PanelModel.wantsSearchFocus`; the
 /// content view moves the focus). Typing for every input method is
@@ -14,7 +14,7 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
 
     private let router: PanelModel
     let field = SearchField()
-    private let files = PanelButton(title: "Files", style: .quiet, target: nil, action: nil)
+    private let files = IconButton("folder", "Files", filled: true, target: nil, action: nil)
     private let write = IconButton("square.and.pencil", "New email (W)", filled: true, target: nil, action: nil)
 
     init(router: PanelModel) {
@@ -41,7 +41,6 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
             guard let self, !self.focusing else { return }
             self.router.search.fieldFocused()
         }
-        files.setButtonType(.pushOnPushOff)
         files.target = self
         files.action = #selector(toggleFiles)
         write.target = self
@@ -85,8 +84,7 @@ final class SearchBarView: NSView, NSTextFieldDelegate {
     /// Shows the model's query and Files state (after a clear). Text that
     /// an input method is still composing is never replaced.
     func show(query: String, files on: Bool) {
-        let state: NSControl.StateValue = on ? .on : .off
-        if files.state != state { files.state = state }
+        files.isOn = on
         if composing { return }
         if field.stringValue != query { field.stringValue = query }
     }

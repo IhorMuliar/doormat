@@ -28,6 +28,9 @@ struct CardContent: Equatable {
     var account: Int64 = 1
     var time: String
     var subject: MarkedText
+    /// The subject is a file's name: cut in its middle, as its end tells it
+    /// from the next one.
+    var isFile = false
     /// The start of the text, or a result's matching line.
     var line: MarkedText
     /// `line` says what went wrong.
@@ -74,6 +77,9 @@ extension CardContent {
             time: TimeLabel.string(for: item.row.receivedAt), subject: item.subject, line: item.hit)
         if let name = item.fileName {
             card.subject = name
+            card.isFile = true
+            // Nearly every file is in put-away mail: only the rest say where.
+            if item.place == "Put away" { card.tag = nil }
             switch state {
             case .fetching: card.line = MarkedText("Fetching…")
             case .failed(let why):
@@ -183,6 +189,7 @@ final class CardCell: NSTableCellView {
         let on = backgroundStyle == .emphasized
         let text = on ? Theme.Color.onAccent : Theme.Color.text
         let quiet = on ? Theme.Color.onAccentSecondary : Theme.Color.secondary
+        subject.lineBreakMode = card.isFile ? .byTruncatingMiddle : .byTruncatingTail
         set(sender, card.sender, Theme.Font.sender(unseen: card.unseen), text, on)
         set(subject, card.subject, card.junk ? Theme.Font.subjectJunk : Theme.Font.subject,
             card.junk && !on ? Theme.Color.secondary : text, on)
@@ -269,7 +276,7 @@ final class CardCell: NSTableCellView {
             return
         }
         let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byTruncatingTail
+        paragraph.lineBreakMode = label.lineBreakMode
         let out = NSMutableAttributedString(string: text.text, attributes: [
             .font: font, .foregroundColor: color, .paragraphStyle: paragraph,
         ])

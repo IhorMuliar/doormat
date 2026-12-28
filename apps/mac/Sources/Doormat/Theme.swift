@@ -480,6 +480,14 @@ final class IconButton: NSButton {
     static let size = NSSize(width: 30, height: 24)
     override var intrinsicContentSize: NSSize { Self.size }
     override var isHighlighted: Bool { didSet { if oldValue != isHighlighted { needsDisplay = true } } }
+    /// What it switches is on: inverted, as a chip that is on.
+    var isOn = false {
+        didSet {
+            guard oldValue != isOn else { return }
+            needsDisplay = true
+            setAccessibilityValue(isOn ? "on" : "off")
+        }
+    }
     private var hovered = false { didSet { if oldValue != hovered { needsDisplay = true } } }
     override func mouseEntered(with event: NSEvent) { hovered = true }
     override func mouseExited(with event: NSEvent) { hovered = false }
@@ -490,10 +498,10 @@ final class IconButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         if filled || hovered || isHighlighted {
-            (hovered || isHighlighted ? Theme.Color.fillStrong : Theme.Color.fill).setFill()
+            (isOn ? Theme.Color.text : hovered || isHighlighted ? Theme.Color.fillStrong : Theme.Color.fill).setFill()
             NSBezierPath(roundedRect: bounds, xRadius: Theme.Radius.control, yRadius: Theme.Radius.control).fill()
         }
-        let color = filled || hovered ? Theme.Color.text : Theme.Color.secondary
+        let color = isOn ? Theme.Color.panel : filled || hovered ? Theme.Color.text : Theme.Color.secondary
         guard let image = symbol?.withSymbolConfiguration(.init(paletteColors: [color])) else { return }
         let size = image.size
         image.draw(in: NSRect(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2, width: size.width, height: size.height),
