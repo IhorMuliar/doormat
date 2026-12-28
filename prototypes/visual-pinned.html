@@ -1,0 +1,27 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Doormat: seeing what is pinned</title><style>
+body{margin:0}.o{margin:0 0 34px}.o h2{font:600 16px var(--font-sans,system-ui);margin:0 0 3px;color:var(--foreground)}.o>p{font:14px/1.45 var(--font-sans,system-ui);margin:0 0 12px;color:var(--muted-foreground);max-width:62ch}
+.p{box-sizing:border-box;width:100%;max-width:520px;margin:auto;border-radius:16px;overflow:hidden;background:#141414;color:#f7f7f7;font:13px/18px -apple-system,system-ui,sans-serif;box-shadow:0 0 0 1px #ffffff1c,0 12px 30px #0005;-webkit-font-smoothing:antialiased}.p *{box-sizing:border-box}
+.s{height:54px;display:flex;align-items:center;gap:6px;padding:0 12px 0 16px;font-size:21px;line-height:30px;color:#8a8a8a;border-bottom:1px solid #ffffff1c}.s span{flex:1;white-space:nowrap;overflow:hidden}
+.b{font:500 12px/18px -apple-system,system-ui;color:#f7f7f7;background:#ffffff17;border-radius:6px;padding:2px 10px;white-space:nowrap}.b i{font-style:normal;color:#a8a8a8;margin-left:4px}
+.cap{height:32px;display:flex;align-items:center;gap:16px;padding:0 16px;font-size:11px;font-weight:600;color:#a8a8a8}
+.tabs{height:40px;display:flex;align-items:center;gap:4px;padding:0 10px}.tabs button{all:unset;cursor:pointer;font:600 12px/18px -apple-system,system-ui;color:#a8a8a8;padding:3px 10px;border-radius:99px}.tabs button[aria-pressed=true]{background:#ffffff26;color:#fff}.tabs button:focus-visible{outline:2px solid #5cacff}
+.l{padding:2px 10px 4px;height:266px;overflow:hidden}
+.c{background:#262626;border-radius:12px;padding:10px 14px 11px;margin-bottom:8px}.c.on{background:#0b5cd5}
+.r{display:flex;gap:8px;align-items:baseline}.r b{font-weight:600}.r em{font-style:normal;font-size:11px;font-weight:600}.a{margin-left:auto;font-size:11px;line-height:17px;padding:0 7px;border-radius:9px;white-space:nowrap}.t{font-size:11px;color:#a8a8a8;white-space:nowrap}
+.w{background:#5b3a12;color:#ffc98a}.g{background:#4d2038;color:#ffabcd}.d{background:#124350;color:#8ae0f4}
+.h{font-size:15px;line-height:21px;font-weight:600;margin-top:3px}.h,.v{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.v{color:#a8a8a8}
+.on .a{background:#ffffff2e;color:#fff}.on .t,.on .v{color:#e3edff}
+.strip{display:flex;align-items:center;gap:10px;margin:0 10px 8px;padding:8px 14px;border-radius:12px;background:#33290f;color:#ffdf9a;white-space:nowrap}.strip b{font-weight:600;overflow:hidden;text-overflow:ellipsis;color:#fff3d6}.strip span:last-child{margin-left:auto;font-size:11px}
+</style></head><body><div id="r"></div><script>
+const M=[["GitHub","w","me@work.example","09:41","Your verification code","Your GitHub verification code is 482913."],["Olena Marchuk","w","me@work.example","09:30","Load test window on Thursday","Thursday 14:00 works for me"],["Gridhost","d","me@mydomain.example","08:12","Action required: upgrade your apps","Versions older than 1.0 stop working"],["Harbor VPN","g","me@gmail.example","21 Dec","Subscription renewal in 30 days",""]];
+const P=[["Hotel Bairro","d","me@mydomain.example","18 Nov","Your booking: Lisbon, 4 nights","Check-in tomorrow from 15:00","until tomorrow"],["Insurer","g","me@gmail.example","18 Nov","Travel policy TR-88120","Emergency line: +00 000 000 000","until 4 Jan"],["Marko Bilyk","w","me@work.example","Mon","Review the release checklist","No rush, but before Friday if you can",""]];
+const c=(m,i)=>`<div class="c ${i?'':'on'}"><div class="r"><b>${m[0]}</b>${m[6]?`<em>${m[6]}</em>`:''}<span class="a ${m[1]}">${m[2]}</span><span class="t">${m[3]}</span></div><div class="h">${m[4]}</div><div class="v">${m[5]||'&nbsp;'}</div></div>`;
+const bar=b=>`<div class="s"><span>Search everything</span>${b}<div class="b">Files</div><div class="b">Write</div></div>`, list=a=>`<div class="l">${a.map(c).join('')}</div>`, cap='<div class="cap">On the mat · 31</div>';
+const tabs=on=>`<div class="tabs"><button data-t="0" aria-pressed="${!on}">On the mat 31</button><button data-t="1" aria-pressed="${!!on}">Board 3</button></div>`;
+const B=on=>bar('')+tabs(on)+list(on?P:M);
+r.innerHTML=[["A. A button with a number","“Board 3” sits next to Files and Write. Always visible, easy to ignore.",bar('<div class="b">Board<i>3</i></div>')+cap+list(M)],
+["B. Two tabs (click them)","Your mail and your board side by side, each with its number. You always see both, and Tab still switches.",B(0)],
+["C. A reminder when it matters","Nothing extra most days. When a pin’s date is today or tomorrow, it shows in one line above your mail.",bar('')+cap+`<div class="strip"><span>Tomorrow</span><b>Your booking: Lisbon, 4 nights</b><span>on the board</span></div>`+list(M)]]
+.map(([h,p,x],i)=>`<section class="o"><h2>${h}</h2><p>${p}</p><div class="p" ${i==1?'id="b"':''}>${x}</div></section>`).join('');
+b.onclick=e=>{const t=e.target.closest('[data-t]');if(t){b.innerHTML=B(+t.dataset.t);b.querySelector(`[data-t="${t.dataset.t}"]`).focus()}};
+</script></body></html>

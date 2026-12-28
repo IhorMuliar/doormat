@@ -23,8 +23,9 @@ import Observation
 ///
 /// As in the list, the screen changes first and the core call is queued on
 /// the worker after; a read made before a later local change is thrown away
-/// and asked again. Nothing is read while the board is off screen
-/// (`isOnScreen`): a core change then only marks it stale.
+/// and asked again. Nothing is read while neither the board nor its count
+/// is on screen (`isOnScreen`, `isCountOnScreen`): a core change then only
+/// marks it stale.
 @MainActor
 @Observable
 public final class BoardModel: PanelPart {
@@ -58,6 +59,12 @@ public final class BoardModel: PanelPart {
     /// when it comes back.
     @ObservationIgnored public var isOnScreen = false {
         didSet { if isOnScreen, !oldValue, stale { refresh() } }
+    }
+
+    /// The board's tab, with how many pins there are, is on screen: over the
+    /// list too, so the count is kept there.
+    @ObservationIgnored public var isCountOnScreen = false {
+        didSet { if isCountOnScreen, !oldValue, stale || !hasLoaded { refresh() } }
     }
 
     // MARK: Private
@@ -133,6 +140,7 @@ public final class BoardModel: PanelPart {
     /// show is the board, and nothing is read until it is shown again.
     public func panelHidden() {
         isOnScreen = false
+        isCountOnScreen = false
         close()
     }
 
@@ -397,13 +405,13 @@ public final class BoardModel: PanelPart {
         lettersLoading = []
         letterEpoch += 1
         if let id = opened?.row.id { loadLetter(id) }
-        if isOnScreen { refresh() } else { stale = true }
+        if isOnScreen || isCountOnScreen { refresh() } else { stale = true }
     }
 
     /// After a local action: read again if on screen (the core's answer
     /// confirms what is shown), else when it is shown.
     private func changedLocally() {
-        if isOnScreen { refresh() } else { stale = true }
+        if isOnScreen || isCountOnScreen { refresh() } else { stale = true }
         // A pin opened from the results: they show its new place.
         panel?.search.refresh()
     }

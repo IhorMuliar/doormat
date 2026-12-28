@@ -9,8 +9,8 @@ import SwiftUI
 /// search field  AppKit    SearchBarView, over the list, the board and the
 ///                         results (not over a single letter or new mail),
 ///                         a hairline under it
-/// caption       AppKit    CaptionView: "On the mat · 3", "The board",
-///                         "New mail", sync problem, notifications off
+/// caption       AppKit    CaptionView: the tabs "On the mat 3" and
+///                         "Board 2", or "New mail", "Found · 3", sync problem, notifications off
 /// body          one of:   CatchUpList (AppKit; a single letter is its one
 ///                         row, open; a reply in place is a row under its
 ///                         letter), the empty state (SwiftUI), BoardView,
@@ -108,6 +108,7 @@ final class PanelContentView: NSView {
         ])
 
         actions.perform = { [weak router] command in router?.handle(command) }
+        caption.click = { [weak router] board in router?.clickTab(board: board) }
         captionObserver = ModelObserver { [weak self, announcer] in
             guard let self else { return }
             self.caption.show(CaptionView.content(self.router, announcer))

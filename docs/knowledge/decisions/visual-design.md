@@ -65,7 +65,7 @@ on, and 7 for the letter and for a card's main text.[^tests]
 | Weight | Subject semibold; sender semibold when unseen, regular when seen | Nearly all mail on the mat is unseen, so a dot would sit on every card |
 | Card | 81 tall (10, 18, 3, 21, 18, 11), 8 apart, 10 in from the panel, text 14 in, corners 12; a junk reason adds 18 | Five to six fit |
 | Letter | An empty line is 12 points, not 23 | Machine-sent mail has one after nearly every line |
-| Bars | Search 54, caption 32 | The caption is never less than 32, see below |
+| Bars | Search 54, caption or tabs 38 | The caption is never less than 32, see below |
 
 - **Address colours** go by the account's id (`MailRow.accountID`), so
   accounts added one after another differ and a colour never changes; six,
@@ -81,6 +81,19 @@ on, and 7 for the letter and for a card's main text.[^tests]
   stays the selection's and Send's.
 - **The reply's text** has a blue edge while it has the keys; the card above
   it stays blue.
+
+## The mat and the board are two tabs
+
+Under the search line are "On the mat 31" and "Board 3", each with its
+number, the current one on a capsule; a click or Tab switches. Before, the
+board was only behind Tab, with nothing on screen saying it was there or
+that anything was on it, and the owner could not find what they had pinned.
+Chosen on 2026-12-28 over a Board button beside Files and over a line above
+the mail when a pin's date is near (`prototypes/visual-pinned.html`). The
+board is therefore read while the mat is on screen too
+(`BoardModel.isCountOnScreen`), and still never while the panel is hidden.
+Where neither is on screen (results, a letter on its own, new mail) the
+place holds a plain caption.
 
 ## No bar of buttons, no key hints
 
@@ -103,7 +116,7 @@ an action no key does, which is the board's "Junk again".
   view-based table otherwise animates it, and the heading is seen at its old
   height.
 
-## The caption is 32 points
+## The caption is never under 32 points
 
 With no search bar (the letter a notification opened, new mail) the caption
 is the top of the panel, in the hidden title bar's 32-point strip. A list

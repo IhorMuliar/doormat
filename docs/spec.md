@@ -174,6 +174,8 @@ translucent one in which mails were hard to tell apart and hard to read:
   it. An open mail is one card with its letter and its reply.
 - Each of the owner's addresses has its own colour, so the inbox a mail came
   to is seen at once.
+- The mat and the board are two tabs under the search line, each with its
+  number, so what is pinned is always in sight.
 - The selected card is blue, whatever the system's accent colour.
 - No avatars, and nothing translucent: the owner rejected both.
 

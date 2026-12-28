@@ -1,8 +1,9 @@
 import AppKit
 import DoormatKit
 
-/// The caption: "On the mat · 3" (or "New mail" over a letter a
-/// notification opened, or the caption of the part on screen), any sync
+/// The mat and the board as two tabs, "On the mat 31" and "Board 3", so
+/// what is pinned is always in sight (or, where those are not, a caption:
+/// "New mail" over a letter a notification opened, "Found · 3"), any sync
 /// problem, and that new mail is silent (with the way to System Settings).
 ///
 /// AppKit and laid out by hand, because it changes with every switch of
@@ -11,21 +12,26 @@ import DoormatKit
 /// and the hosting view's constraints, about 1.5 ms a switch.
 final class CaptionView: NSView {
     struct Content: Equatable {
-        /// Instead of the count (the single letter's "New mail", a part's).
+        /// Instead of the tabs (the single letter's "New mail", a part's).
         var title: String?
-        var count: Int
+        var count = 0, pins = 0
+        /// The board is the current tab.
+        var onBoard = false
         var problem: String?
         /// Why banners do not appear, when they do not.
         var silent: String?
-
-        var titleText: String { title ?? (count > 0 ? "On the mat · \(count)" : "Nothing on the mat") }
     }
 
     static let height = Theme.Size.caption
     /// The caption's line, centred in its height.
     private static let midY = Theme.Size.caption / 2
 
+    /// A tab was clicked: true for the board's.
+    var click: (Bool) -> Void = { _ in }
+
     private let title = CaptionView.label(weight: .semibold)
+    private let mat = PanelButton(title: "On the mat", style: .tab, target: nil, action: nil)
+    private let board = PanelButton(title: "Board", style: .tab, target: nil, action: nil)
     private let problemIcon = CaptionView.symbol("exclamationmark.triangle")
     private let problem = CaptionView.label()
     private let silentIcon = CaptionView.symbol("bell.slash")
@@ -46,7 +52,11 @@ final class CaptionView: NSView {
         settings.target = self
         settings.action = #selector(openSettings)
         problem.lineBreakMode = .byTruncatingTail
-        for view in [title, problemIcon, problem, silentIcon, silent, settings] as [NSView] { addSubview(view) }
+        for tab in [mat, board] {
+            tab.target = self
+            tab.action = #selector(tabClicked(_:))
+        }
+        for view in [mat, board, title, problemIcon, problem, silentIcon, silent, settings] as [NSView] { addSubview(view) }
     }
 
     required init?(coder: NSCoder) { fatalError("CaptionView is built in code") }
@@ -59,8 +69,14 @@ final class CaptionView: NSView {
     func show(_ content: Content) {
         guard content != shown else { return }
         shown = content
-        let titleText = content.titleText
-        if title.stringValue != titleText { title.stringValue = titleText }
+        title.stringValue = content.title ?? ""
+        title.isHidden = content.title == nil
+        // A tab with nothing in it has no number.
+        mat.set(title: "On the mat", detail: content.count > 0 ? "\(content.count)" : nil)
+        board.set(title: "Board", detail: content.pins > 0 ? "\(content.pins)" : nil)
+        mat.isCurrent = !content.onBoard
+        board.isCurrent = content.onBoard
+        for tab in [mat, board] { tab.isHidden = content.title != nil }
         let hasProblem = content.problem != nil
         problem.stringValue = content.problem ?? ""
         problem.toolTip = content.problem
@@ -104,10 +120,19 @@ final class CaptionView: NSView {
             right -= Self.iconGap + icon.width
             place(silentIcon, x: right, width: icon.width, height: icon.height)
         }
-        let titleSize = size(title)
-        place(title, x: Self.padX - 2, width: min(titleSize.width, max(0, right - Self.padX)), height: titleSize.height)
+        var titleEnd = Theme.cardInset
+        if title.isHidden {
+            for tab in [mat, board] {
+                place(tab, x: titleEnd, width: tab.size.width, height: tab.size.height)
+                titleEnd += tab.size.width + Theme.Space.xs
+            }
+        } else {
+            let titleSize = size(title)
+            place(title, x: Self.padX - 2, width: min(titleSize.width, max(0, right - Self.padX)), height: titleSize.height)
+            titleEnd = Self.padX - 2 + titleSize.width
+        }
         if !problem.isHidden {
-            let left = Self.padX - 2 + titleSize.width + 8
+            let left = titleEnd + 8
             let icon = problemIcon.image?.size ?? .zero
             let available = right - Self.spacing - left
             let s = size(problem)
@@ -117,6 +142,8 @@ final class CaptionView: NSView {
             place(problemIcon, x: x - Self.iconGap - icon.width, width: icon.width, height: icon.height)
         }
     }
+
+    @objc private func tabClicked(_ tab: NSButton) { click(tab === board) }
 
     @objc private func openSettings() { SystemBannerCenter.openSettings() }
 
@@ -143,7 +170,8 @@ final class CaptionView: NSView {
         let model = router.list
         let part = router.caption
         let permission = announcer.permission
-        return Content(title: part?.title ?? (model.single != nil ? "New mail" : nil), count: model.counts.inbox,
+        return Content(title: router.showsTabs ? nil : part?.title ?? "New mail", count: model.counts.inbox,
+                       pins: router.board.rows.count, onBoard: router.view == .board,
                        problem: model.listProblem ?? model.syncProblem,
                        silent: permission.silent ? silence(permission) : nil)
     }

@@ -111,6 +111,16 @@ public final class PanelModel {
         }
     }
 
+    /// The mat and the board, side by side as tabs in the caption's place.
+    public var showsTabs: Bool { view == .list || view == .board }
+
+    /// A click on the mat's tab, or the board's: what Tab does, unless it is
+    /// already the one on screen (an empty mat shows the board).
+    public func clickTab(board: Bool) {
+        guard board ? view == .list : view == .board && !list.rows.isEmpty else { return }
+        handle(.tab)
+    }
+
     /// The caption for parts other than the list (the list draws its own):
     /// nil on the list and the notification's letter.
     public var caption: PanelCaption? {
@@ -192,6 +202,8 @@ public final class PanelModel {
         let onBoard = isShown && view == .board
         if board.isOnScreen != onBoard { board.isOnScreen = onBoard }
         if onBoard { board.appeared() }
+        let counted = isShown && showsTabs
+        if board.isCountOnScreen != counted { board.isCountOnScreen = counted }
     }
 
     /// The panel was hidden: the notification's letter ends (without its

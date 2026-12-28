@@ -42,11 +42,12 @@ enum Theme {
     enum Size {
         /// The search bar: 21-point text on a 54-point line.
         static let searchBar: CGFloat = 54
-        /// The caption: an 11-point line centred in 32. Never less: with no
+        /// The caption, or the mat's and the board's tabs, centred in 38.
+        /// Never less than 32: with no
         /// search bar the caption is the panel's top, in the hidden title
         /// bar's 32-point strip, and a list reaching into that strip gets
         /// macOS 26's scroll edge effect (a blur over its first rows).
-        static let caption: CGFloat = 32
+        static let caption: CGFloat = 38
         /// The action bar's buttons row, without a note.
         static let actionBar: CGFloat = 42
         /// A card: 10, the sender's 18, 3, the subject's 21, the preview's
@@ -111,6 +112,7 @@ enum Theme {
         /// Chips and the search bar's buttons.
         static let chip = NSFont.systemFont(ofSize: 12)
         static let quiet = NSFont.systemFont(ofSize: 12, weight: .medium)
+        static let tab = NSFont.systemFont(ofSize: 12, weight: .semibold)
         static let key = NSFont.systemFont(ofSize: 11, weight: .medium)
         /// The buttons on a card.
         static let cardChip = NSFont.systemFont(ofSize: 12, weight: .medium)
@@ -290,6 +292,8 @@ class PanelButton: NSButton {
         case quiet
         /// On a card or in a letter: a code to copy, a link to open, a file.
         case code, link, file
+        /// The mat's and the board's tabs: a capsule under the current one.
+        case tab
         /// From, before it is chosen: the warning tint.
         case warning
     }
@@ -298,6 +302,8 @@ class PanelButton: NSButton {
     private(set) var key: String?
     /// On the selected card.
     var onAccent = false { didSet { if oldValue != onAccent { needsDisplay = true } } }
+    /// The tab of what is on screen.
+    var isCurrent = false { didSet { if oldValue != isCurrent { needsDisplay = true } } }
     /// Only shown: a click goes to what is under it.
     var isPassive = false
     /// After the title, in the secondary colour ("Pen Store" then "3").
@@ -348,6 +354,7 @@ class PanelButton: NSButton {
         case .warning: Theme.Font.fieldMedium
         case .plain, .filled: Theme.Font.action
         case .code: Theme.Font.code
+        case .tab: Theme.Font.tab
         case .link, .file: Theme.Font.cardChip
         }
     }
@@ -357,7 +364,7 @@ class PanelButton: NSButton {
 
     private var padX: CGFloat {
         switch style {
-        case .chip, .quiet, .code, .link, .file: 9
+        case .chip, .quiet, .code, .link, .file, .tab: 9
         default: Theme.Space.s
         }
     }
@@ -378,7 +385,7 @@ class PanelButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         let rect = bounds
-        let radius = style == .chip ? rect.height / 2 : Theme.Radius.control
+        let radius = style == .chip || style == .tab ? rect.height / 2 : Theme.Radius.control
         var background: NSColor?
         var text = Theme.Color.text
         var secondary = Theme.Color.secondary
@@ -412,6 +419,10 @@ class PanelButton: NSButton {
             } else if style == .link {
                 text = Theme.Color.link
             }
+        case .tab:
+            background = isCurrent ? Theme.Color.fillStrong : isHighlighted ? Theme.Color.fill : nil
+            text = isCurrent ? Theme.Color.text : Theme.Color.secondary
+            secondary = text
         case .warning:
             background = Theme.Color.warningFill
             text = Theme.Color.warning
