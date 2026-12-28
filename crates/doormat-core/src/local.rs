@@ -596,15 +596,20 @@ impl Local {
         limit: u32,
         after: Option<PagePosition>,
     ) -> CoreResult<Vec<FileHit>> {
-        let rows = self
-            .store()
-            .search_files_with(query, &store_options(options), limit as usize, position(after))?;
+        let (rows, message_ids) = self.store().snapshot(|s| {
+            let rows = s.search_files_with(query, &store_options(options), limit as usize, position(after))?;
+            let ids: Vec<MessageId> = rows.iter().map(|r| r.message.id).collect();
+            let message_ids = s.message_ids_of(&ids)?;
+            Ok((rows, message_ids))
+        })?;
         Ok(rows
             .into_iter()
             .map(|r| {
                 let name_marks = r.name.as_deref().map(|n| marks(doormat_store::marks(n, query))).unwrap_or_default();
+                let message_id = message_ids.iter().find(|(id, _)| *id == r.message.id).map(|(_, h)| h.clone());
                 FileHit {
                     name_marks,
+                    message_id,
                     ..FileHit::from_row(r)
                 }
             })

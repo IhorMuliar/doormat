@@ -1219,6 +1219,20 @@ impl Store {
         })
     }
 
+    /// The `Message-ID` header of each of `ids` that has one. A copy of a
+    /// mail forwarded to another account keeps it.
+    pub fn message_ids_of(&self, ids: &[MessageId]) -> Result<Vec<(MessageId, String)>> {
+        let mut stmt = self.conn.prepare_cached("SELECT message_id_header FROM message_details WHERE message_id = ?1")?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let header: Option<String> = stmt.query_row([id.0], |r| r.get(0)).optional()?.flatten();
+            if let Some(h) = header.filter(|h| !h.trim().is_empty()) {
+                out.push((*id, h));
+            }
+        }
+        Ok(out)
+    }
+
     /// Each of `ids`' links as `(label, url)`, the label being the part of
     /// the readable text the link covers, in the order of `ids`; unknown
     /// ids are left out. For the link chip of a search result.

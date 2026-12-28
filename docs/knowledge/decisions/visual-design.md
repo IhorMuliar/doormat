@@ -113,9 +113,13 @@ and "newest first", which the owner had removed on 2026-12-28 (a sort, if
 one is wanted, has to be a real one). Two senders of one name show their
 addresses. A file's name is cut in its middle, because a service's names
 often differ only at the end, and its card says where the mail is only when
-that is not simply put away. The same file is shown once: the owner's Gmail
-forwards to another account and both keep the mail, so 658 files were 396
-(`SearchModel.withoutCopies`: same sender, name and size; the newest stays).
+that is not simply put away. A forwarded copy is not shown: the owner's
+Gmail forwards to another account and both keep the mail, which made 53 of
+658 files second copies. A copy is the same `Message-ID` in another account
+with a file of the same name and size, and never junk
+(`SearchModel.withoutCopies`). Sender, name and size alone are not enough:
+that rule hid 170 calendar invites, each an "invite.ics" of one size for a
+different meeting, and would let a forged mail hide a real file.
 
 ## No bar of buttons, no key hints
 

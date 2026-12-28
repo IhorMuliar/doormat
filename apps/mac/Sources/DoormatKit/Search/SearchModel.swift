@@ -303,15 +303,29 @@ public final class SearchModel: PanelPart {
     @ObservationIgnored private var cursor: PageAfter?
     @ObservationIgnored private var given = 0
 
-    /// The files not already shown. The same file often comes twice: one
-    /// account forwards to another, and both keep the mail. A copy has the
-    /// sender, the name and the size of the first; the newest is shown.
-    private static func withoutCopies(_ items: [SearchItem], of shown: [SearchItem] = []) -> [SearchItem] {
-        func key(_ item: SearchItem) -> String? {
-            item.file.map { "\(item.row.senderEmail.lowercased())\u{1}\($0.name)\u{1}\($0.size)" }
+    /// The files without second copies: one of the owner's accounts forwards
+    /// to another and both keep the mail, so its files come twice. A copy is
+    /// the same mail (its `Message-ID`) in another account, with a file of
+    /// the same name and size; the newest is shown. Name, size and sender
+    /// alone are not enough: every calendar invite is an "invite.ics" of one
+    /// size, and anyone can send a file that looks like another. Junk never
+    /// hides a file and is never hidden.
+    nonisolated static func withoutCopies(_ items: [SearchItem], of shown: [SearchItem] = []) -> [SearchItem] {
+        struct Key: Hashable { var mail: String, name: String, size: Int64 }
+        func key(_ item: SearchItem) -> Key? {
+            guard let file = item.file, let mail = item.messageID, item.row.place != .junk else { return nil }
+            return Key(mail: mail, name: file.name, size: file.size)
         }
-        var seen = Set(shown.compactMap(key))
-        return items.filter { item in key(item).map { seen.insert($0).inserted } ?? true }
+        var account: [Key: Int64] = [:]
+        for item in shown { if let k = key(item), account[k] == nil { account[k] = item.row.accountID } }
+        return items.filter { item in
+            guard let k = key(item) else { return true }
+            guard let first = account[k] else {
+                account[k] = item.row.accountID
+                return true
+            }
+            return first == item.row.accountID
+        }
     }
 
     /// A new question: the first page of what is typed now.

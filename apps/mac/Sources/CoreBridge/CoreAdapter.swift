@@ -334,7 +334,7 @@ public enum Convert {
     }
 
     public static func fileRow(_ f: DoormatCore.FileRow) -> DoormatKit.FileRow {
-        .make(file: file(f.file), row: row(f.row), nameMarks: f.nameMarks.map(mark))
+        .make(file: file(f.file), row: row(f.row), nameMarks: f.nameMarks.map(mark), messageID: f.messageId)
     }
 
     public static func draft(_ d: DoormatCore.Draft) -> DoormatKit.Draft {

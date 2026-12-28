@@ -111,8 +111,8 @@ extension SearchPage {
 }
 
 extension FileRow {
-    public static func make(file: MailFile, row: MailRow, nameMarks: [TextMark]) -> FileRow {
-        FileRow(file: file, row: row, nameMarks: nameMarks)
+    public static func make(file: MailFile, row: MailRow, nameMarks: [TextMark], messageID: String? = nil) -> FileRow {
+        FileRow(file: file, row: row, nameMarks: nameMarks, messageID: messageID)
     }
 }
 

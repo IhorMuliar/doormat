@@ -63,6 +63,7 @@ public struct FileRow: Identifiable, Equatable, Sendable {
   public var file: MailFile
   public var row: MailRow
   public var nameMarks: [TextMark]
+  public var messageID: String? = nil  // its mail's Message-ID: a copy forwarded to another account has the same
   public var id: Int64 { file.id }
 }
 public struct FilePage: Equatable, Sendable { public var files: [FileRow]; public var senders: [SenderCount] }  // senders: first page only, top 4

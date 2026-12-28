@@ -340,6 +340,9 @@ pub struct FileHit {
     /// Where the typed words match the file name (empty for an empty query
     /// or a file with no name).
     pub name_marks: Vec<Mark>,
+    /// The `Message-ID` of the mail it came with, which a copy forwarded to
+    /// another of the owner's accounts shares.
+    pub message_id: Option<String>,
 }
 
 impl FileHit {
@@ -361,6 +364,7 @@ impl FileHit {
                 inline: false,
             },
             message: MessageSummary::from_row(r.message),
+            message_id: None,
             name_marks: Vec::new(),
         }
     }

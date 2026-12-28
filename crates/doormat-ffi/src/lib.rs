@@ -325,6 +325,10 @@ pub struct FileRow {
     pub row: MailRow,
     /// In `file.name`.
     pub name_marks: Vec<TextMark>,
+    /// The `Message-ID` of its mail: a copy forwarded to another of the
+    /// owner's accounts has the same.
+    #[uniffi(default)]
+    pub message_id: Option<String>,
 }
 
 /// A page of Files results, with the top senders of all the matching
@@ -675,6 +679,7 @@ fn file_rows(addresses: &[(i64, String)], hits: Vec<doormat_core::FileHit>) -> V
                 file: file(h.file),
                 row: row(h.message, account),
                 name_marks: marks(h.name_marks),
+                message_id: h.message_id,
             }
         })
         .collect()

@@ -45,6 +45,8 @@ public struct SearchItem: Identifiable, Equatable, Sendable {
     public var row: MailRow
     /// The file, in Files mode.
     public var file: MailFile?
+    /// The `Message-ID` of the file's mail.
+    public var messageID: String?
     /// The sender's name, marked.
     public var sender: MarkedText
     public var subject: MarkedText
@@ -75,6 +77,7 @@ public struct SearchItem: Identifiable, Equatable, Sendable {
         id = file.file.id
         row = file.row
         self.file = file.file
+        messageID = file.messageID
         sender = MarkedText(file.row.senderName)
         subject = MarkedText(file.row.subject)
         hit = MarkedText("")
