@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs><linearGradient id="brass" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFE9B0"/><stop offset="1" stop-color="#D0922C"/></linearGradient></defs>
+  <rect x="122" y="405" width="780" height="190" rx="95" fill="url(#brass)"/>
+</svg>
