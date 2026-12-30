@@ -490,6 +490,26 @@ replaces the Message-ID.[^proxy]
 | Tenant switches | Admin consent | IMAP and SMTP AUTH can each be off |
 | Rate | 10,000 requests / 10 min, 4 concurrent, per mailbox | Unpublished |
 
+## What the built backend settled (2026-12-30)
+
+Doormat's Microsoft backend is Graph (see
+`/decisions/microsoft-backend.md`). Three facts from this document shaped it
+and are worth keeping next to the reasons above:
+
+- **Graph only, so no push.** The sign-in grants a Graph token, not an
+  Exchange one, so no IMAP IDLE can be opened with it; a webhook would need a
+  public address. The backend leaves `push()` empty and the timer drives the
+  account, at the cost of latency only.
+- **No aliases, no plus.** `identities()` returns the primary address alone:
+  Graph has no verified send-as list for a delegated token, and the tenant
+  switch that would allow alias sending is off by default.
+- **Two API details Graph does not give the way this document assumed:** a
+  message's `size` is not selectable on `/me/messages` (the request is refused
+  with "Could not find a property named 'size'"), and `wellKnownName` is beta
+  only, so folder roles come from asking for the six folders by their
+  well-known names in the path (`/me/mailFolders/inbox` and so on), which works
+  in every mailbox language.
+
 ## What this means for Doormat
 
 - **Listed mail is never dropped:** Graph, because an immutable id can be
