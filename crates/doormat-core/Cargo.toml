@@ -12,6 +12,7 @@ doormat-store.workspace = true
 doormat-text.workspace = true
 doormat-jmap.workspace = true
 doormat-gmail.workspace = true
+doormat-microsoft.workspace = true
 doormat-net.workspace = true
 doormat-mime.workspace = true
 thiserror.workspace = true

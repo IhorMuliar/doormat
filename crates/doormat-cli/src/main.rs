@@ -36,14 +36,23 @@ Accounts
                         prints its address instead; --paste also reads back
                         the address the browser ended on (for a browser on
                         another machine), without echoing it
+  account add --graph --tenant T [--login-hint A] [--no-browser]
+                        sign in to Microsoft for the directory T (a GUID or
+                        a domain) and add that Exchange Online mailbox. The
+                        browser page is opened unless --no-browser; the
+                        address it ends on is always pasted back, because
+                        the sign-in cannot end on this Mac's loopback
   account reauth <id> [--client NAME] [--no-browser | --paste]
                         sign in to a Gmail account again (when the window
                         says to, or to enable instant mail on an account
                         signed in before it), keeping its mail; --client
-                        moves it to another stored client
+                        moves it to another stored client. On a Microsoft
+                        account the tenant is kept and only the address
+                        is pasted back
   account list          accounts, sync state, queued actions, and whether
                         instant mail is on (push connected, polling, or a
-                        Gmail account that needs `account reauth` for it)
+                        Gmail account that needs `account reauth` for it);
+                        Microsoft accounts are always polled
   account remove <id> [--forget-password]
   account domains <id> [<domain>...]
                         the domains any name of which the account sends
@@ -619,6 +628,15 @@ fn test_gmail_api() -> Option<String> {
     std::env::var("DOORMAT_TEST_GMAIL_API").ok().filter(|u| !u.trim().is_empty())
 }
 
+/// The Graph API address a debug build points new Microsoft accounts at,
+/// from `DOORMAT_TEST_GRAPH_API`; a release build ignores it.
+fn test_graph_api() -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var("DOORMAT_TEST_GRAPH_API").ok().filter(|u| !u.trim().is_empty())
+}
+
 /// What the owner pastes back in `--paste`: one line, read without echo
 /// on a terminal (it carries the authorization code), as typed otherwise.
 fn read_pasted() -> std::io::Result<String> {
@@ -658,6 +676,33 @@ fn google_sign_in(client: Option<&str>, login_hint: Option<&str>, mode: SignInMo
     let signed = doormat_core::google::sign_in(&keychain(), client, login_hint, mode, show)?;
     eprintln!("signed in to Google through the client {}", out::line(&signed.client));
     Ok(signed)
+}
+
+/// Signs in to Microsoft for `tenant`. The Graph sign-in has no loopback
+/// redirect (the client is Microsoft's own, its redirect is Microsoft's),
+/// so the owner pastes the address the browser ends on, and `--no-browser`
+/// only decides whether a browser is opened at all.
+fn microsoft_sign_in(tenant: &str, login_hint: Option<&str>, open: bool) -> Res<doormat_core::microsoft::SignedIn> {
+    let show = Box::new(|text: &str| eprintln!("{text}"));
+    let opener: Option<doormat_core::microsoft::Opener> = if open {
+        Some(Box::new(|url: &str| {
+            let status = std::process::Command::new("/usr/bin/open").arg(url).status()?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("open failed"))
+            }
+        }))
+    } else {
+        None
+    };
+    Ok(doormat_core::microsoft::sign_in(
+        tenant,
+        login_hint,
+        opener,
+        Box::new(read_pasted),
+        show,
+    )?)
 }
 
 /// `google-client import | list | remove`. The clients live in the
@@ -709,6 +754,33 @@ fn google_client(args: &mut Args, db: &PathBuf) -> Res {
 
 fn account(args: &mut Args, core: &Doormat, wait: bool) -> Res {
     match args.next().as_deref() {
+        Some("add") if args.flag("--graph") => {
+            let tenant = args.value("--tenant")?.ok_or_else(|| {
+                usage("account add --graph needs --tenant (the directory GUID or domain the account signs in to)")
+            })?;
+            let hint = args.value("--login-hint")?;
+            let url = test_graph_api().unwrap_or_default();
+            let open = !args.flag("--no-browser");
+            args.done()?;
+            let signed = microsoft_sign_in(&tenant, hint.as_deref(), open)?;
+            let setup = AccountSetup {
+                kind: AccountKind::Graph,
+                address: hint.clone().unwrap_or_default(),
+                server_url: url,
+                google_client: Some(tenant.clone()),
+            };
+            let info = waiting(wait, || core.add_account(setup.clone(), SecretSource::New(signed.refresh_token.clone())))?;
+            if let Some(h) = hint.filter(|h| !h.eq_ignore_ascii_case(&info.address)) {
+                eprintln!("note: you signed in as {}, not {}", out::line(&info.address), out::line(&h));
+            }
+            println!(
+                "added Microsoft account {} ({}); run `doormat sync` to fetch its mail",
+                info.id,
+                out::line(&info.address)
+            );
+            println!("its mail arrives on the sync timer: Graph has no push the Mac can hear");
+            Ok(())
+        }
         Some("add") if args.flag("--gmail") => {
             let hint = args.value("--login-hint")?;
             // Google's API only; a debug build may point at a loopback fake.
@@ -748,6 +820,15 @@ fn account(args: &mut Args, core: &Doormat, wait: bool) -> Res {
                 .into_iter()
                 .find(|a| a.id == id)
                 .ok_or_else(|| Fail::from(format!("no account with id {id}")))?;
+            if account.kind == AccountKind::Graph {
+                // The tenant is the account's own: it is not a choice.
+                let tenant = account.oauth_client.clone().unwrap_or_default();
+                let open = !args.flag("--no-browser");
+                let signed = microsoft_sign_in(&tenant, Some(&account.address), open)?;
+                let info = waiting(wait, || core.sign_in_again(id, signed.refresh_token.clone(), None))?;
+                println!("signed in again to {}; its mail is kept", out::line(&info.address));
+                return Ok(());
+            }
             let client = client.or(account.oauth_client);
             let signed = google_sign_in(client.as_deref(), Some(&account.address), mode)?;
             let info = waiting(wait, || core.sign_in_again(id, signed.refresh_token.clone(), Some(&signed.client)))?;

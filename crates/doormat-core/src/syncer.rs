@@ -12,6 +12,7 @@ use std::task::Poll;
 
 use doormat_gmail::GmailBackend;
 use doormat_jmap::{Credentials, JmapBackend};
+use doormat_microsoft::MsBackend;
 use doormat_model::{
     AccountKind, Action, Backend, BackendError, BackendResult, Changes, Cursor, FetchedMessage, Identity, Mailbox,
     Outgoing, PushStream, RemoteId,
@@ -28,6 +29,7 @@ use crate::engine::{AccountSync, PassReport, SyncError, SyncOptions};
 use crate::facade::{CoreError, CoreResult, SecretSource};
 use crate::local::{Local, WindowMark, account_infos};
 use crate::secrets::{Secret, SecretStore};
+use doormat_microsoft::MsClient;
 
 /// How old new mail may be and still be announced: 12 hours. Mail that
 /// arrived while the app was not running (or the Mac slept) is announced
@@ -152,10 +154,11 @@ impl Connector for JmapConnector {
 pub struct MailConnector;
 
 /// A backend of any supported kind. A Gmail backend carries the name of
-/// the client it signs in through.
+/// the client it signs in through; a Microsoft one its tenant.
 pub enum AnyBackend {
     Jmap(JmapBackend),
     Gmail(GmailBackend, String),
+    Graph(MsBackend, String),
 }
 
 impl Backend for AnyBackend {
@@ -163,6 +166,7 @@ impl Backend for AnyBackend {
         match self {
             AnyBackend::Jmap(b) => b.mailboxes().await,
             AnyBackend::Gmail(b, _) => b.mailboxes().await,
+            AnyBackend::Graph(b, _) => b.mailboxes().await,
         }
     }
 
@@ -170,6 +174,7 @@ impl Backend for AnyBackend {
         match self {
             AnyBackend::Jmap(b) => b.changes(since).await,
             AnyBackend::Gmail(b, _) => b.changes(since).await,
+            AnyBackend::Graph(b, _) => b.changes(since).await,
         }
     }
 
@@ -177,6 +182,7 @@ impl Backend for AnyBackend {
         match self {
             AnyBackend::Jmap(b) => b.fetch(ids).await,
             AnyBackend::Gmail(b, _) => b.fetch(ids).await,
+            AnyBackend::Graph(b, _) => b.fetch(ids).await,
         }
     }
 
@@ -184,6 +190,7 @@ impl Backend for AnyBackend {
         match self {
             AnyBackend::Jmap(b) => b.apply(id, action).await,
             AnyBackend::Gmail(b, _) => b.apply(id, action).await,
+            AnyBackend::Graph(b, _) => b.apply(id, action).await,
         }
     }
 
@@ -191,6 +198,7 @@ impl Backend for AnyBackend {
         match self {
             AnyBackend::Jmap(b) => b.account_address().await,
             AnyBackend::Gmail(b, _) => b.account_address().await,
+            AnyBackend::Graph(b, _) => b.account_address().await,
         }
     }
 
@@ -200,6 +208,8 @@ impl Backend for AnyBackend {
             // IMAP IDLE on the inbox as a wake-up signal, for an account
             // granted the IMAP scope; others are polled.
             AnyBackend::Gmail(b, _) => b.push(),
+            // Graph cannot push from a Mac without a public address: polled.
+            AnyBackend::Graph(b, _) => b.push(),
         }
     }
 
@@ -207,6 +217,7 @@ impl Backend for AnyBackend {
         match self {
             AnyBackend::Jmap(b) => b.send(message).await,
             AnyBackend::Gmail(b, _) => b.send(message).await,
+            AnyBackend::Graph(b, _) => b.send(message).await,
         }
     }
 
@@ -214,6 +225,7 @@ impl Backend for AnyBackend {
         match self {
             AnyBackend::Jmap(b) => b.find_sent(message_id).await,
             AnyBackend::Gmail(b, _) => b.find_sent(message_id).await,
+            AnyBackend::Graph(b, _) => b.find_sent(message_id).await,
         }
     }
 
@@ -221,6 +233,7 @@ impl Backend for AnyBackend {
         match self {
             AnyBackend::Jmap(b) => b.download(message, remote_ref).await,
             AnyBackend::Gmail(b, _) => b.download(message, remote_ref).await,
+            AnyBackend::Graph(b, _) => b.download(message, remote_ref).await,
         }
     }
 
@@ -228,6 +241,7 @@ impl Backend for AnyBackend {
         match self {
             AnyBackend::Jmap(b) => b.identities().await,
             AnyBackend::Gmail(b, _) => b.identities().await,
+            AnyBackend::Graph(b, _) => b.identities().await,
         }
     }
 }
@@ -282,16 +296,39 @@ impl Connector for MailConnector {
                     source,
                 })
             }
-            AccountKind::Graph => Err(CoreError::Invalid(format!(
-                "{}: Microsoft accounts are not supported yet",
-                target.address
-            ))),
+            AccountKind::Graph => {
+                let (token, tenant) = crate::microsoft::pairing(secret, target.address)?;
+                let chosen = MsClient::new(tenant.clone()).map_err(|source| CoreError::Backend {
+                    address: target.address.to_owned(),
+                    source,
+                })?;
+                let base = match target.server_url.map(str::trim) {
+                    None | Some("") => doormat_microsoft::API_BASE,
+                    Some(url) => url,
+                };
+                let mut builder = MsBackend::builder(chosen, token).api_base(base);
+                if !target.address.is_empty() && !target.checking {
+                    builder = builder.on_new_refresh_token(crate::microsoft::rotation_hook(
+                        secrets.clone(),
+                        target.address.to_owned(),
+                    ));
+                }
+                builder
+                    .build()
+                    .map(|b| AnyBackend::Graph(b, tenant))
+                    .map_err(|source| CoreError::Backend {
+                        address: target.address.to_owned(),
+                        source,
+                    })
+            }
         }
     }
 
     fn oauth_client(&self, backend: &AnyBackend) -> Option<String> {
         match backend {
             AnyBackend::Gmail(_, client) => Some(client.clone()),
+            // No client to choose: Graph signs in with Microsoft's own id.
+            AnyBackend::Graph(_, tenant) => Some(tenant.clone()),
             AnyBackend::Jmap(_) => None,
         }
     }
@@ -303,6 +340,7 @@ impl Connector for MailConnector {
                 client,
                 b.granted_scope().as_deref(),
             )),
+            AnyBackend::Graph(b, tenant) => Some(crate::microsoft::wrap_refresh_token(&b.refresh_token(), tenant)),
             AnyBackend::Jmap(_) => None,
         }
     }
@@ -310,6 +348,8 @@ impl Connector for MailConnector {
     fn paused_until(&self, backend: &AnyBackend) -> Option<std::time::Instant> {
         match backend {
             AnyBackend::Gmail(b, _) => b.paused_until(),
+            // Graph pacing is per request, not a minute-long quota pause.
+            AnyBackend::Graph(_, _) => None,
             AnyBackend::Jmap(_) => None,
         }
     }
@@ -715,16 +755,14 @@ impl<C: Connector> Syncer<C> {
     /// `setup.server_url` is left empty (a loopback fake is accepted in
     /// tests).
     pub fn add_account(&mut self, setup: AccountSetup, secret: SecretSource) -> CoreResult<AccountInfo> {
-        let oauth = setup.kind == AccountKind::Gmail;
+        let oauth = matches!(setup.kind, AccountKind::Gmail | AccountKind::Graph);
         let mut address = setup.address.trim().to_owned();
         if !oauth && (address.is_empty() || !address.contains('@')) {
             return Err(CoreError::Invalid(format!("{address:?} is not a mail address")));
         }
-        if setup.kind == AccountKind::Graph {
-            return Err(CoreError::Invalid("Microsoft accounts are not supported yet".into()));
-        }
         let server_url = match setup.server_url.trim() {
-            "" if oauth => doormat_gmail::API_BASE.to_owned(),
+            "" if setup.kind == AccountKind::Gmail => doormat_gmail::API_BASE.to_owned(),
+            "" if setup.kind == AccountKind::Graph => doormat_microsoft::API_BASE.to_owned(),
             url => url.to_owned(),
         };
         let _held = self.lock()?;
@@ -737,15 +775,28 @@ impl<C: Connector> Syncer<C> {
         if !oauth {
             taken(self.store()?, &address)?;
         }
-        let client = if oauth {
-            Some(crate::google::choose_client(self.secrets.as_ref(), setup.google_client.as_deref())?.name)
-        } else {
-            None
+        let client = match setup.kind {
+            AccountKind::Gmail => {
+                Some(crate::google::choose_client(self.secrets.as_ref(), setup.google_client.as_deref())?.name)
+            }
+            // No client to choose: the tenant the sign-in went to is what
+            // the account records instead.
+            AccountKind::Graph => Some(
+                setup
+                    .google_client
+                    .clone()
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or_else(|| CoreError::Invalid("a Microsoft account needs its tenant".into()))?,
+            ),
+            _ => None,
         };
         let stored = match (&secret, &client) {
             (SecretSource::New(s), None) => s.clone(),
             // The scopes are learnt from the check's refresh below, and
             // stored with the token then (`current_secret`).
+            (SecretSource::New(token), Some(client)) if setup.kind == AccountKind::Graph => {
+                crate::microsoft::wrap_refresh_token(token.expose(), client)
+            }
             (SecretSource::New(token), Some(client)) => crate::google::wrap_refresh_token(token.expose(), client, None),
             (SecretSource::Existing, _) if address.is_empty() => {
                 return Err(CoreError::Invalid("an existing sign-in needs the account's address".into()));
@@ -827,11 +878,43 @@ impl<C: Connector> Syncer<C> {
     pub fn sign_in_again(&mut self, id: i64, refresh_token: Secret, client: Option<&str>) -> CoreResult<AccountInfo> {
         let _held = self.lock()?;
         let account = self.store()?.account(AccountId(id))?.ok_or(CoreError::UnknownAccount(id))?;
-        if account.kind != AccountKind::Gmail {
+        if !matches!(account.kind, AccountKind::Gmail | AccountKind::Graph) {
             return Err(CoreError::Invalid(format!(
-                "{} is not a Google account; it signs in with a password",
+                "{} is not an account that signs in with OAuth; it uses a password",
                 account.address
             )));
+        }
+        if account.kind == AccountKind::Graph {
+            let tenant = client
+                .map(str::to_owned)
+                .or_else(|| account.oauth_client.clone())
+                .ok_or_else(|| CoreError::Invalid("the account has no tenant recorded".into()))?;
+            let stored = crate::microsoft::wrap_refresh_token(refresh_token.expose(), &tenant);
+            let target = AccountTarget {
+                kind: account.kind,
+                address: &account.address,
+                server_url: None,
+                oauth_client: Some(&tenant),
+                checking: true,
+            };
+            let backend = self.connector.connect_account(&target, &stored, &self.secrets)?;
+            let named = self
+                .runtime()?
+                .block_on(backend.account_address())
+                .map_err(|source| backend_error(account.kind, &account.address, source))?
+                .unwrap_or_else(|| account.address.clone());
+            if !named.eq_ignore_ascii_case(&account.address) {
+                return Err(CoreError::Invalid(format!(
+                    "signed in as {named}, not {}",
+                    account.address
+                )));
+            }
+            self.secrets.set(&account.address, &stored)?;
+            return self
+                .accounts()?
+                .into_iter()
+                .find(|a| a.id == id)
+                .ok_or(CoreError::UnknownAccount(id));
         }
         let wanted = client.map(str::to_owned).or_else(|| account.oauth_client.clone());
         let client = crate::google::choose_client(self.secrets.as_ref(), wanted.as_deref())?.name;

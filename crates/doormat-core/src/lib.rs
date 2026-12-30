@@ -35,6 +35,7 @@ pub mod google;
 pub mod health;
 mod local;
 pub mod measure;
+pub mod microsoft;
 mod netwatch;
 pub mod outbox;
 mod push;

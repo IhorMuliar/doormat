@@ -1,0 +1,28 @@
+[package]
+name = "doormat-microsoft"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Doormat's Microsoft 365 backend: the Graph mail API for Exchange Online mailboxes and the OAuth sign-in a client without its own registration has to use"
+
+[dependencies]
+doormat-model.workspace = true
+# The HTTP settings and error mapping shared with the other backends.
+doormat-net.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Timers and locks for the token cache, and the blocking read of a pasted
+# address on a runtime of its own.
+tokio = { workspace = true, features = ["sync", "time"] }
+# Already in the tree (reqwest): query strings and form bodies.
+url = "2.5.9"
+# Already in the tree (rustls's crypto provider): the system's random
+# generator for the sign-in `state`.
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
+base64 = "0.23.1"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "io-util", "time", "test-util"] }

@@ -15,6 +15,7 @@ doormat-text = { path = "crates/doormat-text" }
 doormat-jmap = { path = "crates/doormat-jmap" }
 doormat-net = { path = "crates/doormat-net" }
 doormat-gmail = { path = "crates/doormat-gmail" }
+doormat-microsoft = { path = "crates/doormat-microsoft" }
 doormat-core = { path = "crates/doormat-core" }
 doormat-mime = { path = "crates/doormat-mime" }
 thiserror = "2"
