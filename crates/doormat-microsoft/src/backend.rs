@@ -31,9 +31,10 @@ use crate::folders::{self, Folders};
 /// The Graph API's address.
 pub const API_BASE: &str = endpoints::API;
 
-/// Folders walked per `changes` call before it hands back: enough to keep a
-/// mailbox current, few enough that one call stays one page's worth of work.
-const FOLDERS_PER_CALL: usize = 12;
+/// Delta pages read by one `changes` call before it hands back. Graph caps a
+/// page at about ten items, so this is the listing's real budget: a few
+/// hundred messages a call, and the rest on the next one.
+const PAGES_PER_CALL: usize = 30;
 
 /// What a message fetch asks for; headers included, since the junk list
 /// reads them.
@@ -277,45 +278,73 @@ impl Backend for MsBackend {
         let mut seen: HashSet<RemoteId> = HashSet::new();
         let mut walked = 0;
         let order = state.order.clone();
-        for folder in order {
-            if walked >= FOLDERS_PER_CALL {
-                break;
-            }
-            // A folder with no link yet starts its listing now.
-            let address = match state.address(&folder) {
-                Some(address) => address.to_owned(),
-                None => format!(
-                    "me/mailFolders/{folder}/messages/delta?$top={}&$select=id",
-                    self.page
-                ),
-            };
-            walked += 1;
-            let page = self.api.get(&address).await.map_err(|f| match f {
-                Failure::NotFound(_) | Failure::BadRequest(_) => BackendError::CursorExpired,
-                f => f.backend(),
-            })?;
-            for item in page.get("value").and_then(|v| v.as_array()).into_iter().flatten() {
-                let Some(id) = item.get("id").and_then(|i| i.as_str()) else {
-                    continue;
+        'folders: for folder in order {
+            loop {
+                if walked >= PAGES_PER_CALL {
+                    break 'folders;
+                }
+                let listing = state.listing.contains(&folder);
+                let address = match state.address(&folder) {
+                    Some(address) => address.to_owned(),
+                    None if listing => {
+                        format!("me/mailFolders/{folder}/messages?$top={}&$select=id", self.page)
+                    }
+                    None => {
+                        // Nothing has been listed for it yet: start now.
+                        state.listing.insert(folder.clone());
+                        continue;
+                    }
                 };
-                if !seen.insert(id.to_owned()) {
+                walked += 1;
+                let page = self.api.get(&address).await.map_err(|f| match f {
+                    Failure::NotFound(_) | Failure::BadRequest(_) => BackendError::CursorExpired,
+                    f => f.backend(),
+                })?;
+                for item in page.get("value").and_then(|v| v.as_array()).into_iter().flatten() {
+                    let Some(id) = item.get("id").and_then(|i| i.as_str()) else {
+                        continue;
+                    };
+                    if !seen.insert(id.to_owned()) {
+                        continue;
+                    }
+                    if item.get("@removed").is_some() {
+                        removed.push(id.to_owned());
+                    } else {
+                        upserted.push(id.to_owned());
+                    }
+                }
+                let next = page.get("@odata.nextLink").and_then(|v| v.as_str()).filter(|l| !l.is_empty());
+                let link = page.get("@odata.deltaLink").and_then(|v| v.as_str()).filter(|l| !l.is_empty());
+                if listing {
+                    // A listing page only pages; its end hands the folder to
+                    // its delta, and the next turn starts that.
+                    match next {
+                        Some(next) => state.next.insert(folder.clone(), next.to_owned()),
+                        None => {
+                            // The listing is over: from here the folder is
+                            // followed by its delta.
+                            state.listing.remove(&folder);
+                            state.next.insert(
+                                folder.clone(),
+                                format!("me/mailFolders/{folder}/messages/delta?$top={}&$select=id", self.page),
+                            );
+                            continue;
+                        }
+                    };
                     continue;
                 }
-                if item.get("@removed").is_some() {
-                    removed.push(id.to_owned());
-                } else {
-                    upserted.push(id.to_owned());
+                if state.advance(&folder, next, link).is_err() {
+                    // A delta page always carries one of the two; keep the
+                    // address so the next call can ask again.
+                    state.next.insert(folder.clone(), address);
+                    continue 'folders;
                 }
-            }
-            let next = page.get("@odata.nextLink").and_then(|v| v.as_str()).filter(|l| !l.is_empty());
-            let link = page.get("@odata.deltaLink").and_then(|v| v.as_str()).filter(|l| !l.is_empty());
-            if state.advance(&folder, next, link).is_err() {
-                // A page always carries one of the two; keep the address so
-                // the next call can ask again.
-                state.next.insert(folder.clone(), address);
+                if next.is_none() {
+                    continue 'folders;
+                }
             }
         }
-        state.seeded = state.order.iter().all(|f| state.links.contains_key(f));
+        state.seeded = state.listing.is_empty() && state.order.iter().all(|f| state.links.contains_key(f));
         let has_more = !state.seeded;
         // A move shows as `@removed` in the folder it left and as an add in
         // the one it entered, often in the same pass. The add wins: the id

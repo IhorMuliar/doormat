@@ -108,3 +108,23 @@ async fn one_message_in_full() {
         .unwrap();
     println!("{}", r.text().await.unwrap());
 }
+
+#[tokio::test]
+#[ignore]
+async fn the_feed_runs_to_the_end() {
+    let Some(b) = backend() else { return };
+    let mut cursor = None;
+    let mut total = 0usize;
+    let mut calls = 0;
+    loop {
+        let c = b.changes(cursor.as_ref()).await.unwrap();
+        calls += 1;
+        total += c.upserted.len();
+        cursor = Some(c.cursor.clone());
+        println!("call {calls}: +{} has_more={}", c.upserted.len(), c.has_more);
+        if !c.has_more || calls > 40 {
+            break;
+        }
+    }
+    println!("total {total} in {calls} calls");
+}

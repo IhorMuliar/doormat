@@ -22,9 +22,15 @@ pub struct State {
     /// The delta link of a folder caught up with.
     #[serde(default)]
     pub links: std::collections::BTreeMap<String, String>,
-    /// The `@odata.nextLink` of a folder whose first listing is not finished.
+    /// The `@odata.nextLink` of a folder whose listing or delta is unfinished.
     #[serde(default)]
     pub next: std::collections::BTreeMap<String, String>,
+    /// Folders still being listed the first time, by plain messages paging.
+    /// Graph's delta stops enumerating a big folder after about fifty
+    /// messages and hands back its delta link, so the first listing cannot
+    /// rely on it.
+    #[serde(default)]
+    pub listing: std::collections::BTreeSet<String>,
     /// True once every folder has a link (the listing is over).
     #[serde(default)]
     pub seeded: bool,
@@ -34,6 +40,7 @@ impl State {
     /// A fresh walk over these folders.
     pub fn seed(order: Vec<String>) -> Self {
         State {
+            listing: order.iter().cloned().collect(),
             order,
             ..State::default()
         }
@@ -58,7 +65,7 @@ impl State {
                 return Err(BackendError::Protocol(format!("folder {folder}: a delta page named neither a next nor a delta link")));
             }
         }
-        self.seeded = self.order.iter().all(|f| self.links.contains_key(f));
+        self.seeded = self.listing.is_empty() && self.order.iter().all(|f| self.links.contains_key(f));
         Ok(())
     }
 
@@ -78,6 +85,7 @@ mod tests {
     #[test]
     fn a_page_leads_to_the_next_one_and_the_click_before_it_is_over() {
         let mut s = State::seed(vec!["f1".into(), "f2".into()]);
+        s.listing.clear();
         s.advance("f1", Some("https://g/next1"), None).unwrap();
         assert_eq!(s.address("f1"), Some("https://g/next1"));
         assert!(!s.seeded);
@@ -87,6 +95,15 @@ mod tests {
         assert!(s.seeded);
         let round = State::parse(&s.to_cursor()).unwrap();
         assert_eq!(round, s);
+    }
+
+    #[test]
+    fn seeding_is_not_over_while_a_folder_still_listed() {
+        let mut s = State::seed(vec!["f1".into()]);
+        assert!(!s.seeded);
+        s.listing.remove("f1");
+        s.advance("f1", None, Some("https://g/delta1")).unwrap();
+        assert!(s.seeded);
     }
 
     #[test]
