@@ -317,9 +317,11 @@ impl Backend for MsBackend {
         }
         state.seeded = state.order.iter().all(|f| state.links.contains_key(f));
         let has_more = !state.seeded;
-        for id in &removed {
-            upserted.retain(|u| u != id);
-        }
+        // A move shows as `@removed` in the folder it left and as an add in
+        // the one it entered, often in the same pass. The add wins: the id
+        // is fetched again (now in its new folder) rather than dropped.
+        let present: HashSet<&RemoteId> = upserted.iter().collect();
+        removed.retain(|id| !present.contains(id));
         Ok(Changes {
             upserted,
             listed: Vec::new(),
