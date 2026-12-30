@@ -62,6 +62,8 @@ impl Printer {
         match self.kinds.get(&id) {
             Some(AccountKind::Gmail) => " (IMAP IDLE)",
             Some(AccountKind::Jmap) => " (EventSource)",
+            // No push the Mac can hear: the timer is the trigger.
+            Some(AccountKind::Graph) => " (polled)",
             _ => "",
         }
     }

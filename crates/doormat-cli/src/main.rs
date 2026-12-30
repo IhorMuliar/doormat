@@ -874,7 +874,10 @@ fn account(args: &mut Args, core: &Doormat, wait: bool) -> Res {
                 let mut notes = Vec::new();
                 notes.push(if a.synced { "synced".to_owned() } else { "never synced".to_owned() });
                 if let Some(c) = &a.oauth_client {
-                    notes.push(format!("Google client {c}"));
+                    notes.push(match a.kind {
+                        AccountKind::Graph => format!("tenant {c}"),
+                        _ => format!("Google client {c}"),
+                    });
                 }
                 if a.relisting {
                     notes.push("full relisting under way".into());
